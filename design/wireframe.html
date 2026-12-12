@@ -1,0 +1,443 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>ZEUS v9.3 — dashboard wireframe (proposed composition)</title>
+<style>
+  :root{
+    --bg:#000000; --panel:#020805; --border:#0B5C3A; --border-a:#16A05F;
+    --pri:#41CD91; --bright:#00FF88; --teal:#00D9B0;
+    --text:#D2FFEA; --muted:#4F8F70; --amber:#FFC857; --red:#FF4D4D;
+    --grid:#0E2A1E;
+    --mono:"JetBrains Mono","Cascadia Mono",Consolas,"DejaVu Sans Mono",monospace;
+    --sans:Inter,"Segoe UI","DejaVu Sans",sans-serif;
+    --gap:12px;
+  }
+  *{box-sizing:border-box}
+  html,body{margin:0;background:var(--bg);color:var(--text);font-family:var(--sans)}
+  body{padding:18px}
+  .wrap{max-width:1600px;margin:0 auto}
+  .caption{font-family:var(--mono);font-size:11px;letter-spacing:1px;text-transform:uppercase;
+    color:var(--muted);display:flex;justify-content:space-between;margin-bottom:10px}
+  .caption b{color:var(--pri);font-weight:600}
+
+  /* ---------- window ---------- */
+  .win{position:relative;background:var(--bg);border:1px solid var(--border);
+    padding:0;overflow:hidden;
+    background-image:radial-gradient(rgba(65,205,145,.045) 1px,transparent 1px);
+    background-size:22px 22px;}
+
+  .grid{display:grid;grid-template-rows:4.7% 1fr 5%;height:900px}
+  .body{display:grid;grid-template-columns:15fr 66fr 16fr;gap:var(--gap);
+    padding:var(--gap);min-height:0}
+
+  /* ---------- panel chrome ---------- */
+  .p{position:relative;background:var(--panel);border:1px solid var(--border);
+    min-height:0;display:flex;flex-direction:column;
+    clip-path:polygon(10px 0,100% 0,100% calc(100% - 10px),calc(100% - 10px) 100%,0 100%,0 10px);}
+  .p::before,.p::after{content:"";position:absolute;width:9px;height:9px;pointer-events:none}
+  .p::before{top:0;left:0;border-top:2px solid var(--border-a);border-left:2px solid var(--border-a)}
+  .p::after{bottom:0;right:0;border-bottom:2px solid var(--border-a);border-right:2px solid var(--border-a)}
+  .p.act{border-color:var(--border-a);box-shadow:0 0 14px -4px rgba(60,255,158,.45)}
+  .h{display:flex;align-items:center;justify-content:space-between;gap:8px;
+    padding:6px 9px 5px;border-bottom:1px solid var(--grid)}
+  .h .t{font-family:var(--mono);font-size:10px;letter-spacing:1.6px;color:var(--pri);
+    text-transform:uppercase;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+  .h .t::before{content:"[ "} .h .t::after{content:" ]"}
+  .h .r{font-family:var(--mono);font-size:9px;letter-spacing:1px;color:var(--muted);
+    text-transform:uppercase;white-space:nowrap}
+  .b{padding:8px 9px;overflow:hidden;flex:1;min-height:0}
+
+  /* ---------- header ---------- */
+  .hdr{display:flex;align-items:center;gap:14px;padding:0 14px;border-bottom:1px solid var(--border);
+    background:linear-gradient(180deg,rgba(65,205,145,.06),transparent)}
+  .brand{font-family:var(--mono);font-weight:700;font-size:15px;letter-spacing:2px;color:var(--bright);
+    font-style:italic;text-shadow:0 0 12px rgba(0,255,136,.35)}
+  .brand small{font-style:normal;font-weight:400;font-size:10px;letter-spacing:1.4px;
+    color:var(--muted);margin-left:8px}
+  .dot{width:7px;height:7px;border-radius:50%;background:var(--bright);display:inline-block;
+    box-shadow:0 0 8px var(--bright);margin-right:6px;vertical-align:middle}
+  .hdr .sp{flex:1}
+  .kv{font-family:var(--mono);font-size:10px;letter-spacing:1px;color:var(--muted);text-transform:uppercase}
+  .kv b{color:var(--text);font-weight:500}
+  .wbtn{font-family:var(--mono);color:var(--muted);font-size:12px;letter-spacing:2px}
+
+  /* ---------- nav ---------- */
+  .nav{display:grid;grid-template-columns:repeat(6,1fr);gap:8px;height:46px}
+  .nav a{display:flex;align-items:center;justify-content:center;gap:8px;text-decoration:none;
+    border:1px solid var(--border);font-family:var(--mono);font-size:11px;letter-spacing:1.4px;
+    color:var(--text);text-transform:uppercase;
+    clip-path:polygon(8px 0,100% 0,100% calc(100% - 8px),calc(100% - 8px) 100%,0 100%,0 8px)}
+  .nav a i{font-style:normal;color:var(--pri);font-size:12px}
+  .nav a.on{background:linear-gradient(180deg,var(--bright),#22c479);border-color:var(--bright);
+    color:#00190f;font-weight:600;box-shadow:0 0 16px -3px rgba(0,255,136,.55)}
+  .nav a.on i{color:#00190f}
+
+  /* ---------- layout regions ---------- */
+  .cen{display:grid;grid-template-rows:auto 35fr 65fr;gap:var(--gap);min-height:0}
+  .bottom{display:grid;grid-template-columns:22fr 30fr 25fr;gap:var(--gap);min-height:0}
+  .left{display:grid;grid-template-rows:55fr 45fr;gap:8px;min-height:0}
+  .right{display:grid;grid-template-rows:30fr 20fr 25fr 16fr;gap:8px;min-height:0}
+
+  /* ---------- engagement ---------- */
+  form{display:grid;grid-template-columns:96px 1fr 88px 1fr;gap:4px 8px;align-items:center;
+    font-family:var(--mono);font-size:11px}
+  label{color:var(--muted);font-size:10px;letter-spacing:1.2px;text-transform:uppercase}
+  .in{border:1px solid var(--border);background:#000;color:var(--text);padding:3px 6px;
+    font-family:var(--mono);font-size:11px;white-space:nowrap;overflow:hidden}
+  .in.ph{color:#2f6b52}
+  .btns{display:flex;gap:8px;margin-top:6px;align-items:center;flex-wrap:wrap}
+  .btn{font-family:var(--mono);font-size:11px;letter-spacing:1.4px;padding:5px 14px;
+    border:1px solid var(--bright);color:var(--bright);background:transparent;text-transform:uppercase;
+    clip-path:polygon(7px 0,100% 0,100% calc(100% - 7px),calc(100% - 7px) 100%,0 100%,0 7px)}
+  .btn.solid{background:var(--bright);color:#00190f;font-weight:700}
+  .chk{font-family:var(--mono);font-size:10px;color:var(--muted);letter-spacing:1px}
+  .chk b{color:var(--pri);font-weight:400}
+  .squid{position:absolute;right:14px;bottom:12px;width:120px;height:90px;opacity:.55}
+
+  /* ---------- mono data ---------- */
+  .row{display:flex;justify-content:space-between;gap:10px;font-family:var(--mono);
+    font-size:10.5px;color:var(--text);padding:2px 0;white-space:nowrap}
+  .row span:first-child{color:var(--muted);letter-spacing:1px}
+  .sep{height:1px;background:var(--grid);margin:6px 0}
+  .bar{height:5px;background:#07160f;border:1px solid var(--grid);margin-top:3px;display:flex;gap:1px}
+  .bar i{background:var(--teal);display:block;height:100%;opacity:.85}
+  .val{color:var(--bright)}
+  .fsrow{display:flex;align-items:center;gap:8px;font-family:var(--mono);font-size:11px;
+    color:var(--text);padding:3px 6px;border:1px solid transparent}
+  .fsrow.sel{background:rgba(0,255,136,.16);border-color:var(--border-a);color:var(--bright)}
+  .fsrow svg{opacity:.8}
+
+  /* ---------- terminal / plan ---------- */
+  .term{font-family:var(--mono);font-size:11.5px;line-height:1.55;color:var(--pri);
+    white-space:pre;overflow:hidden}
+  .term .plus{color:var(--bright)}
+  .term .dim{color:var(--muted)}
+  .cur{display:inline-block;width:7px;height:12px;background:var(--bright);vertical-align:-2px;
+    box-shadow:0 0 6px var(--bright)}
+  .pl{font-family:var(--mono);font-size:11.5px;line-height:1.6}
+  .pl i{color:var(--muted);font-style:normal;margin-right:8px}
+  .pl b{color:var(--amber);font-weight:500}
+
+  /* ---------- assistant ---------- */
+  .ai{display:flex;flex-direction:column;gap:8px;height:100%}
+  .ai .msg{display:flex;gap:8px;align-items:flex-start}
+  .av{width:22px;height:22px;border:1px solid var(--border-a);display:grid;place-items:center;
+    font-size:11px;color:var(--bright);flex:none}
+  .bub{border:1px solid var(--border);background:#01100a;padding:6px 8px;font-family:var(--mono);
+    font-size:11px;color:var(--text)}
+  .bub em{color:var(--pri);font-style:normal}
+  .aiin{margin-top:auto;display:flex;border:1px solid var(--border);background:#000}
+  .aiin span{flex:1;padding:6px 8px;font-family:var(--mono);font-size:11px;color:#2f6b52}
+  .aiin button{background:var(--bright);border:0;color:#00190f;padding:0 12px;cursor:pointer;
+    font-family:var(--mono);font-size:13px}
+
+  /* ---------- status bar ---------- */
+  .sb{display:flex;align-items:center;gap:14px;padding:0 14px;border-top:1px solid var(--border);
+    background:linear-gradient(0deg,rgba(65,205,145,.05),transparent);font-family:var(--mono);
+    font-size:10px;letter-spacing:1px;color:var(--muted);text-transform:uppercase;white-space:nowrap}
+  .sb b{color:var(--text);font-weight:500}
+  .sb .sl{color:#1d4c37}
+  .note{position:relative}
+  .pin{position:absolute;top:-9px;left:-9px;width:18px;height:18px;border-radius:50%;
+    background:#000;border:1px solid var(--amber);color:var(--amber);font:700 10px/16px var(--mono);
+    text-align:center;z-index:3}
+  /* legend */
+  .legend{margin-top:16px;display:grid;grid-template-columns:repeat(auto-fill,minmax(320px,1fr));
+    gap:10px 22px;font-family:var(--mono);font-size:11px;color:var(--muted)}
+  .legend div{border-left:2px solid var(--border-a);padding-left:10px;line-height:1.5}
+  .legend b{color:var(--pri);font-weight:600}
+  .legend i{color:var(--text);font-style:normal}
+</style>
+</head>
+<body>
+<div class="wrap">
+  <div class="caption">
+    <span>ZEUS v9.3 — proposed opening dashboard · measured from <b>ref_569e6c6f.jpg</b></span>
+    <span>1600×900 · 15 / 66 / 16 · 12px gutters · no on-screen keyboard</span>
+  </div>
+
+  <div class="win">
+    <div class="grid">
+      <!-- ========================= HEADER -->
+      <header class="hdr note">
+        <div class="pin">1</div>
+        <div class="brand">ZEUS<small>v9.3 - AUTONOMOUS OFFENSE ORCHESTRATOR</small></div>
+        <div class="hdr sp"></div>
+        <div class="kv"><span class="dot"></span>OPERATIONAL</div>
+        <div class="kv">MODEL: <b>deepseek-v4.1-flash</b></div>
+        <div class="kv"><b>2026-12-11 18:27:04</b></div>
+        <div class="wbtn">— □ ✕</div>
+      </header>
+
+      <!-- ========================= BODY -->
+      <div class="body">
+
+        <!-- ---------- LEFT -->
+        <div class="left">
+          <section class="p note">
+            <div class="pin">2</div>
+            <div class="h"><div class="t">SYSTEM</div><div class="r">5s</div></div>
+            <div class="b">
+              <div class="row"><span>HOST</span><span>KALI</span></div>
+              <div class="row"><span>USER</span><span>operator</span></div>
+              <div class="row"><span>UPTIME</span><span>02:14:36</span></div>
+              <div class="sep"></div>
+              <div class="row"><span>CPU</span><span class="val">24%</span></div>
+              <svg viewBox="0 0 200 18" width="100%" height="16" preserveAspectRatio="none">
+                <polyline fill="none" stroke="#00D9B0" stroke-width="1.2"
+                  points="0,14 12,11 24,13 36,8 48,10 60,6 72,12 84,9 96,14 108,7 120,11 132,5 144,9 156,12 168,8 180,10 200,6"/>
+              </svg>
+              <div class="row"><span>MEM</span><span class="val">5.8 / 15.0 GiB (39%)</span></div>
+              <div class="bar"><i style="width:12%"></i><i style="width:12%"></i><i style="width:15%"></i></div>
+              <div class="row" style="margin-top:6px"><span>SWAP</span><span class="val">1.2 / 15.0 GiB (8%)</span></div>
+              <div class="bar"><i style="width:8%"></i></div>
+              <div class="row" style="margin-top:6px"><span>DISK</span><span class="val">44.0 / 922.0 GiB (4%)</span></div>
+              <div class="bar"><i style="width:4%"></i></div>
+              <div class="row" style="margin-top:6px"><span>NET</span><span class="val">↓1.24 MB/s ↑324 KB/s</span></div>
+              <svg viewBox="0 0 200 14" width="100%" height="12" preserveAspectRatio="none">
+                <polyline fill="none" stroke="#00D9B0" stroke-width="1" opacity=".7"
+                  points="0,9 20,7 40,10 60,5 80,8 100,4 120,9 140,6 160,9 180,5 200,7"/>
+              </svg>
+            </div>
+          </section>
+
+          <section class="p note">
+            <div class="pin">3</div>
+            <div class="h"><div class="t">FILESYSTEM</div><div class="r">browse</div></div>
+            <div class="b" style="padding:4px 6px">
+              <div class="fsrow sel"><svg width="12" height="12" viewBox="0 0 16 16"><path d="M1 3h5l1 2h8v8H1z" fill="none" stroke="currentColor"/></svg>/</div>
+              <div class="fsrow"><svg width="12" height="12" viewBox="0 0 16 16"><path d="M1 3h5l1 2h8v8H1z" fill="none" stroke="currentColor"/></svg>home</div>
+              <div class="fsrow"><svg width="12" height="12" viewBox="0 0 16 16"><path d="M1 3h5l1 2h8v8H1z" fill="none" stroke="currentColor"/></svg>opt/zeus</div>
+              <div class="fsrow"><svg width="12" height="12" viewBox="0 0 16 16"><path d="M1 3h5l1 2h8v8H1z" fill="none" stroke="currentColor"/></svg>payloads</div>
+              <div class="fsrow"><svg width="12" height="12" viewBox="0 0 16 16"><path d="M1 3h5l1 2h8v8H1z" fill="none" stroke="currentColor"/></svg>wordlists</div>
+              <div class="fsrow"><svg width="12" height="12" viewBox="0 0 16 16"><path d="M1 3h5l1 2h8v8H1z" fill="none" stroke="currentColor"/></svg>classified_reports</div>
+              <div class="fsrow"><svg width="12" height="12" viewBox="0 0 16 16"><path d="M1 3h5l1 2h8v8H1z" fill="none" stroke="currentColor"/></svg>evolution_journal</div>
+              <div class="fsrow"><svg width="12" height="12" viewBox="0 0 16 16"><path d="M1 3h5l1 2h8v8H1z" fill="none" stroke="currentColor"/></svg>vault</div>
+            </div>
+          </section>
+        </div>
+
+        <!-- ---------- CENTRE -->
+        <div class="cen">
+          <nav class="nav note">
+            <div class="pin">4</div>
+            <a class="on" href="#"><i>⚙</i>OPS</a>
+            <a href="#"><i>▤</i>ANALYST</a>
+            <a href="#"><i>◧</i>PAYLOADS</a>
+            <a href="#"><i>⌁</i>EVOLUTION</a>
+            <a href="#"><i>⛨</i>OPSEC</a>
+            <a href="#"><i>✳</i>SYSTEM</a>
+          </nav>
+
+          <section class="p act note">
+            <div class="pin">5</div>
+            <div class="h"><div class="t">ENGAGEMENT</div><div class="r">MODEL&nbsp; deepseek-v4.1-flash</div></div>
+            <div class="b" style="overflow:hidden;padding:5px 9px">
+              <form>
+                <label>Target</label><div class="in">172.20.10.4</div>
+                <label>Listener</label><div class="in">direct ▾</div>
+                <label>LHOST</label><div class="in">172.20.10.4</div>
+                <label>LPORT</label><div class="in">47611</div>
+                <label>Scope allow</label><div class="in ph" style="grid-column:span 3">172.20.10.0/24</div>
+                <label>Scope deny</label><div class="in ph" style="grid-column:span 3">—</div>
+                <label>Wordlist</label>
+                <div class="in" style="grid-column:span 2">/usr/share/wordlists/rockyou.txt</div>
+                <div class="btns" style="gap:6px;margin:0">
+                  <div class="btn" style="padding:2px 8px">…</div>
+                </div>
+              </form>
+              <div class="btns">
+                <div class="btn solid">▶ PLAN</div>
+                <div class="btn solid">▶ RUN</div>
+                <div class="btn">□ STOP</div>
+                <div class="chk" style="margin-left:10px">☐ <b>plan only</b></div>
+                <div class="chk">☑ <b>auto-evolve</b></div>
+                <div class="chk" style="margin-left:auto">AUTO-APPROVE <b>OFF</b> · PENDING <b>0</b></div>
+              </div>
+              <svg class="squid" viewBox="0 0 120 90">
+                <g fill="none" stroke="#41CD91" stroke-width=".8" opacity=".9">
+                  <path d="M60 12c10 0 16 8 16 17v9c0 6 4 9 4 15s-5 9-5 14 4 7 4 11"/>
+                  <path d="M60 12c-10 0-16 8-16 17v9c0 6-4 9-4 15s5 9 5 14-4 7-4 11"/>
+                  <path d="M44 26c-8 3-14 1-20-4M76 26c8 3 14 1 20-4"/>
+                  <path d="M40 44c-10 4-16 10-18 18M80 44c10 4 16 10 18 18"/>
+                  <path d="M46 58c-8 6-11 13-11 21M74 58c8 6 11 13 11 21"/>
+                  <path d="M52 24h16"/><circle cx="55" cy="30" r="1.6"/><circle cx="65" cy="30" r="1.6"/>
+                </g>
+              </svg>
+            </div>
+          </section>
+
+          <div class="bottom">
+            <section class="p note">
+              <div class="pin">6</div>
+              <div class="h"><div class="t">PLAN</div><div class="r">26 tasks</div></div>
+              <div class="b pl">
+                <div><i>01</i>&gt; resolve target · scope check</div>
+                <div><i>02</i><span class="cur"></span></div>
+                <div><i>03</i><b>recon</b> whois · dig · nmap -sS</div>
+                <div><i>04</i><b>auth</b> hydra ssh (rockyou)</div>
+                <div><i>05</i><b>tls</b> cert probe · cipher audit</div>
+                <div><i>06</i><b>report</b> md · json · sarif · html</div>
+              </div>
+            </section>
+
+            <section class="p note">
+              <div class="pin">7</div>
+              <div class="h"><div class="t">EXECUTION</div><div class="r">● running</div></div>
+              <div class="b">
+                <div class="term"><span class="plus">[+]</span> ZEUS v9.3 executor initialized…
+<span class="plus">[+]</span> Model: deepseek-v4.1-flash
+<span class="plus">[+]</span> LHOST: 172.20.10.4 · LPORT: 47611
+<span class="plus">[+]</span> Listener: direct · auto-evolve on
+<span class="plus">[+]</span> Ready. Awaiting plan…
+<span class="dim">[task]</span> nmap -sS -sV 172.20.10.4
+<span class="dim">[plan]</span> 26 tasks queued
+&gt; <span class="cur"></span></div>
+              </div>
+            </section>
+
+            <section class="p note">
+              <div class="pin">8</div>
+              <div class="h"><div class="t">AI ASSISTANT</div><div class="r">ctrl+j</div></div>
+              <div class="b">
+                <div class="ai">
+                  <div class="msg">
+                    <div class="av">◉</div>
+                    <div class="bub"><em>ZEUS (AI):</em> How can I assist you today?</div>
+                  </div>
+                  <div class="msg">
+                    <div class="av">◉</div>
+                    <div class="bub" style="border-color:#5a4620;color:#e6d9b8">
+                      HYPOTHESIS — 443 may offer TLS 1.1.
+                      <span style="color:#41CD91">Confirm first.</span></div>
+                  </div>
+                  <div class="aiin"><span>Type a message…</span><button>▶</button></div>
+                </div>
+              </div>
+            </section>
+          </div>
+        </div>
+
+        <!-- ---------- RIGHT -->
+        <div class="right">
+          <section class="p note">
+            <div class="pin">9</div>
+            <div class="h"><div class="t">GLOBAL VIEW</div><div class="r">assets</div></div>
+            <div class="b" style="padding:0;position:relative">
+              <svg id="map" viewBox="0 0 320 150" style="position:absolute;inset:0;width:100%;height:100%" preserveAspectRatio="xMidYMid meet"></svg>
+            </div>
+          </section>
+
+          <section class="p">
+            <div class="h"><div class="t">TARGET INTEL</div><div class="r">◈</div></div>
+            <div class="b">
+              <div class="row"><span>IP</span><span>172.20.10.4</span></div>
+              <div class="row"><span>PORT</span><span>47611</span></div>
+              <div class="row"><span>STATUS</span><span>IDLE</span></div>
+              <div class="row"><span>RISK</span>
+                <span style="background:rgba(0,255,136,.16);border:1px solid var(--border-a);
+                  padding:0 6px;color:var(--bright)">LOW</span></div>
+              <div class="sep"></div>
+              <div class="row"><span>FINDINGS</span><span>—</span></div>
+            </div>
+          </section>
+
+          <section class="p">
+            <div class="h"><div class="t">OPERATIONS</div><div class="r">0 active</div></div>
+            <div class="b">
+              <div class="row"><span>SCANS</span><span>0</span></div>
+              <div class="row"><span>EXPLOITS</span><span>0</span></div>
+              <div class="row"><span>PAYLOADS</span><span>0</span></div>
+              <div class="row"><span>SESSIONS</span><span>0</span></div>
+              <div class="row"><span>REPORTS</span><span>0</span></div>
+            </div>
+          </section>
+
+          <section class="p">
+            <div class="h"><div class="t">ACTIVITY</div><div class="r">bus</div></div>
+            <div class="b" style="display:flex;align-items:flex-end;gap:2px;padding:6px">
+              <svg id="hist" viewBox="0 0 120 46" width="100%" height="100%" preserveAspectRatio="none"></svg>
+            </div>
+          </section>
+        </div>
+      </div>
+
+      <!-- ========================= STATUS BAR -->
+      <footer class="sb note">
+        <div class="pin">10</div>
+        <div style="color:var(--bright);letter-spacing:2px">ZEUS</div>
+        <div style="color:#1d4c37">▮▮▮</div>
+        <div>CPU <b>24%</b></div><div style="width:44px;height:4px;border:1px solid #1d4c37"><div style="width:24%;height:100%;background:var(--teal)"></div></div>
+        <div>MEM <b>39%</b></div><div style="width:44px;height:4px;border:1px solid #1d4c37"><div style="width:39%;height:100%;background:var(--teal)"></div></div>
+        <div>DISK <b>4%</b></div><div style="width:44px;height:4px;border:1px solid #1d4c37"><div style="width:4%;height:100%;background:var(--teal)"></div></div>
+        <div>NET <b>↓1.24 MB/s ↑324 KB/s</b></div>
+        <div class="sl">/</div>
+        <div><span class="dot"></span><b>READY</b></div>
+        <div style="margin-left:auto"><b>0</b> ACTIVE OPS</div>
+        <div style="color:#1d4c37">|</div>
+        <div>APPROVALS <b>0</b></div>
+      </footer>
+    </div>
+  </div>
+
+  <div class="legend">
+    <div><b>1 · HEADER</b> — brand + status + model + clock. Maps the existing MODEL combo row + status label; becomes the truth surface for <i>OPERATIONAL / model / time</i>.</div>
+    <div><b>2 · SYSTEM</b> — <i>new</i>. Real telemetry only (psutil → /proc → <i>N/A</i>), 5 s sampling, bars + sparklines from actual samples.</div>
+    <div><b>3 · FILESYSTEM</b> — <i>new</i>. Live directory model, current path visible, selection never executes.</div>
+    <div><b>4 · NAV</b> — the six existing notebook workspaces, same handlers, re-chromed: filled emerald = active, keyboard focus ring.</div>
+    <div><b>5 · ENGAGEMENT</b> — the existing field order and bindings, unchanged; only chrome, model combo, button styling, auto-approve + pending count added.</div>
+    <div><b>6 · PLAN</b> — same <i>Planner.render</i> text, mono, numbered, block cursor.</div>
+    <div><b>7 · EXECUTION</b> — same <i>Bus</i> log sink, terminal styling; the inline approval bar docks here.</div>
+    <div><b>8 · AI ASSISTANT</b> — <i>new pane</i>, shares the ANALYST transcript; answers tagged CONFIRMED / HYPOTHESIS; proposes, never executes.</div>
+    <div><b>9 · RIGHT COLUMN</b> — global view, target intel, operations, activity: populated only from stored records and bus events, empty states elsewhere.</div>
+    <div><b>10 · STATUS BAR</b> — logo, CPU/MEM/DISK/NET, app status, active ops, approvals. This strip occupies the space a keyboard would have taken; no on-screen keyboard exists anywhere in the layout.</div>
+  </div>
+</div>
+
+<script>
+  // dot-matrix world, generated (not an asset) — coarse land mask
+  (function(){
+    const svg=document.getElementById('map');
+    const W=320,H=150,step=4.6;
+    // rough land coverage bands: [rowFrom,rowTo,colFrom,colTo]
+    const land=[[14,30,42,78],[16,26,88,120],[30,40,66,96],[36,52,96,140],
+                [46,60,118,150],[52,64,132,160],[70,86,96,120],[74,92,44,58],
+                [92,104,116,140],[28,46,20,34],[16,22,54,60]];
+    let g='';
+    for(let y=6;y<H-4;y+=step){
+      for(let x=6;x<W-4;x+=step){
+        const r=(y-6)/step, c=(x-6)/step;
+        const inside=land.some(([r0,r1,c0,c1])=>
+          r>=r0*0.9 && r<=r1*0.9 && c>=c0*0.9 && c<=c1*0.9);
+        const jitter=Math.sin(x*0.7+y*1.3)>0.25;
+        if(inside&&jitter) g+=`<circle cx="${x}" cy="${y}" r="1.05" fill="#0f7a51"/>`;
+      }
+    }
+    // asset nodes + arcs (only assets that exist in the store)
+    g+=`<circle cx="176" cy="58" r="3.4" fill="#00FF88"/>
+        <circle cx="176" cy="58" r="7" fill="none" stroke="#00FF88" stroke-opacity=".35"/>
+        <text x="184" y="55" fill="#41CD91" font-size="7" font-family="monospace">172.20.10.4</text>
+        <path d="M176 58 Q120 30 92 42" fill="none" stroke="#00FF88" stroke-opacity=".45" stroke-width=".9"/>
+        <path d="M176 58 Q140 96 108 100" fill="none" stroke="#00FF88" stroke-opacity=".35" stroke-width=".9" stroke-dasharray="2 2"/>
+        <circle cx="92" cy="42" r="2.4" fill="#FFC857"/>
+        <circle cx="108" cy="100" r="2.4" fill="#00D9B0"/>`;
+    svg.innerHTML=g;
+  })();
+
+  // activity histogram from pseudo-random event counts
+  (function(){
+    const svg=document.getElementById('hist');
+    const n=28, bw=120/n, bars=[];
+    let seed=7;
+    for(let i=0;i<n;i++){
+      seed=(seed*1103515245+12345)%2147483648;
+      const h=6+ (seed/2147483648)*38*(0.35+i/n);
+      bars.push(`<rect x="${(i*bw).toFixed(2)}" y="${(46-h).toFixed(2)}" width="${(bw*0.62).toFixed(2)}"
+        height="${h.toFixed(2)}" fill="#41CD91" opacity="${(0.35+0.6*i/n).toFixed(2)}"/>`);
+    }
+    svg.innerHTML=bars.join('');
+  })();
+</script>
+</body>
+</html>

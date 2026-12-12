@@ -16,6 +16,7 @@ implementation plan**. No application source has been modified yet.
 | `docs/AGENTS.md` | Persistent development rules. |
 | `design/reference/*.jpg` | The four design references (canonical dashboard, dashboard variant, 3×3 workspace mock sheet, detail photo). |
 | `design/reference/VISUAL_ANALYSIS.md` | Measured breakdown of each reference: geometry in percentages, transcribed labels, sampled hex palette, 25-point implementation checklist. |
+| `design/wireframe.html` | Interactive wireframe of the proposed opening dashboard (open in a browser). Verified: 15 / 66 / 16 columns, no clipped panes, zero on-screen-keyboard widgets, 45 px status bar. |
 
 ## Quick start
 
