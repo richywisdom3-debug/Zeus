@@ -267,11 +267,19 @@ class StatTile(QWidget):
 
 
 class EmptyState(QWidget):
+    """What a panel shows before it holds data.
+
+    A blank rectangle tells the operator nothing and reads as unfinished. This
+    states what the panel will contain and what fills it. Deliberately quiet:
+    it must never compete with real data once that arrives.
+    """
+
     def __init__(self, glyph: str, title: str, detail: str, theme: Theme,
                  parent: QWidget | None = None):
         super().__init__(parent)
+        self.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Expanding)
         layout = QVBoxLayout(self)
-        layout.setContentsMargins(16, 24, 16, 24)
+        layout.setContentsMargins(16, 16, 16, 16)
         layout.setSpacing(SPACE["sm"])
         layout.setAlignment(Qt.AlignmentFlag.AlignCenter)
         self._glyph = glyph
@@ -281,11 +289,18 @@ class EmptyState(QWidget):
         self._icon.setAlignment(Qt.AlignmentFlag.AlignCenter)
         self._title = QLabel(title)
         self._title.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self._title.setWordWrap(True)
         self._title.setStyleSheet(
             f"color: {theme.palette.text_dim}; font-weight: 600; letter-spacing: 0.6px;")
         self._detail = QLabel(detail)
         self._detail.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        # Word wrap needs a bounded width, otherwise the label asks for the
+        # full unwrapped line, gets clipped by the panel, and the operator sees
+        # half a sentence.
         self._detail.setWordWrap(True)
+        self._detail.setSizePolicy(QSizePolicy.Policy.Ignored,
+                                   QSizePolicy.Policy.Preferred)
+        self._detail.setMinimumWidth(120)
         self._detail.setStyleSheet(
             f"color: {theme.palette.muted}; font-family: '{theme.typography.mono}';"
             f"font-size: {max(8, theme.typography.micro_size)}pt;")
@@ -337,4 +352,6 @@ class MetricRow(QWidget):
         painter.drawText(QRectF(0, 0, self.width(), self.height()),
                          Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter,
                          self._value)
-        painter.end()
+
+
+__all__ = ["MicroLabel", "FieldLabel", "ValueLabel", "EmptyState", "separator"]

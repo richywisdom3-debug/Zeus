@@ -1,4 +1,4 @@
-﻿"""Layout, theming and widget rendering checks (offscreen)."""
+"""Layout, theming and widget rendering checks (offscreen)."""
 from __future__ import annotations
 
 from PySide6.QtCore import QRectF, Qt
@@ -64,6 +64,75 @@ def test_panel_and_stat_widgets_render(qapp, theme):
     panel.render(pixmap)
     painter.end()
     assert not pixmap.isNull()
+
+
+def test_panels_differ_by_tier(qapp, theme):
+    """Every panel used to be the same box; hierarchy must be expressible.
+
+    A quiet panel is deliberately not a box: it is held apart by space so the
+    dashboard does not read as one repeated template. The stylesheet names the
+    two tiers differently, which is what actually stops the fill being painted
+    behind the widget.
+    """
+    primary = Panel("A", theme, tier="primary")
+    standard = Panel("B", theme)
+    quiet = Panel("C", theme, tier="quiet")
+    assert primary.objectName() != quiet.objectName()
+    assert primary.objectName() == standard.objectName()
+    # Only the working surface earns corner brackets.
+    assert primary._brackets is True
+    assert standard._brackets is False
+    assert quiet._brackets is False
+    # Accent is a hierarchy signal: a quiet title is not emerald.
+    assert theme.palette.primary in primary.title_label.styleSheet()
+    assert theme.palette.primary not in quiet.title_label.styleSheet()
+    # The accent rule would rebuild the frame a quiet panel drops.
+    assert primary.rule.isVisibleTo(primary) or primary.rule.isHidden() is False
+    assert quiet.rule.isHidden()
+    # An unknown tier must not silently produce third behaviour.
+    assert Panel("D", theme, tier="nonsense")._tier == "standard"
+
+
+def test_a_quiet_panel_paints_nothing(qapp, theme):
+    """The stylesheet must not fill a quiet panel behind the widget.
+
+    Rendering the widget alone proves nothing: the box came from the
+    application stylesheet (``QFrame#Panel``), not from paintEvent, so the test
+    has to install that stylesheet and check the background actually resolves
+    to none.
+    """
+    sheet = theme.stylesheet() if hasattr(theme, "stylesheet") else ""
+    assert "PanelQuiet" in sheet, "the quiet tier needs its own stylesheet rule"
+    assert "#PanelQuiet" in sheet
+    # The rule must not hand out a solid fill.
+    quiet_block = sheet.split("#PanelQuiet", 1)[1].split("}", 1)[0]
+    assert "transparent" in quiet_block, quiet_block
+
+    panel = Panel("Quiet", theme, tier="quiet")
+    panel.resize(200, 100)
+    panel.setStyleSheet(sheet)
+    panel.style().unpolish(panel)
+    panel.style().polish(panel)
+    pixmap = QPixmap(panel.size())
+    pixmap.fill(Qt.GlobalColor.transparent)
+    painter = QPainter(pixmap)
+    panel.render(pixmap)
+    painter.end()
+    image = pixmap.toImage()
+    opaque = sum(1 for y in range(0, image.height(), 4)
+                 for x in range(0, image.width(), 4)
+                 if image.pixelColor(x, y).alpha() > 8)
+    assert opaque == 0, f"{opaque} opaque samples: a quiet panel drew a surface"
+
+
+def test_empty_state_says_what_the_panel_will_hold(qapp, theme):
+    from zeus.widgets.common import EmptyState
+    state = EmptyState("plan", "No plan yet", "Press PLAN to generate one.",
+                        theme)
+    assert state._title.text() == "No plan yet"
+    assert "PLAN" in state._detail.text()
+    # Long detail text must wrap inside the panel rather than be clipped.
+    assert state._detail.wordWrap() is True
 
 
 def test_terminal_views_render_and_trim(qapp, theme):

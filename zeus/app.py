@@ -47,7 +47,7 @@ ENGINE_FLAGS = {
 def _parse(argv: list[str]) -> tuple[argparse.Namespace, list[str]]:
     parser = argparse.ArgumentParser(
         prog="zeus", add_help=True,
-        description="ZEUS v9.3 Ã¢â‚¬â€ native PySide6 security operations platform")
+        description="ZEUS v9.3 — native PySide6 security operations platform")
     parser.add_argument("--version", action="store_true", help="print version and exit")
     parser.add_argument("--data-dir", default="", help="override the data directory")
     parser.add_argument("--no-intro", action="store_true", help="skip the intro")
@@ -181,7 +181,7 @@ def main(argv: list[str] | None = None) -> int:
         state = ctx.approvals.auto_state()
         if ctx.approvals.armed():
             tiers = "/".join(state.get("tiers", []))
-            armed = f"AUTO-APPROVE ARMED Ã‚Â· {state.get('level')} {tiers}"
+            armed = f"AUTO-APPROVE ARMED · {state.get('level')} {tiers}"
         overlay = StartupOverlay(ctx.theme, ctx, window,
                                  reduced_motion=ctx.theme.reduced_motion,
                                  armed=armed)

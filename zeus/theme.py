@@ -214,6 +214,10 @@ class Theme:
             background-color: {p.panel};
             border: none;
         }}
+        QFrame#PanelQuiet {{
+            background: transparent;
+            border: none;
+        }}
         QLabel {{ background: transparent; }}
         QLabel#PanelTitle {{
             color: {p.primary};

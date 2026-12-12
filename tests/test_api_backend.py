@@ -3,7 +3,7 @@
 ``test_api_boundary.py`` covers the transport (roles, limits, audit). This file
 covers the shipped backend in ``zeus.api_backend``: every capability it exposes
 must be declared, agents must not reach human-gated actions, and secrets must
-only ever be catalogued â€” never read.
+only ever be catalogued — never read.
 """
 from __future__ import annotations
 

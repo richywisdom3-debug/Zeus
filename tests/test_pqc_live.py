@@ -1,7 +1,7 @@
 """Real post-quantum crypto: ML-KEM, ML-DSA and SLH-DSA through pqcrypto.
 
-These tests exercise the actual primitives â€” key generation, encapsulation and
-decapsulation, signing and verification, and tamper rejection â€” and check them
+These tests exercise the actual primitives — key generation, encapsulation and
+decapsulation, signing and verification, and tamper rejection — and check them
 against the FIPS 203/204/205 size constants. A toy implementation would satisfy
 none of that, which is the point of testing it this way.
 """

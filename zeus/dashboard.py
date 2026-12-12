@@ -18,7 +18,7 @@ from .telemetry import human_bytes, human_uptime
 from .theme import SPACE, Theme
 from .widgets.approval import ApprovalBar
 from .widgets.charts import Meter, Sparkline
-from .widgets.common import Chip, MicroLabel, StatTile
+from .widgets.common import Chip, EmptyState, MicroLabel, StatTile
 from .widgets.dialogs import ask, show_details
 from .widgets.panel import Column, Panel
 from .widgets.tasks import run_async
@@ -28,7 +28,7 @@ from .widgets.worldmap import WorldView
 
 def _compact_time(stamp: str) -> str:
     if not stamp:
-        return "â€”"
+        return "—"
     text = str(stamp).replace("T", " ")
     return text[:19]
 
@@ -104,7 +104,7 @@ class Dashboard(QWidget):
             layout.setContentsMargins(0, 0, 0, 0)
             layout.setSpacing(6)
             label = MicroLabel(caption, row)
-            value = QLabel("â€”", row)
+            value = QLabel("—", row)
             value.setAlignment(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
             value.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
             layout.addWidget(label)
@@ -140,7 +140,8 @@ class Dashboard(QWidget):
         column = Column(spacing=SPACE["sm"])
         column.setMinimumWidth(420)
 
-        engagement = Panel("Engagement", self.theme, caption="authorised scope")
+        engagement = Panel("Engagement", self.theme, caption="authorised scope",
+                            tier="primary")
         form = QGridLayout()
         form.setHorizontalSpacing(SPACE["md"])
         form.setVerticalSpacing(SPACE["xs"])
@@ -225,17 +226,27 @@ class Dashboard(QWidget):
         bottom.setHandleWidth(6)
         bottom.setChildrenCollapsible(False)
 
-        self.plan_panel = Panel("Plan", self.theme, caption="planner output")
+        self.plan_panel = Panel("Plan", self.theme, caption="planner output",
+                                tier="primary")
+        self.plan_empty = EmptyState(
+            "plan", "No plan yet",
+            "Resolve an in-scope target, then press PLAN. The planner writes the "
+            "ordered actions and their tiers here.", self.theme)
+        self.plan_panel.add(self.plan_empty, 1)
         self.plan_view = LogView(self.theme, max_blocks=4000, wrap=False,
                                  read_only=True)
-        self.plan_view.setPlaceholderText("No plan generated.")
+        self.plan_view.setVisible(False)
         self.plan_panel.add(self.plan_view, 1)
         bottom.addWidget(self.plan_panel)
 
         execution = Panel("Execution", self.theme, caption="gated actions")
+        self.exec_empty = EmptyState(
+            "shield", "Nothing executed",
+            "Gated actions run here, one line each. Every action above tier T1 "
+            "waits for your approval before it starts.", self.theme)
+        execution.add(self.exec_empty, 1)
         self.exec_view = LogView(self.theme, max_blocks=6000, wrap=True)
-        self.exec_view.setPlaceholderText(
-            "Execution output appears here. Every action above T1 asks for approval.")
+        self.exec_view.setVisible(False)
         execution.add(self.exec_view, 1)
 
         self.approval_scroll = QScrollArea(execution.body)
@@ -260,7 +271,7 @@ class Dashboard(QWidget):
         assistant.add(self.chat_view, 1)
         self.ai_model = QComboBox()
         self.ai_model.setEditable(False)
-        self.ai_model.addItem("model â€”")
+        self.ai_model.addItem("model —")
         self.ai_refresh = QPushButton("LIST MODELS")
         self.ai_refresh.setProperty("role", "ghost")
         model_row = QHBoxLayout()
@@ -294,13 +305,14 @@ class Dashboard(QWidget):
         column = Column(spacing=SPACE["sm"])
         column.setMinimumWidth(250)
 
-        world = Panel("Global view", self.theme, caption="schematic Â· asset markers only")
+        world = Panel("Global view", self.theme, caption="schematic · asset markers only")
         self.world = WorldView(self.theme, world.body)
         self.world.setMinimumHeight(150)
         world.add(self.world, 1)
         column.add(world, 0)
 
-        intel = Panel("Target intel", self.theme, caption="resolved facts")
+        intel = Panel("Target intel", self.theme, caption="resolved facts",
+                       tier="quiet")
         self.intel_labels: dict[str, QLabel] = {}
         intel_grid = QGridLayout()
         intel_grid.setVerticalSpacing(2)
@@ -309,7 +321,7 @@ class Dashboard(QWidget):
                 ("target", "TARGET"), ("ips", "RESOLVED"), ("ports", "OPEN PORTS"),
                 ("tls", "TLS"), ("source", "SOURCE"))):
             label = MicroLabel(caption, intel.body)
-            value = QLabel("â€”", intel.body)
+            value = QLabel("—", intel.body)
             value.setWordWrap(True)
             value.setAlignment(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignTop)
             value.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
@@ -323,7 +335,8 @@ class Dashboard(QWidget):
         intel.add_layout(intel_grid)
         column.add(intel, 0)
 
-        operations = Panel("Operations", self.theme, caption="recorded runs")
+        operations = Panel("Operations", self.theme, caption="recorded runs",
+                           tier="quiet")
         self.ops_table = QTableWidget(0, 3, operations.body)
         self.ops_table.setHorizontalHeaderLabels(["TARGET", "STATUS", "STARTED"])
         self.ops_table.verticalHeader().setVisible(False)
@@ -338,7 +351,8 @@ class Dashboard(QWidget):
         operations.add(self.ops_table, 1)
         column.add(operations, 1)
 
-        activity = Panel("Activity", self.theme, caption="event stream")
+        activity = Panel("Activity", self.theme, caption="event stream",
+                         tier="quiet")
         self.activity_view = LogView(self.theme, max_blocks=1200, wrap=True)
         activity.add(self.activity_view, 1)
         column.add(activity, 1)
@@ -391,6 +405,18 @@ class Dashboard(QWidget):
     def _sample(self) -> None:
         self.apply_sample()
 
+    @staticmethod
+    def _show_content(empty: QWidget, content: QWidget,
+                      show_content: bool = True) -> None:
+        """Swap an empty state for real content, and back.
+
+        A panel with nothing in it should say what it will hold rather than show
+        a blank rectangle, but the moment real output arrives the empty state
+        must disappear so it never competes with the data.
+        """
+        empty.setVisible(not show_content)
+        content.setVisible(show_content)
+
     def _render_sample(self, sample) -> None:
         self._last_sample = sample
         tiles = self.tiles
@@ -411,13 +437,13 @@ class Dashboard(QWidget):
         if sample.net_recv is None:
             tiles["net"].set_value("N/A")
         else:
-            tiles["net"].set_value(human_bytes(sample.net_recv), None, unit="/s â†“")
+            tiles["net"].set_value(human_bytes(sample.net_recv), None, unit="/s ↓")
         self.cpu_spark.push(sample.cpu_percent)
         self.cpu_meter.set_value(None if sample.cpu_percent is None
                                  else sample.cpu_percent / 100.0)
         labels = self.sys_labels
-        labels["host"].setText(sample.hostname or "â€”")
-        labels["platform"].setText((sample.platform or "â€”")[:34])
+        labels["host"].setText(sample.hostname or "—")
+        labels["platform"].setText((sample.platform or "—")[:34])
         labels["uptime"].setText(human_uptime(sample.uptime))
         labels["load"].setText(" ".join(f"{v:.2f}" for v in sample.load)
                                if sample.load else "N/A")
@@ -501,7 +527,7 @@ class Dashboard(QWidget):
             if not ask(self, self.theme, "Arm automatic approval",
                        f"Automatic approval at {level} level will apply to every action "
                        "in the configured tiers without a prompt, for this project.\n\n"
-                       "Tiers T0â€“T1 only. Anything T2 and above still asks. The kill "
+                       "Tiers T0–T1 only. Anything T2 and above still asks. The kill "
                        "switch stays in the header and status bar.",
                        "ARM", tone="danger"):
                 return
@@ -529,7 +555,9 @@ class Dashboard(QWidget):
         self._scope_edited()
         self.plan_view.clear_log()
         self.exec_view.clear_log()
-        self.plan_panel.set_caption("scanningâ€¦")
+        self._show_content(self.plan_empty, self.plan_view, show_content=False)
+        self._show_content(self.exec_empty, self.exec_view, show_content=False)
+        self.plan_panel.set_caption("scanning…")
         self.phase_label.setText("PLANNING" if plan_only else "EXECUTING")
         self.ctx.set_status("BUSY", "busy")
         self.ctx.play("submit")
@@ -585,22 +613,24 @@ class Dashboard(QWidget):
                 level = "ok"
             self.exec_view.append_line(text, level)
             self.activity_view.append_line(text, level)
+            self._show_content(self.exec_empty, self.exec_view)
         elif topic == "plan":
             self.plan_view.set_text(str(payload))
-            self.plan_panel.set_caption(f"planner output Â· {len(str(payload).splitlines())} lines")
+            self._show_content(self.plan_empty, self.plan_view)
+            self.plan_panel.set_caption(f"planner output · {len(str(payload).splitlines())} lines")
             self.ctx.play("complete")
         elif topic == "progress":
             if isinstance(payload, dict):
                 self.progress_label.setText(
                     f"SCAN {payload.get('done', 0)}/{payload.get('total', 0)}"
-                    + (f" Â· {payload['port']} open" if payload.get("port") else ""))
+                    + (f" · {payload['port']} open" if payload.get("port") else ""))
         elif topic == "approval":
             if isinstance(payload, ApprovalRequest):
                 self.add_approval(payload)
         elif topic == "approval-resolved":
             if isinstance(payload, ApprovalRequest):
                 self._remove_approval(payload.id)
-                self.ctx.notify(f"{payload.action[:60]} â€” {payload.status}",
+                self.ctx.notify(f"{payload.action[:60]} — {payload.status}",
                                 "ok" if payload.status == "APPROVED" else "danger")
                 self.ctx.play("approve" if payload.status == "APPROVED" else "reject")
         elif topic in ("operation-finished", "operation"):
@@ -705,7 +735,7 @@ class Dashboard(QWidget):
                 f"REASON\n{request.reason}\n\n"
                 f"EVIDENCE\n{request.evidence}\n\n"
                 f"ROLLBACK\n{request.rollback}\n")
-        show_details(self, self.theme, f"Approval Â· {request.tier}", body)
+        show_details(self, self.theme, f"Approval · {request.tier}", body)
 
     # ------------------------------------------------------------- operations
     def _refresh_operations(self) -> None:
@@ -768,7 +798,7 @@ class Dashboard(QWidget):
         if not raw:
             return
         self.resolve_button.setEnabled(False)
-        self.intel_labels["source"].setText("resolvingâ€¦")
+        self.intel_labels["source"].setText("resolving…")
         engine = self.ctx.engine
 
         def work():
@@ -789,7 +819,7 @@ class Dashboard(QWidget):
             self.intel_labels["ports"].setText("not scanned")
             if tls and tls.get("ok"):
                 self.intel_labels["tls"].setText(
-                    f"{str(tls.get('subject', '?'))[:24]} Â· {tls.get('expires', '')[:11]}")
+                    f"{str(tls.get('subject', '?'))[:24]} · {tls.get('expires', '')[:11]}")
             elif tls:
                 self.intel_labels["tls"].setText(str(tls.get("error", "unavailable"))[:36])
             else:
@@ -818,14 +848,14 @@ class Dashboard(QWidget):
     # ------------------------------------------------------------- assistant
     def _list_models(self) -> None:
         self.ai_refresh.setEnabled(False)
-        self.ai_refresh.setText("LISTINGâ€¦")
+        self.ai_refresh.setText("LISTING…")
 
         def done(models) -> None:
             self.ai_refresh.setEnabled(True)
             self.ai_refresh.setText("LIST MODELS")
             self.ai_model.clear()
             for model in models:
-                self.ai_model.addItem(f"{model.name} Â· {model.provider}", model.name)
+                self.ai_model.addItem(f"{model.name} · {model.provider}", model.name)
             if not models:
                 self.ai_model.addItem("no models")
 
@@ -844,7 +874,7 @@ class Dashboard(QWidget):
         if not text:
             return
         model = self.ai_model.currentData() or self.ai_model.currentText()
-        if not model or model in ("model â€”", "unavailable", "no models"):
+        if not model or model in ("model —", "unavailable", "no models"):
             self.ctx.notify("Select a model first (LIST MODELS)", "warn")
             return
         self.ai_input.clear()
@@ -898,7 +928,7 @@ class Dashboard(QWidget):
             self.chat_view.append_line(f"assistant error: {message}", "danger",
                                        timestamp=False)
 
-        self.chat_view.append_line("â€¦", "dim", timestamp=False)
+        self.chat_view.append_line("…", "dim", timestamp=False)
         run_async(self, work, done, failed, name="zeus-ai")
 
     def _assistant_context(self) -> str:

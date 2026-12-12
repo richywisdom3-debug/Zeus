@@ -48,23 +48,40 @@ def chamfer_path(rect: QRectF, chamfer: float = 12.0,
 
 
 class Panel(QFrame):
-    """Outlined surface with title row, caption slot and optional actions."""
+    """Outlined surface with title row, caption slot and optional actions.
+
+    ``tier`` controls how much chrome the surface earns. Not every panel is
+    equally important, and drawing them all with the same outline, brackets and
+    accent rule flattens the hierarchy the interface needs:
+
+    * ``"primary"`` - the surface the operator works in right now: full outline,
+      corner brackets, accent rule.
+    * ``"standard"`` (default) - a normal panel: outline and accent rule, no
+      brackets.
+    * ``"quiet"`` - supporting readouts: no outline at all, separated by space
+      instead of a box, so the eye is not asked to read ten identical frames.
+    """
 
     activated = Signal()
 
     def __init__(self, title: str, theme: Theme, caption: str = "",
                  parent: QWidget | None = None, *, dense: bool = False,
                  scroll: bool = False, chamfer: float = 12.0,
-                 brackets: bool = True):
+                 brackets: bool | None = None, tier: str = "standard"):
         super().__init__(parent)
-        self.setObjectName("Panel")
+        # The tier is known before setObjectName, because the stylesheet gives
+        # #Panel a solid fill: a quiet panel must not inherit it or it would
+        # still paint a box even though paintEvent draws nothing.
+        self._tier = tier if tier in ("primary", "standard", "quiet") else "standard"
+        self.setObjectName("PanelQuiet" if self._tier == "quiet" else "Panel")
         self.setAttribute(Qt.WidgetAttribute.WA_StyledBackground, False)
         self._theme = theme
         self._title = title.upper()
         self._caption = caption.upper()
         self._dense = dense
         self._chamfer = chamfer
-        self._brackets = brackets
+        # Brackets default per tier; an explicit argument still wins.
+        self._brackets = (self._tier == "primary") if brackets is None else brackets
         self._hover = 0.0
         self._active = False
         self._severity = ""
@@ -140,13 +157,20 @@ class Panel(QFrame):
     def set_theme(self, theme: Theme) -> None:
         self._theme = theme
         self.rule.set_theme(theme)
+        # Accent is a hierarchy signal, not decoration. Primary surfaces get the
+        # emerald title; supporting readouts use neutral text so the eye is drawn
+        # to the surface being worked in rather than to ten equal headings.
+        title_colour = (theme.palette.primary if self._tier in ("primary", "standard")
+                        else theme.palette.text_dim)
         self.title_label.setStyleSheet(
-            f"color: {theme.palette.primary}; font-family: '{theme.typography.sans}';"
+            f"color: {title_colour}; font-family: '{theme.typography.sans}';"
             f"font-size: {theme.typography.title_size}pt; font-weight: 700;"
             " letter-spacing: 1.1px;")
         self.caption_label.setStyleSheet(
             f"color: {theme.palette.muted}; font-family: '{theme.typography.mono}';"
             f"font-size: {theme.typography.micro_size}pt; letter-spacing: 0.5px;")
+        # The accent rule on a quiet panel would rebuild the very frame it drops.
+        self.rule.setVisible(self._tier != "quiet")
         self.update()
 
     # ---- hover animation ----
@@ -189,19 +213,32 @@ class Panel(QFrame):
         rect = QRectF(self.rect()).adjusted(0.5, 0.5, -0.5, -0.5)
         path = chamfer_path(rect, self._chamfer)
 
+        # A quiet panel is held apart by space, not by chrome. Drawing the fill
+        # and outline would rebuild the grid of identical boxes that makes the
+        # dashboard read as one repeated template. Its edge appears only when it
+        # carries information: an alert, or the active surface.
+        if self._tier == "quiet" and not (self._active or self._severity):
+            painter.end()
+            return
+
         painter.fillPath(path, QColor(p.panel))
-        border = QColor(p.border)
-        if self._severity == "danger":
-            border = QColor(p.danger)
-        elif self._severity == "warn":
-            border = QColor(p.amber)
-        elif self._active:
-            border = QColor(p.border_active)
-        elif self._hover > 0:
-            border = QColor(
-                int(border.red() + (QColor(p.border_active).red() - border.red()) * self._hover),
-                int(border.green() + (QColor(p.border_active).green() - border.green()) * self._hover),
-                int(border.blue() + (QColor(p.border_active).blue() - border.blue()) * self._hover))
+        if self._tier == "quiet":
+            border = QColor(p.amber if self._severity == "warn"
+                            else p.danger if self._severity == "danger"
+                            else p.border)
+        else:
+            border = QColor(p.border)
+            if self._severity == "danger":
+                border = QColor(p.danger)
+            elif self._severity == "warn":
+                border = QColor(p.amber)
+            elif self._active:
+                border = QColor(p.border_active)
+            elif self._hover > 0:
+                border = QColor(
+                    int(border.red() + (QColor(p.border_active).red() - border.red()) * self._hover),
+                    int(border.green() + (QColor(p.border_active).green() - border.green()) * self._hover),
+                    int(border.blue() + (QColor(p.border_active).blue() - border.blue()) * self._hover))
         painter.setPen(QPen(border, 1))
         painter.setBrush(Qt.BrushStyle.NoBrush)
         painter.drawPath(path)
