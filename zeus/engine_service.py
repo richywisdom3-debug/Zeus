@@ -10,6 +10,7 @@ from __future__ import annotations
 import asyncio
 import importlib.util
 import ipaddress
+import json
 import logging
 import os
 import queue
@@ -27,6 +28,7 @@ from typing import Any, Callable
 from .cache import TTLCache, key_for
 from .constants import engine_path
 from .performance import AdaptiveConcurrency, Metrics, Timer
+from .runtime_isolation import RuntimeIsolator
 
 log = logging.getLogger("zeus.engine")
 
@@ -104,6 +106,10 @@ class EngineService:
         self.metrics = Metrics()
         self.concurrency = AdaptiveConcurrency(minimum=4, maximum=64,
                                                metrics=self.metrics)
+        # Isolated helper processes: one shared isolator so ``close()`` can
+        # cancel and clean up everything the app started.
+        self._isolator: RuntimeIsolator | None = None
+        self._isolator_lock = threading.RLock()
         self._normalize_cache = TTLCache(maxsize=256, ttl=120.0,
                                          metrics=self.metrics, name="normalize")
         self._probe_cache = TTLCache(maxsize=256, ttl=60.0,
@@ -311,6 +317,10 @@ class EngineService:
     def _scan(self, raw: str, timeout: float,
               progress: Callable[[int, int], None] | None) -> ScanResult:
         target = self.normalize(raw)
+        # The genome's scan timeout is the contract unless the caller overrides
+        # it; this is where the gene reaches the probe loop.
+        if timeout is None:
+            timeout = self.scan_timeout
         open_ports = self.scan_ports(target.host, timeout=timeout,
                                      progress=progress)
         findings = []
@@ -393,6 +403,153 @@ class EngineService:
             # is installed, and an empty project id matches no allowlist.
             self.guarded(project_id or "", host, ips)
         return self.executor.run(task)
+
+    # ---- isolated process execution ------------------------------------
+    def isolator(self) -> "RuntimeIsolator":
+        """The shared runtime isolator, created on first use."""
+        with self._isolator_lock:
+            if self._isolator is None:
+                self._isolator = RuntimeIsolator(
+                    audit=self._audit_runtime,
+                    allowed_roots=self.tool_roots() or None)
+            return self._isolator
+
+    def tool_roots(self) -> list[Path]:
+        """Directories a helper process may be launched from."""
+        roots = []
+        for candidate in (getattr(self.engine, "TOOLS", None),
+                          getattr(self.engine, "BASE_DIR", None),
+                          self.engine_dir / "engine", self.engine_dir / "payloads"):
+            if candidate:
+                try:
+                    roots.append(Path(candidate).resolve())
+                except OSError:
+                    continue
+        return [root for root in roots if root.exists()]
+
+    def _audit_runtime(self, event: str, detail: dict) -> None:
+        """Every isolated run is recorded, whether it ran or was refused."""
+        try:
+            db = getattr(self.store, "db", None)
+            if db is not None and hasattr(db, "audit"):
+                db.audit(event, payload=detail)
+            elif db is not None and hasattr(db, "exec"):
+                db.exec("INSERT INTO audit(ts, event, detail) VALUES(?,?,?)",
+                        (time.time(), event, json.dumps(detail, default=str)))
+        except Exception:
+            log.debug("runtime audit not persisted for %s", event, exc_info=True)
+        self._capture("runtime.audit", {"event": event, **detail})
+
+    def run_isolated(self, command, *, project_id: str | None = None,
+                     target: str = "", ips: list[str] | None = None,
+                     purpose: str = "",
+                     limits=None, actor: str = "operator",
+                     input_bytes: bytes | None = None):
+        """Run a helper process inside the sandbox, gated by the execution scope.
+
+        The scope check happens *before* any process exists, so an out-of-scope
+        target never starts a child. Refusals and runs are both audited.
+        """
+        if target:
+            self.guarded(project_id or "", target, ips)
+        from .runtime_isolation import Limits
+
+        return self.isolator().run(
+            command, limits=limits or Limits(), actor=actor, purpose=purpose,
+            input_bytes=input_bytes)
+
+    def isolation_status(self) -> dict[str, Any]:
+        """What this host can actually enforce, for the UI to display."""
+        from .runtime_isolation import platform_capabilities
+
+        caps = platform_capabilities()
+        return {"capabilities": caps,
+                "network_isolation": caps["network_isolation"],
+                "tool_roots": [str(root) for root in self.tool_roots()]}
+
+    # ---- genome → agent fitness coupling -------------------------------
+    def gene_value(self, name: str) -> float:
+        """Read a gene as the running agent currently sees it."""
+        if name == "scan_timeout":
+            return float(self.scan_timeout)
+        if name == "scan_concurrency":
+            return float(self.concurrency.current)
+        if name == "task_workers":
+            return float(self._scan_pool._max_workers)  # noqa: SLF001
+        if name == "rate_rps":
+            return float(getattr(self.executor.limiter, "rps", 0) or 0)
+        if name == "retries":
+            return float(self.executor.retries)
+        if name == "timeout_scale":
+            return float(self.executor.scale)
+        return float(self.genome.get(name))
+
+    def set_gene(self, name: str, value: float) -> None:
+        """Write one gene into the live agent so a fitness run observes it.
+
+        Security-bearing genes are checked here as well as in the registry: an
+        evolved candidate must never be able to disable TLS verification or
+        timing jitter merely by reaching this method.
+        """
+        if name == "verify_tls" and float(value) < 1:
+            raise ValueError("verify_tls must never be disabled")
+        if name == "jitter" and float(value) < 1:
+            raise ValueError("timing jitter must never be disabled")
+        if name == "scan_timeout":
+            self.scan_timeout = max(0.1, min(5.0, float(value)))
+        elif name == "scan_concurrency":
+            self.concurrency.set_maximum(int(value))
+        elif name == "task_workers":
+            self._scan_pool._max_workers = max(1, int(value))  # noqa: SLF001
+        elif name == "rate_rps":
+            limiter = self.executor.limiter
+            limiter.rps = max(1, int(value))
+            limiter.capacity = max(1, int(value))
+        elif name == "retries":
+            self.executor.retries = max(0, int(value))
+        elif name == "timeout_scale":
+            self.executor.scale = max(0.1, float(value))
+        else:
+            # Engine-owned genes land in the engine's own dataclass, which the
+            # planner and recon read directly.
+            self.genome.genes[name] = float(value)
+            self.genome.clamp()
+
+    def fitness_runner(self, project_id: str = ""):
+        """Build a runner that executes one planned task for real.
+
+        Each call plans a single verification task against loopback so a fitness
+        experiment exercises the real executor without touching an engagement.
+        """
+        def runner(task_name: str):
+            from .fitness_harness import RunRecord
+
+            started = time.monotonic()
+            task = self.engine.Task(
+                task_name, "command", [sys.executable, "-c",
+                                       f"print('fitness probe: {task_name}')"],
+                30, 0, "local", "T1595", "enumerate",
+                "Local fitness probe; no network target is contacted.", 0.1)
+            try:
+                result = self.executor.run(task)
+                status = getattr(result, "status", "fail")
+                return RunRecord(task=task_name, status=status,
+                                 ok=status not in ("fail", "timeout", "skip"),
+                                 elapsed=time.monotonic() - started,
+                                 output_len=len(getattr(result, "output", "") or ""))
+            except Exception as exc:
+                return RunRecord(task=task_name, status="fail", ok=False,
+                                 elapsed=time.monotonic() - started, error=str(exc))
+        return runner
+
+    def fitness_harness(self, registry, project_id: str = ""):
+        """A harness bound to this service's live genes and real executor."""
+        from .fitness_harness import FitnessHarness
+
+        return FitnessHarness(registry, runner=self.fitness_runner(project_id),
+                              zget=self.gene_value, zset=self.set_gene,
+                              db=self.store, audit=self._audit_runtime)
+
 
     def payloads(self, lhost: str, lport: int) -> dict[str, str]:
         return self.engine.PayloadFactory(lhost, int(lport)).all()
@@ -496,6 +653,9 @@ class EngineService:
         self._closed = True
         try:
             self.executor.stop.set()
+            if self._isolator is not None:
+                # Kills live children and removes their workdirs.
+                self._isolator.shutdown(timeout=60)
             self._scan_pool.shutdown(wait=False, cancel_futures=True)
             self.opsec.halt_monitors()
             self.store.db.close()

@@ -139,7 +139,37 @@ class SystemWorkspace(Workspace):
             "real operation, never estimated.")
         performance.add(self.perf_note)
         splitter.addWidget(performance)
-        splitter.setSizes([260, 220, 180])
+
+        isolation = Panel("Process isolation", self.theme, caption="enforced vs unavailable")
+        self.isolation_grid = QGridLayout()
+        self.isolation_grid.setHorizontalSpacing(SPACE["md"])
+        self.isolation_grid.setVerticalSpacing(2)
+        self.isolation_labels: dict[str, QLabel] = {}
+        controls = (("workdir", "TEMPORARY WORKDIR"), ("env", "ENVIRONMENT"),
+                    ("timeout", "WALL-CLOCK TIMEOUT"), ("output", "OUTPUT CAP"),
+                    ("job", "JOB OBJECT"), ("rlimits", "POSIX RLIMITS"),
+                    ("privdrop", "PRIVILEGE DROP"), ("netns", "NETWORK NAMESPACE"),
+                    ("jail", "FILESYSTEM JAIL"))
+        for index, (key, caption) in enumerate(controls):
+            label = MicroLabel(caption)
+            value = QLabel("—")
+            value.setStyleSheet(
+                f"color: {self.theme.palette.text_dim}; font-family:"
+                f" '{self.theme.typography.mono}'; font-size:"
+                f" {self.theme.typography.body_size}pt;")
+            self.isolation_grid.addWidget(label, index // 3, (index % 3) * 2)
+            self.isolation_grid.addWidget(value, index // 3, (index % 3) * 2 + 1)
+            self.isolation_labels[key] = value
+        isolation.add_layout(self.isolation_grid)
+        self.isolation_note = MicroLabel(
+            "Controls marked unavailable are shown as unavailable, never assumed. "
+            "A test run is scope-gated and audited.")
+        isolation.add(self.isolation_note)
+        self.isolation_button = QPushButton("VERIFY ISOLATION")
+        self.isolation_button.setProperty("role", "ghost")
+        isolation.add(self.isolation_button)
+        splitter.addWidget(isolation)
+        splitter.setSizes([240, 200, 170, 170])
         root.addWidget(splitter, 1)
 
         self.check_button.clicked.connect(self._run_checks)
@@ -147,6 +177,7 @@ class SystemWorkspace(Workspace):
         self.open_data.clicked.connect(
             lambda: QDesktopServices.openUrl(QUrl.fromLocalFile(str(data_dir()))))
         self.sort_by.currentTextChanged.connect(self._fill_processes)
+        self.isolation_button.clicked.connect(self._verify_isolation)
         self.ctx.theme_changed.connect(self._theme_changed)
 
     def refresh(self) -> None:
@@ -184,6 +215,66 @@ class SystemWorkspace(Workspace):
         labels["data"].setText(str(data_dir()))
         self._fill_processes()
         self._refresh_performance()
+        self._refresh_isolation()
+
+    def _refresh_isolation(self) -> None:
+        """Show which controls the platform enforces; never imply the others."""
+        try:
+            status = self.ctx.engine.isolation_status()
+        except Exception:
+            return
+        caps = status.get("capabilities", {})
+        values = {
+            "workdir": ("on", True), "env": ("allowlist", True),
+            "timeout": ("on", True), "output": ("capped", True),
+            "job": ("on", caps.get("job_objects", False)),
+            "rlimits": ("on" if caps.get("posix_rlimits") else "n/a",
+                        caps.get("posix_rlimits", False)),
+            "privdrop": ("root" if caps.get("privilege_drop") else "n/a",
+                         caps.get("privilege_drop", False)),
+            "netns": ("on" if caps.get("network_isolation") else "unavailable",
+                      caps.get("network_isolation", False)),
+            "jail": ("on" if caps.get("filesystem_jail") else "unavailable",
+                     caps.get("filesystem_jail", False)),
+        }
+        for key, (text, ok) in values.items():
+            label = self.isolation_labels[key]
+            label.setText(text.upper())
+            label.setStyleSheet(
+                f"color: {self.theme.palette.primary if ok else self.theme.palette.text_dim};"
+                f" font-family: '{self.theme.typography.mono}'; font-size:"
+                f" {self.theme.typography.body_size}pt;")
+
+    def _verify_isolation(self) -> None:
+        """Run one harmless command through the sandbox and report the result."""
+        self.isolation_button.setEnabled(False)
+        self.diag.append_line("running isolated probe…", "dim", timestamp=False)
+
+        def work():
+            return self.ctx.engine.isolator().run(
+                [sys.executable, "-c",
+                 "import os; print(os.getcwd()); print(os.environ.get('ZEUS_ISOLATED'))"],
+                purpose="SYSTEM workspace: verify isolation")
+
+        def done(run) -> None:
+            self.isolation_button.setEnabled(True)
+            self.diag.append_line(f"probe exit {run.exit_status} in "
+                                  f"{run.elapsed:.2f}s", "ok" if run.ok else "warn",
+                                  timestamp=False)
+            for control in run.controls_applied:
+                self.diag.append_line(f"APPLIED      {control}", "ok", timestamp=False)
+            for control in run.controls_unavailable:
+                self.diag.append_line(f"UNAVAILABLE  {control}", "dim", timestamp=False)
+            self.diag.append_line(
+                f"workdir removed: {not Path(run.workdir).exists()}", "ok",
+                timestamp=False)
+            self._refresh_isolation()
+
+        def failed(message: str) -> None:
+            self.isolation_button.setEnabled(True)
+            self.diag.append_line(f"probe refused: {message}", "danger", timestamp=False)
+
+        run_async(self, work, done, failed, name="zeus-isolation-probe")
 
     def _refresh_performance(self) -> None:
         try:

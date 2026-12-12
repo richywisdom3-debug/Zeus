@@ -44,8 +44,23 @@ class AppContext(QObject):
         self.vault = self._bootstrap_vault()
         self.registry, self.evolution, self.crypto = self._bootstrap_labs()
         self.scope = self._bootstrap_scope()
+        self.api = self._bootstrap_api()
 
         theme_manager.subscribe(self._on_theme)
+
+    def _bootstrap_api(self):
+        """The interface's only handle on the back end (see zeus.api_boundary).
+
+        Built after the labs so every engine is present; a failure here is
+        reported rather than hidden, and leaves ``self.api`` as ``None`` so the
+        interface can say so instead of silently bypassing the boundary.
+        """
+        try:
+            from .api_backend import build_backend
+            return build_backend(self)
+        except Exception as exc:  # pragma: no cover - surfaced in the UI
+            self.api_error = f"{type(exc).__name__}: {exc}"
+            return None
 
     def _bootstrap_scope(self):
         """Fail-closed execution guard, installed on the engine service.

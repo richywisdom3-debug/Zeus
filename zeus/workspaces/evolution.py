@@ -186,6 +186,36 @@ class EvolutionWorkspace(Workspace):
                                read_only=True)
         layout.addWidget(self.outcome, 1)
 
+        # ---- measured fitness: the genome applied, then really run ----
+        fitness_row = QHBoxLayout()
+        fitness_row.setSpacing(SPACE["xs"])
+        self.fitness_button = QPushButton("MEASURE FITNESS")
+        self.fitness_button.setProperty("role", "secondary")
+        self.fitness_button.setToolTip(
+            "Apply the candidate to the live agent, run a real probe plan, and "
+            "score only the dimensions those runs actually observed.")
+        self.fit_reference = QDoubleSpinBox()
+        self.fit_reference.setRange(0.0, 600.0)
+        self.fit_reference.setDecimals(2)
+        self.fit_reference.setSingleStep(0.5)
+        self.fit_reference.setValue(0.0)
+        self.fit_reference.setSpecialValueText("self-relative")
+        self.fit_reference.setToolTip(
+            "Optional reference wall time for the same plan. When supplied, "
+            "efficiency becomes comparable between experiments.")
+        fitness_row.addWidget(self.fitness_button)
+        fitness_row.addWidget(MicroLabel("REFERENCE S"))
+        fitness_row.addWidget(self.fit_reference)
+        fitness_row.addStretch(1)
+        layout.addLayout(fitness_row)
+
+        self.mapping_label = MicroLabel("")
+        layout.addWidget(self.mapping_label)
+        self.fitness_view = LogView(self.theme, max_blocks=300, wrap=True,
+                                    timestamp=True, read_only=True)
+        layout.addWidget(self.fitness_view, 1)
+        self.fitness_button.clicked.connect(self._measure_fitness)
+
         self.baseline_button.clicked.connect(self._snapshot_live)
         self.propose_button.clicked.connect(self._propose)
         self.recombine_button.clicked.connect(self._recombine)
@@ -193,6 +223,66 @@ class EvolutionWorkspace(Workspace):
         self.promote_button.clicked.connect(self._promote)
         self.rollback_button.clicked.connect(self._rollback)
         return host
+
+    def _mapped_genes(self, genes: dict) -> tuple[list, list]:
+        from ..fitness_harness import GENES_TO_RUNTIME
+
+        mapped = sorted(name for name in genes if name in GENES_TO_RUNTIME)
+        return mapped, sorted(name for name in genes if name not in GENES_TO_RUNTIME)
+
+    def _measure_fitness(self) -> None:
+        """Run a real experiment for the selected candidate."""
+        uid = self.candidate_box.currentData() or self.candidate_box.currentText()
+        if not uid:
+            self.fitness_view.append_line("select a candidate first", "warn",
+                                          timestamp=False)
+            return
+        self.fitness_button.setEnabled(False)
+        self.fitness_view.clear_log()
+        reference = float(self.fit_reference.value()) or None
+
+        def work():
+            from ..fitness_harness import FitnessHarness
+
+            genome = self.ctx.db.genome(uid)
+            if not genome:
+                raise RuntimeError(f"unknown genome {uid}")
+            genes = dict(genome.get("genes") or {})
+            harness: FitnessHarness = self.ctx.engine.fitness_harness(
+                self.ctx.evolution.registry)
+            return harness.run_experiment(
+                uid, genes, ["probe-alpha", "probe-beta", "probe-gamma"],
+                reference_seconds=reference)
+
+        def done(exp) -> None:
+            self.fitness_button.setEnabled(True)
+            self.fitness_view.append_line(
+                f"experiment {exp.uid}  genome {exp.genome_uid}  seed {exp.seed}",
+                "dim", timestamp=False)
+            mapped, unmapped = self._mapped_genes(exp.genes)
+            self.mapping_label.setText(
+                f"{len(mapped)}/{len(exp.genes)} genes reach the runtime · "
+                f"{len(unmapped)} registry-only")
+            for measure in exp.measurements:
+                self.fitness_view.append_line(
+                    f"{measure.name:<18}{measure.value:>6.3f}   "
+                    f"{measure.source} (n={measure.samples})", "ok", timestamp=False)
+            for name in exp.report.missing:
+                self.fitness_view.append_line(
+                    f"{name:<18}  —   unmeasured: no run in this plan observed it",
+                    "dim", timestamp=False)
+            self.fitness_view.append_line(
+                f"fitness {exp.report.total:.4f} ({exp.report.grade}) "
+                f"over {exp.elapsed:.2f}s", "ok", timestamp=False)
+            self.fitness_view.append_line(exp.reproduce(), "dim", timestamp=False)
+            self.refresh()
+
+        def failed(message: str) -> None:
+            self.fitness_button.setEnabled(True)
+            self.fitness_view.append_line(f"measurement failed: {message}", "danger",
+                                          timestamp=False)
+
+        run_async(self, work, done, failed, name="zeus-fitness")
 
     def _build_memory(self) -> QWidget:
         host = QWidget()

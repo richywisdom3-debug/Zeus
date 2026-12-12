@@ -237,9 +237,18 @@ def test_readiness_ratio_reflects_migration_state():
     assert 0.0 < mixed.readiness()[0] < 1.0
 
 
-def test_report_states_that_pqc_is_not_implemented():
+def test_report_states_that_pqc_is_now_implemented():
+    """The report used to say ZEUS did not implement PQC. It does now, so the
+    wording must have changed rather than quietly ageing into a false claim."""
     report = pqc.build_report([pqc.CryptoAsset("tls", "key-exchange", "x25519")])
-    assert "does not implement PQC" in report.render()
+    rendered = report.render()
+    assert "does not implement PQC" not in rendered
+    assert "ML-KEM" in rendered and "ML-DSA" in rendered
+    if pqc.BACKEND_AVAILABLE:
+        assert "native backend" in rendered
+    else:
+        # Without the backend the report must not imply the primitives exist.
+        assert "unavailable" in rendered.lower() or "not available" in rendered.lower()
 
 
 def test_lwe_experiment_contrasts_zero_noise_with_noise():

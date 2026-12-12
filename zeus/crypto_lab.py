@@ -23,6 +23,7 @@ from collections import Counter
 from dataclasses import dataclass, field
 
 from . import crypto_engine as ce
+from . import pqc
 
 # Letter frequency of English text, used only to *rank* candidates.
 ENGLISH = {
@@ -484,5 +485,56 @@ class CryptoLab:
         return {"candidates": [c.as_dict() for c in cands], "kind": "classical",
                 "layers": layers}
 
-    def history(self, limit: int = 100) -> list[dict]:
-        return self.db.experiments(limit=limit)
+    # ---- post-quantum operations: real primitives, no decorative results ----
+    def pqc_backend(self) -> list[tuple[str, str]]:
+        status = pqc.backend_status()
+        if not status["available"]:
+            return [(f"unavailable: {status['detail']}", "warn")]
+        return [
+            (f"backend: {status['detail']}", "ok"),
+            (f"ML-KEM: {', '.join(status['kem'])}", "dim"),
+            (f"signatures: {len(status['signatures'])} parameter sets "
+             "(ML-DSA and SLH-DSA)", "dim"),
+        ]
+
+    def pqc_self_test(self) -> list[tuple[str, str]]:
+        result = pqc.self_test()
+        lines = [(f"{'PASS' if result.ok else 'FAIL'} in {result.elapsed:.2f}s",
+                  "ok" if result.ok else "danger")]
+        lines += [(f"{check.name}: {check.detail}",
+                   "ok" if check.ok else "danger") for check in result.checks]
+        self._record(
+            "Post-quantum self test", "pqc-selftest",
+            {"schemes": sorted({check.name.split()[0] for check in result.checks})},
+            {"ok": result.ok, "checks": len(result.checks),
+             "elapsed": round(result.elapsed, 3)})
+        return lines
+
+    def pqc_hybrid_demo(self) -> list[tuple[str, str]]:
+        pair = pqc.hybrid_keygen("ML-KEM-768")
+        box = pqc.hybrid_encapsulate(pair.x25519_public, pair.kem.public_key)
+        recovered = pqc.hybrid_decapsulate(pair, box.x25519_public, box.ciphertext)
+        tampered = bytearray(box.ciphertext)
+        tampered[0] ^= 0x01
+        try:
+            wrong = pqc.hybrid_decapsulate(pair, box.x25519_public, bytes(tampered))
+            rejected = wrong != recovered
+            tamper_detail = "tampered ciphertext changed the derived secret"
+        except pqc.PqcError:
+            rejected, tamper_detail = True, "tampered ciphertext rejected"
+        lines = [
+            (f"X25519+ML-KEM-768 hybrid: {'PASS' if recovered == box.shared_secret else 'FAIL'}",
+             "ok" if recovered == box.shared_secret else "danger"),
+            (f"X25519 public {len(pair.x25519_public)}B, ML-KEM ct "
+             f"{len(box.ciphertext)}B, shared secret 32B", "dim"),
+            (f"tamper rejection: {tamper_detail}",
+             "ok" if rejected else "danger"),
+        ]
+        self._record("Hybrid KEM demonstration", "pqc-hybrid",
+                     {"kem": "ML-KEM-768", "x25519": True},
+                     {"match": recovered == box.shared_secret,
+                      "tamper_rejected": rejected,
+                      "ciphertext_bytes": len(box.ciphertext)})
+        return lines
+
+    def history(self, limit: int = 100) -> list[dict]:        return self.db.experiments(limit=limit)

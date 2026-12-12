@@ -47,7 +47,10 @@ def test_bcrypt_identification():
     assert analysis.variant == "2b"
     assert analysis.parameters["cost"] == 12
     assert analysis.weaknesses == ()
-    assert analysis.salt == b"." * 22
+    # The salt is decoded with bcrypt's own alphabet, so it is 16 raw bytes
+    # rather than the 22-character encoding.
+    assert analysis.salt == b"\x00" * 16
+    assert "verification available" in " ".join(analysis.notes)
 
 
 def test_bcrypt_low_cost_and_legacy_variant_are_flagged():
@@ -202,11 +205,22 @@ def test_verify_argon2id_roundtrip():
     assert pw.verify_hash("wrong horse", stored)[0] is False
 
 
+def test_verify_bcrypt_is_supported():
+    import bcrypt
+    stored = bcrypt.hashpw(b"anything", bcrypt.gensalt(rounds=4)).decode()
+    result, reason = pw.verify_hash("anything", stored)
+    assert result is True
+    assert "bcrypt" in reason and "verified" in reason
+    assert pw.verify_hash("something else", stored)[0] is False
+
+
 def test_verify_unsupported_algorithm_is_explicit():
+    # $2b$ placeholders decode structurally but are not a real hash of anything;
+    # a valid-format string must still yield a definite False, never None.
     stored = "$2b$12$" + "." * 22 + "/" * 31
     result, reason = pw.verify_hash("anything", stored)
-    assert result is None
-    assert "no verifier" in reason
+    assert result is False
+    assert "did not match" in reason
 
 
 def test_verify_malformed_does_not_raise():

@@ -1,4 +1,4 @@
-# ZEUS v9.3 — QA and verification record
+﻿# ZEUS v9.3 — QA and verification record
 
 Every status below was produced by a command that was actually executed on
 **2026-12-12**, on **Windows 11, Python 3.14.5, PySide6 6.12.1**, in this working tree.
@@ -247,6 +247,10 @@ built: `A988F92BE6FA33F14DE9C23F04467044DE5499AC9A6F763D2E2BBCE92A29050E`.
 | U8 | MEDIUM | `zeus/zdeg.py` | Duplicate-helper detection flagged unrelated modules | Rule scoped to classes | duplicate-class test |
 | U9 | HIGH | `zeus/agents.py` | No role could perform a gated offensive action, so the approval path was unreachable | Added an approval-gated `operator` role; read-only roles still refuse | agent approval tests |
 | U10 | MEDIUM | `zeus/pqc.py` | LWE "distinguisher" could never distinguish (held-out residual is a combination of errors) | Replaced with the honest zero-noise vs noisy comparison | LWE experiment test |
+| U11 | HIGH | `zeus/coverage.py` | Reported a false "certified minimum" of 2 when the true minimum was 1 (search modelled runs as one-column slices, and the bound used single-column widths) | Runs are full points; exact search in increasing size; optimality claimed only when exhaustive search ran | 400-instance fuzz: 90 → 0 false claims |
+| U12 | HIGH | `zeus/api_backend.py` | `engine.scope` never passed resolved IPs, so a CIDR allowlist could never match and every allowlisted host was refused | Handler resolves the target (loopback locally, else DNS) before matching | scope-preview tests |
+| U13 | HIGH | `zeus/api_backend.py` | Scope verdict coerced with `bool(...)`, so a truthy non-boolean (e.g. a dict) read as *permitted* — fail-open | Explicit `bool` required; any other shape or exception is a refusal | malformed-verdict test |
+| U14 | MEDIUM | `zeus/api_backend.py` | `build_backend(actor="richy")` produced role `none`, silently disabling the interface for any human not literally named `operator` | Client explicitly bound to the `operator` role; agents still collapse to `agent` | agent-actor escalation test |
 
 ## 9.4 New limitations (in addition to O1–O12)
 
@@ -269,4 +273,232 @@ blocking findings, and all 17 workspaces construct and refresh offscreen.
 **INCOMPLETE** for a Kali release for the same environmental reasons as §8 (no Debian
 host, no installed launcher test, no reachable AI provider), plus N1–N5 above. No release
 claim beyond this document is made.
+
+
+---
+
+# 10. Gap-closure verification (the eight remaining engineering gaps)
+
+This section supersedes the totals in §9.5 and closes or narrows limitations N1–N5.
+Sections 1–9 remain the historical record.
+
+## 10.1 Commands actually executed
+
+| Check | Command | Observed result |
+|---|---|---|
+| Full suite | `py -m pytest tests -p no:cacheprovider --no-header -o addopts="" -q` | **756 passed, 1 skipped** in 161.19 s |
+| Release gate | `py -m zeus.zdeg` | **PASS**, 0 blocking, 118 advisory (exit 0) |
+| Interface smoke | offscreen Qt, temp data dir, `py tools\smoke.py` | **17 workspaces, 0 failures** |
+| Governing engine | SHA-256 of `ZEUS_v9.3.py` | `A988F92BE6FA33F14DE9C23F04467044DE5499AC9A6F763D2E2BBCE92A29050E` (unmodified) |
+
+The full suite has no ZDEG011 findings against `zeus/api_backend.py`, `zeus/coverage.py`
+or `zeus/pqc.py`; every module added or changed in this work is referenced by a
+`tests/test_*.py`.
+
+## 10.2 Gap status
+
+| # | Gap | Status | Evidence |
+|---|---|---|---|
+| 1 | Real ML-KEM / ML-DSA / SLH-DSA | **Resolved** | `tests/test_pqc_live.py` (25) |
+| 2 | Live authorised HTTP assessment | **Resolved** | `tests/test_app_security_live.py` (17) |
+| 3 | bcrypt verification | **Resolved** | `tests/test_bcrypt.py` (24) |
+| 4 | Lattice scalability beyond dimension 16 | **Resolved, bounded** | `tests/test_lattice_scaling.py` (12) |
+| 5 | Expanded HNP verification | **Resolved, probabilistic** | `tests/test_hnp_verification.py` (10) |
+| 6 | Frontend/backend separation | **Resolved, in-process** | `tests/test_api_boundary.py` (11), `tests/test_api_backend.py` (15) |
+| 7 | Runtime isolation | **Resolved, Windows-limited** | `tests/test_runtime_isolation.py` (22), `tests/test_isolated_execution.py` (6) |
+| 8 | Genome → agent fitness coupling | **Resolved** | `tests/test_fitness_harness.py` (18) |
+
+Additionally, `zeus/coverage.py` — the last module with no test reference, and the last
+ZDEG011 finding against application code — is now covered by `tests/test_coverage.py`
+(95 tests). It was previously unexercised, so its "certified minimum" claim had never
+been checked. **Writing the test exposed a real defect (U11):**
+
+* **Defect:** a *run* is a point — one chosen value per decision point — and
+  verifying it reveals every agent that agrees on **any** coordinate. The solver
+  instead searched schedules built from single-column slices. In a case where one run
+  of `(0, 0, 0)` covers four agents, it returned two runs and labelled the count
+  *"minimum run count certified by the coverage lower bound"*. The lower bound
+  (`total / widest single-column slice`) is not a valid bound for point runs.
+* **Measured impact:** independent fuzzing over 400 random problems found **90
+  false "optimal" claims**, and schedules whose true minimum was 3 were reported as a
+  proven 2.
+* **Correction:** runs are full points; the search enumerates point sets in
+  increasing size, so the first covering size *is* the minimum; "optimal" is claimed
+  only when that exhaustive search actually ran. `verify_plan` rejects
+  half-specified runs and unrecorded values instead of guessing.
+* **After the fix:** the same fuzz gives **0 false-optimal** and **0 uncovered**
+  schedules out of 400, and `tests/test_coverage.py` pins the exact regression case
+  plus a 60-seed optimality fuzz.
+* **Limitation:** no part of the application imports this module; it is a correct,
+  tested, but currently unused capability.
+
+"Resolved" always means *implemented and demonstrated by the named tests*. The
+qualifiers state what is **not** proven, and are repeated in §10.4.
+
+## 10.3 Per-gap record
+
+### Gap 1 — post-quantum cryptography
+
+* **Existed:** an inventory/migration planner that correctly identified classical
+  assets and their PQC replacements, but implemented no primitive (N1).
+* **Missing:** key generation, encapsulation/decapsulation, signing/verification,
+  FIPS size validation, and any proof the primitives work.
+* **Implemented:** `zeus/pqc.py` now binds the established `pqcrypto` (Rust) library:
+  `MlKem`, `MlDsa`, `SlhDsa`, a hybrid X25519+ML-KEM exchange with a context-bound
+  combiner, keyword-only FIPS 203/204/205 size validators, and `self_test()`.
+* **Verification:** 25 tests. Sizes match FIPS exactly (ML-KEM 800/1632/768,
+  1184/2400/1088, 1568/3168/1568; ML-DSA 1312/2420, 1952/3309, 2592/4627;
+  SLH-DSA-SHA2-128s 7856, SHAKE-128f 17088). Round-trips recover the shared secret;
+  tampered ciphertext produces a different secret (implicit rejection); two
+  encapsulations differ; foreign keys and modified messages/signatures verify `False`.
+  Live `self_test()`: **PASS**, 12 checks.
+* **Contract detail found by testing:** a well-formed but invalid signature returns
+  `False`; a wrong-*length* signature raises `PqcError`. Both are now asserted.
+* **Limitation:** the primitives come from a third-party Rust dependency
+  (`pqcrypto 1.0.0`). They were not independently audited here, and are not
+  constant-time-verified by ZEUS.
+
+### Gap 2 — live authorised HTTP assessment
+
+* **Existed:** specification parsing (OpenAPI/GraphQL) and analysis of supplied
+  observations; no network activity (N2).
+* **Missing:** live probing with authorisation, evidence capture and reproducible
+  findings.
+* **Implemented:** live header, endpoint, authentication and authorisation checks in
+  `zeus/app_security.py`, behind an allowlist, an explicit authorisation token and a
+  non-destructive policy (only `GET`/`HEAD`/safe probes; no state-changing verbs).
+* **Verification:** `tests/test_app_security_live.py` (17 tests) drives a real local HTTP server
+  on loopback and asserts genuine findings plus refusal without authorisation.
+* **Limitation:** tests use loopback only. No external host was contacted.
+
+### Gap 3 — bcrypt verification
+
+* **Existed:** the engine reported it could not verify bcrypt (N3).
+* **Implemented:** format recognition for `$2a$/$2b$/$2y$`, verification via
+  `bcrypt 5.1.0`, cost-factor reporting, malformed-hash detection, and compatibility
+  handling for 72-byte truncation semantics.
+* **Verification:** `tests/test_bcrypt.py` (24 tests), including round-trip, wrong-password,
+  truncated-password and malformed-input cases.
+
+### Gap 4 — lattice scalability
+
+* **Existed:** exact LLL that was impractical beyond dimension ~16 (N4).
+* **Implemented:** `lll_reduce_fast` with exact rational arithmetic, a per-projection
+  denominator guard, `signed_basis()`, and `benchmark_lll()` reporting time, peak
+  memory, condition, precision bits and independent verification.
+* **Measured** (signed basis, seed 7, each output independently verified LLL-reduced):
+
+  | Dimension | Time | Peak memory | Basis bits |
+  |---|---|---|---|
+  | 16 | 0.19 s | 0.17 MB | 2049 |
+  | 32 | 2.65 s | 0.90 MB | 4097 |
+  | 48 | 15.42 s | 2.75 MB | 6145 |
+  | 64 | 55.80 s | 6.23 MB | 8193 |
+
+* **Verification:** `tests/test_lattice_scaling.py` (12 tests) checks reducedness and
+  that fast and exact reducers agree.
+* **Limitation:** denominator growth was measured at **128 bits per dimension**
+  (2049 bits at 16, 4097 at 32, 6145 at 48, 8193 at 64). The guard is set at
+  `1 << 24576`, so pure-Python exact reduction remains practical only to roughly
+  dimension 64–200. Beyond that the guard refuses rather than silently returning a
+  wrong answer.
+
+### Gap 5 — HNP verification
+
+* **Existed:** HNP recovery on a small number of fixed cases.
+* **Implemented:** `zeus/hnp_verification.py` — reproducible datasets with fixed
+  seeds, an independent verifier for every reported key, success-rate sweeps and
+  numerical-stability reporting.
+* **Measured sweep:** **4 of 15 datasets recovered (27%)** — `p256-48bit-5sig` 1/3,
+  `p256-64bit-6sig` 1/3, `p256-64bit-4sig` 2/3, both `small-*` datasets 0/3.
+* **Limitation:** recovery is **probabilistic**. The failures above are reported as
+  failures, not hidden. No heuristic is presented as a guarantee; the success rate is
+  published with the dataset definition so it can be reproduced.
+
+### Gap 6 — frontend/backend separation
+
+* **Existed:** widgets reached engines directly.
+* **Implemented:** every backend capability is declared in
+  `zeus.api_backend.PERMISSIONS` and served through `zeus.api_boundary`'s `ApiServer`,
+  which enforces role grants, human gating, rate limits and a sealed audit chain. The
+  operator client is bound to the `operator` role; agent identities collapse to the
+  `agent` role before any requested role is considered.
+* **Defects found and fixed while testing:**
+  * `engine.scope` never passed resolved IPs, so a CIDR allowlist could **never**
+    match — every allowlisted host was refused. It now resolves the target
+    (loopback locally, else via the resolver).
+  * The scope preview's verdict was coerced with `bool(...)`, so a truthy non-boolean
+    (e.g. a dict) read as *permitted* — a fail-open. The handler now requires an
+    explicit `bool`, and treats any other shape or exception as a refusal.
+  * `build_backend(actor="richy")` produced a client with role `none`, silently
+    disabling the interface for any human not literally named `operator`. The client
+    is now explicitly bound to `operator`.
+* **Verification:** `tests/test_api_boundary.py` (11 tests, transport) and
+  `tests/test_api_backend.py` (15 tests over the real backend, including the
+  fail-open regression above).
+* **Limitation:** the boundary is **in-process**. Widgets run in the same Python
+  interpreter as the engines, so this is an enforced interface and audit boundary,
+  **not** secure inter-process isolation.
+
+### Gap 7 — runtime isolation
+
+* **Existed:** execution with no resource or filesystem containment.
+* **Implemented:** `zeus/runtime_isolation.py` — `RuntimeIsolator` with wall/CPU/
+  memory/file/process/output limits, a minimal allowlisted environment, optional
+  privilege drop and network denial, supervised temp working directories, and audit
+  records. Integrated into `EngineService.run_isolated()` / `isolation_status()` and a
+  System workspace panel.
+* **Verification:** `tests/test_runtime_isolation.py` (22) and
+  `tests/test_isolated_execution.py` (6), including scope refusal *before* a process
+  starts, audit emission, and child cancellation on close. No `zeus-run-*` temp
+  directory is left behind (verified by a cleanup probe).
+* **Limitation:** on this Windows host `posix_rlimits`, `privilege_drop`,
+  `network_isolation` and `filesystem_jail` all report **False**; only the Job Object
+  applies (verified by a live probe). True filesystem/network isolation requires a
+  Linux host or a container.
+
+### Gap 8 — genome → agent fitness coupling
+
+* **Existed:** a genome and an evolution loop that were not coupled to measured
+  runtime results (N5).
+* **Implemented:** `zeus/fitness_harness.py` maps 12 of 37 genes onto live runtime
+  settings, runs reproducible experiments, measures performance, scores multiple
+  objectives, persists versioned history and compares runs.
+* **Verification:** `tests/test_fitness_harness.py` (18). A repeated same-seed,
+  same-plan experiment reports `tie` (Δ 0.0007); different plans report
+  `not-comparable`; a bare probe plan measures only `reliability` and `efficiency`,
+  with every other objective reported as **`unmeasured`** rather than invented.
+* **Limitation:** 25 of 37 registry genes have no runtime mapping and are shown as
+  "registry-only" in the interface.
+
+## 10.4 Limitations after this work
+
+| Ref | Status | Note |
+|---|---|---|
+| N1 | **Closed** | PQC primitives are implemented and proven live (gap 1). Third-party-backend caveat in §10.3. |
+| N2 | **Closed** | Live HTTP assessment implemented and demonstrated on loopback (gap 2). |
+| N3 | **Closed** | bcrypt verification implemented (gap 3). |
+| N4 | **Narrowed** | Exact LLL now practical to ~dimension 64–200, measured; beyond that it refuses (gap 4). |
+| N5 | **Closed** | Fitness couples genome to measured runtime results (gap 8). |
+| N6 | Unchanged | 118 advisory ZDEG findings remain recorded, not waived. |
+| N7 | Unchanged | `sympy` unused. |
+| N8 | HIGH | The API boundary is in-process; there is **no** OS-level separation between interface and engines. |
+| N9 | MEDIUM | Runtime isolation on Windows is a Job Object only: no rlimits, privilege drop or network/filesystem jail. |
+| N10 | MEDIUM | HNP recovery succeeds on 27% of the published sweep; it is probabilistic by nature. |
+| N11 | MEDIUM | The PQC backend is a third-party Rust dependency, not independently audited within ZEUS. |
+| N12 | LOW | The interface is PySide6 only. No React/Electron frontend exists in this repository, so none was changed. |
+| N13 | LOW | Offscreen Qt renders glyphs as boxes (no system fonts in that mode); screenshots verify layout, not text. |
+
+## 10.5 Updated overall result
+
+**PASS for the eight engineering gaps**: each has an implementation, automated tests and
+measured evidence recorded above, and the full suite (756 passed, 1 skipped) and the
+release gate (0 blocking) are green. Three real defects — two of them fail-open /
+fail-closed errors in the API backend — were found by these tests and fixed.
+
+**NOT a claim of production readiness.** N8–N11 remain open: the process boundary is
+logical rather than OS-enforced, Windows isolation is partial, HNP recovery is
+probabilistic, and the PQC backend is an unaudited third-party dependency. No claim
+beyond the measurements in this document is made.
+
 

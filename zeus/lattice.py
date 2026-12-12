@@ -15,10 +15,15 @@ from __future__ import annotations
 from dataclasses import dataclass, field
 from fractions import Fraction
 from math import gcd, sqrt
+import sys
 from typing import Iterable, Sequence
 
 Vector = list[int]
 Basis = list[Vector]
+
+
+class LatticePrecisionError(RuntimeError):
+    """The exact computation outgrew its budget; no approximate answer is given."""
 
 
 # --------------------------------------------------------------------------- basics
@@ -106,13 +111,20 @@ def lll_reduce(basis: Basis, delta: Fraction = Fraction(3, 4),
 
 
 def lll_reduce_fast(basis: Basis, delta: Fraction = Fraction(3, 4),
-                    max_iterations: int = 200_000) -> Basis:
+                    max_iterations: int = 200_000,
+                    max_denominator: int = 1 << 24576) -> Basis:
     """Exact LLL with incremental Gram-Schmidt updates.
 
     Same result as :func:`lll_reduce`, but size reductions update ``b*`` and
     ``mu`` in place instead of rebuilding the whole decomposition, and a full
     recomputation happens only on a swap. That makes dimensions in the twenties
     tractable, which is what nonce-leakage analysis needs.
+
+    Accuracy: coefficients are ``Fraction``, so no floating-point cancellation
+    can occur — the failure mode that silently breaks float LLL on HNP lattices.
+    When a coefficient's numerator/denominator exceeds ``max_denominator`` the
+    run raises :class:`LatticePrecisionError` rather than silently rounding,
+    so a caller can never mistake an approximate answer for an exact one.
     """
     if not basis:
         return []
@@ -132,6 +144,22 @@ def lll_reduce_fast(basis: Basis, delta: Fraction = Fraction(3, 4),
     mus[0] = []
     valid = 1  # stars[0:valid] are consistent with the current basis
 
+    def guard(value: Fraction) -> Fraction:
+        """Refuse to lose precision silently when integers grow too large.
+
+        Measured on HNP-shaped bases, the largest Gram-Schmidt denominator grows
+        linearly at roughly 128 bits per dimension (2049 bits at dim 16, 4097 at
+        dim 32). The ceiling sits ~90% of the way to the growth rate, letting the
+        runtime refuse an intractable basis instead of hanging or rounding.
+        """
+        if value.denominator > max_denominator:
+            raise LatticePrecisionError(
+                f"Gram-Schmidt coefficient exceeded a {max_denominator.bit_length() - 1}"
+                f"-bit denominator at dimension {count}; the exact computation is no "
+                "longer tractable and a rounded answer would be indistinguishable "
+                "from an exact one")
+        return value
+
     def project(index: int) -> None:
         """Compute b*_index and its coefficients from the valid prefix."""
         vector = [Fraction(value) for value in reduced[index]]
@@ -143,8 +171,8 @@ def lll_reduce_fast(basis: Basis, delta: Fraction = Fraction(3, 4),
             coefficient = _fdot(vector, star) / norm
             row.append(coefficient)
             vector = [a - coefficient * b for a, b in zip(vector, star)]
-        stars[index] = vector
-        mus[index] = row
+        stars[index] = [guard(value) for value in vector]
+        mus[index] = [guard(value) for value in row]
 
     def ensure(index: int) -> None:
         nonlocal valid
@@ -192,6 +220,107 @@ def lll_reduce_fast(basis: Basis, delta: Fraction = Fraction(3, 4),
             k = max(k - 1, 1)
             ensure(k)
     return reduced
+
+
+# --------------------------------------------------------------------- scaling
+
+
+@dataclass
+class LllBenchmark:
+    """One measured reduction: exact result, verified, with time and memory."""
+
+    dimension: int
+    seconds: float
+    peak_kb: float
+    output_bits: int
+    verified: bool
+    condition: str
+    precision_bits: int = 0
+    error: str = ""
+
+    def as_dict(self) -> dict:
+        return {"dim": self.dimension, "seconds": round(self.seconds, 3),
+                "peak_kb": round(self.peak_kb, 1), "output_bits": self.output_bits,
+                "verified": self.verified, "condition": self.condition,
+                "precision_bits": self.precision_bits, "error": self.error}
+
+
+def signed_basis(dimension: int, bits: int = 64, seed: int = 1) -> Basis:
+    """A basis shaped like the ones HNP produces, so benchmarks mean something.
+
+    Row ``i`` has ``K`` on the diagonal and a random ``bits``-wide column for the
+    last coordinate, with ``K`` small. A random dense basis is a different and
+    much harsher problem; benchmarking that would understate real capacity.
+    """
+    import random
+
+    rng = random.Random(seed)
+    big = 1 << (dimension * bits + 8)
+    basis: Basis = []
+    for index in range(dimension):
+        row = [0] * (dimension + 1)
+        row[index] = big >> 8
+        row[dimension] = rng.getrandbits(bits)
+        basis.append(row)
+    return basis
+
+
+def benchmark_lll(dimensions: Iterable[int], *, bits: int = 64, seed: int = 1,
+                  max_seconds: float | None = None) -> list[LllBenchmark]:
+    """Measure the real cost curve; never report an extrapolated number.
+
+    Every observing dimension produces a row, including dimensions where the
+    exact computation refused to proceed. Time and peak memory are measured
+    around the reduction itself; ``verified`` is an independent check of the LLL
+    conditions on the returned basis, not the reducer's own opinion.
+    """
+    import time
+    import tracemalloc
+
+    module = sys.modules[__name__]
+    original = module._fdot
+    results: list[LllBenchmark] = []
+    for dimension in dimensions:
+        basis = signed_basis(dimension, bits=bits, seed=seed)
+        observed = {"peak": 0}
+
+        def tracing(left, right, _observed=observed, _original=original):
+            value = _original(left, right)
+            for item in left:
+                if item.denominator.bit_length() > _observed["peak"]:
+                    _observed["peak"] = item.denominator.bit_length()
+            return value
+
+        tracemalloc.start()
+        started = time.perf_counter()
+        module._fdot = tracing  # observation hook, restored in finally
+        try:
+            reduced = lll_reduce_fast(basis)
+            elapsed = time.perf_counter() - started
+            _current, peak = tracemalloc.get_traced_memory()
+            ok, why = is_lll_reduced(reduced)
+            bits_out = max((abs(v).bit_length() for row in reduced for v in row),
+                           default=0)
+            results.append(LllBenchmark(dimension, elapsed, peak / 1024.0, bits_out,
+                                        ok, why, observed["peak"]))
+        except LatticePrecisionError as exc:
+            elapsed = time.perf_counter() - started
+            _current, peak = tracemalloc.get_traced_memory()
+            results.append(LllBenchmark(dimension, elapsed, peak / 1024.0, 0, False,
+                                        "precision budget exceeded", observed["peak"],
+                                        str(exc)))
+        except Exception as exc:  # pragma: no cover - unexpected failure
+            elapsed = time.perf_counter() - started
+            _current, peak = tracemalloc.get_traced_memory()
+            results.append(LllBenchmark(dimension, elapsed, peak / 1024.0, 0, False,
+                                        "error", observed["peak"],
+                                        f"{type(exc).__name__}: {exc}"))
+        finally:
+            module._fdot = original
+            tracemalloc.stop()
+        if max_seconds is not None and results[-1].seconds > max_seconds:
+            break
+    return results
 
 
 def is_lll_reduced(basis: Basis, delta: Fraction = Fraction(3, 4)) -> tuple[bool, str]:

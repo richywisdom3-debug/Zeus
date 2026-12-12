@@ -55,6 +55,7 @@ class CryptographyWorkspace(Workspace):
         self.tabs.addTab(self._build_lab(), "CTF LAB")
         self.tabs.addTab(self._build_math(), "MATHEMATICS")
         self.tabs.addTab(self._build_audit(), "AUDIT")
+        self.tabs.addTab(self._build_pqc(), "POST-QUANTUM")
         self.tabs.addTab(self._build_assistant(), "ASSISTANT")
         self.tabs.addTab(self._build_history(), "EXPERIMENTS")
         root.addWidget(self.tabs, 1)
@@ -149,6 +150,81 @@ class CryptographyWorkspace(Workspace):
                                     timestamp=False, read_only=True)
         layout.addWidget(self.math_output, 1)
         return host
+
+    def _build_pqc(self) -> QWidget:
+        host = QWidget()
+        layout = QVBoxLayout(host)
+        layout.setContentsMargins(0, 0, 0, 0)
+        layout.setSpacing(SPACE["sm"])
+
+        status_panel = Panel("Backend", self.theme, caption="native implementations")
+        self.pqc_status = LogView(self.theme, max_blocks=40, wrap=True,
+                                  timestamp=False, read_only=True)
+        status_panel.add(self.pqc_status, 1)
+        layout.addWidget(status_panel)
+
+        keys_panel = Panel("Post-quantum self test", self.theme,
+                           caption="real keygen, encapsulation and signatures")
+        self.pqc_log = LogView(self.theme, max_blocks=400, wrap=True,
+                               timestamp=False, read_only=True)
+        keys_panel.add(self.pqc_log, 1)
+        buttons = QHBoxLayout()
+        buttons.setSpacing(SPACE["xs"])
+        self.pqc_test_button = QPushButton("RUN SELF TEST")
+        self.pqc_test_button.setProperty("role", "primary")
+        self.pqc_test_button.clicked.connect(self._pqc_self_test)
+        self.pqc_hybrid_button = QPushButton("HYBRID KEM DEMO")
+        self.pqc_hybrid_button.setProperty("role", "ghost")
+        self.pqc_hybrid_button.clicked.connect(self._pqc_hybrid)
+        buttons.addStretch(1)
+        buttons.addWidget(self.pqc_hybrid_button)
+        buttons.addWidget(self.pqc_test_button)
+        keys_panel.add_layout(buttons)
+        layout.addWidget(keys_panel, 1)
+
+        self.pqc_log.append_line(
+            "ML-KEM (FIPS 203), ML-DSA (FIPS 204) and SLH-DSA (FIPS 205) are "
+            "executed by the native backend. Run the self test to verify sizes, "
+            "round-trips and tamper rejection.", "dim", timestamp=False)
+        for line, tone in self.ctx.crypto.pqc_backend():
+            self.pqc_status.append_line(line, tone, timestamp=False)
+        return host
+
+    def _pqc_self_test(self) -> None:
+        self.pqc_test_button.setEnabled(False)
+        self.pqc_log.clear_log()
+        self.pqc_log.append_line("running ML-KEM, ML-DSA and SLH-DSA checks...",
+                                 "dim", timestamp=False)
+        self._pqc_run(lambda: self.ctx.crypto.pqc_self_test(),
+                      self._pqc_shown, self._pqc_failed, self.pqc_test_button)
+
+    def _pqc_hybrid(self) -> None:
+        self.pqc_hybrid_button.setEnabled(False)
+        self.pqc_log.clear_log()
+        self._pqc_run(lambda: self.ctx.crypto.pqc_hybrid_demo(),
+                      self._pqc_shown, self._pqc_failed, self.pqc_hybrid_button)
+
+    def _pqc_run(self, work, on_done, on_error, button) -> None:
+        def done(value):
+            button.setEnabled(True)
+            on_done(value)
+
+        def failed(detail: str) -> None:
+            button.setEnabled(True)
+            on_error(detail)
+
+        run_async(self, work, on_done=done, on_error=failed)
+
+    def _pqc_shown(self, report) -> None:
+        self.pqc_log.clear_log()
+        for line, tone in report:
+            self.pqc_log.append_line(line, tone, timestamp=False)
+
+    def _pqc_failed(self, detail: str) -> None:
+        self.pqc_log.clear_log()
+        self.pqc_log.append_line(f"post-quantum operation failed: {detail}",
+                                 "danger", timestamp=False)
+        self.notify("Post-quantum operation failed", "err")
 
     def _build_audit(self) -> QWidget:
         host = QWidget()

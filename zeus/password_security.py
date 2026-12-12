@@ -10,8 +10,10 @@ only for algorithms this installation can actually compute:
 * scrypt via ``hashlib``.
 * Legacy ``crypt(3)`` schemes (md5crypt/sha256crypt/sha512crypt) are parsed and
   assessed, never cracked.
-* bcrypt is parsed and assessed. Verification is **not** implemented because no
-  bcrypt implementation is available; the result says so instead of guessing.
+* bcrypt (``$2a$``/``$2b$``/``$2y$``, legacy ``$2x$``) is parsed, assessed and
+  verified with the ``bcrypt`` package when installed. Cost bounds, the 72-byte
+  password limit and malformed strings are reported explicitly; passwords are
+  never silently truncated.
 
 Entropy estimates are heuristics. They are reported with their assumptions and
 an explicit confidence, never as a guarantee of crack time.
@@ -41,6 +43,20 @@ try:
     HAVE_CRYPTO = True
 except Exception:  # pragma: no cover - host dependent
     HAVE_CRYPTO = False
+
+try:
+    import bcrypt as _bcrypt
+    HAVE_BCRYPT = True
+    BCRYPT_VERSION = getattr(_bcrypt, "__version__", "unknown")
+except Exception:  # pragma: no cover - host dependent
+    _bcrypt = None
+    HAVE_BCRYPT = False
+    BCRYPT_VERSION = "unavailable"
+
+BCRYPT_MIN_COST = 4
+BCRYPT_MAX_COST = 31
+BCRYPT_MAX_PASSWORD_BYTES = 72
+BCRYPT_ALPHABET = "./ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789"
 
 
 # OWASP Password Storage Cheat Sheet (2023) minimums, kept as named constants so
@@ -139,6 +155,74 @@ _LDAP = re.compile(r"^\{([A-Z0-9-]+)\}(.+)$")
 _HEX = re.compile(r"^[0-9a-fA-F]+$")
 
 
+def _bcrypt_b64decode(text: str) -> bytes:
+    """Decode bcrypt's base64 variant (alphabet ``./A-Za-z0-9``)."""
+    bits = 0
+    value = 0
+    output = bytearray()
+    for char in text.rstrip("="):
+        index = BCRYPT_ALPHABET.find(char)
+        if index < 0:
+            raise ValueError(f"invalid bcrypt base64 character {char!r}")
+        value = (value << 6) | index
+        bits += 6
+        if bits >= 8:
+            bits -= 8
+            output.append((value >> bits) & 0xFF)
+    return bytes(output)
+
+
+@dataclass(frozen=True)
+class BcryptCheck:
+    """Structural validation of a bcrypt string, independent of verification."""
+
+    valid: bool
+    variant: str
+    cost: int
+    salt: bytes
+    problems: tuple[str, ...]
+    backend: str
+
+    def describe(self) -> str:
+        if self.valid:
+            return (f"bcrypt {self.variant} cost {self.cost}, "
+                    f"{len(self.salt)}-byte salt, backend {self.backend}")
+        return "malformed bcrypt hash: " + "; ".join(self.problems)
+
+
+def bcrypt_status() -> dict[str, object]:
+    """Describe the installed bcrypt backend and its enforced bounds."""
+    return {"available": HAVE_BCRYPT, "version": BCRYPT_VERSION,
+            "min_cost": BCRYPT_MIN_COST, "max_cost": BCRYPT_MAX_COST,
+            "max_password_bytes": BCRYPT_MAX_PASSWORD_BYTES,
+            "variants": ("2", "2a", "2b", "2x", "2y")}
+
+
+def validate_bcrypt(stored: str) -> BcryptCheck:
+    """Recognise and structurally validate a bcrypt hash. Never raises."""
+    text = (stored or "").strip()
+    match = _BCRYPT.match(text)
+    if match is None:
+        return BcryptCheck(False, "", 0, b"", ("does not match the bcrypt format",),
+                           BCRYPT_VERSION)
+    variant_text, cost_text, salt_text, _digest = match.groups()
+    variant = variant_text or "2"
+    cost = int(cost_text)
+    problems: list[str] = []
+    try:
+        salt = _bcrypt_b64decode(salt_text)
+    except ValueError as exc:
+        salt = b""
+        problems.append(str(exc))
+    if len(salt) != 16:
+        problems.append(f"salt decodes to {len(salt)} bytes, bcrypt requires 16")
+    if not BCRYPT_MIN_COST <= cost <= BCRYPT_MAX_COST:
+        problems.append(f"cost {cost} outside the valid range "
+                        f"{BCRYPT_MIN_COST}-{BCRYPT_MAX_COST}")
+    return BcryptCheck(not problems, variant, cost, salt, tuple(problems),
+                       BCRYPT_VERSION)
+
+
 def _b64(value: str) -> bytes:
     padding = "=" * (-len(value) % 4)
     # validate=True: without it Python silently discards non-alphabet characters,
@@ -190,21 +274,28 @@ def identify_hash(value: str) -> HashAnalysis:
 
     match = _BCRYPT.match(text)
     if match:
-        variant, cost_text, salt_text, _digest = match.groups()
-        cost = int(cost_text)
-        variant_name = variant.lstrip("$")
+        variant, cost_text, _salt_text, _digest = match.groups()
+        check = validate_bcrypt(text)
+        variant_name = variant or "2"
         weaknesses = []
-        if cost < OWASP_BCRYPT_COST:
-            weaknesses.append(f"cost {cost} below OWASP minimum {OWASP_BCRYPT_COST}")
-        elif cost < RECOMMENDED_BCRYPT_COST:
-            weaknesses.append(f"cost {cost} below recommended {RECOMMENDED_BCRYPT_COST}")
+        if check.cost < OWASP_BCRYPT_COST:
+            weaknesses.append(f"cost {check.cost} below OWASP minimum {OWASP_BCRYPT_COST}")
+        elif check.cost < RECOMMENDED_BCRYPT_COST:
+            weaknesses.append(f"cost {check.cost} below recommended {RECOMMENDED_BCRYPT_COST}")
         if variant_name in {"2", "2a"}:
             weaknesses.append("legacy bcrypt variant; prefer $2b$")
+        if variant_name == "2x":
+            weaknesses.append("historic buggy variant ($2x$); migrate to $2b$")
+        if HAVE_BCRYPT:
+            note = (f"verification available (bcrypt {BCRYPT_VERSION})" if check.valid
+                    else "malformed bcrypt hash; verification will fail")
+        else:
+            note = "bcrypt package is not installed; hash cannot be verified"
         return HashAnalysis(
-            "bcrypt", variant=variant_name or "2b",
-            parameters={"cost": cost}, salt=salt_text.encode(),
+            "bcrypt", variant=variant_name,
+            parameters={"cost": check.cost}, salt=check.salt,
             digest_length=23, weaknesses=tuple(weaknesses),
-            notes=("no bcrypt implementation is installed; hash not verified",))
+            notes=(note,), confidence=0.95 if check.valid else 0.4)
 
     match = _SCRYPT.match(text)
     if match:
@@ -306,6 +397,13 @@ def identify_hash(value: str) -> HashAnalysis:
                                 weaknesses=("unsalted general-purpose hash; not a "
                                             "password KDF",),
                                 notes=("could also be a non-password digest",))
+    if text.startswith(("$2a$", "$2b$", "$2x$", "$2y$", "$2$")):
+        return HashAnalysis(
+            "bcrypt", variant=text[1:3],
+            confidence=0.3,
+            notes=("malformed bcrypt hash: expected $2b$CC$<22 salt><31 digest> "
+                   f"but got {len(text)} characters",),
+            weaknesses=("truncated or corrupt bcrypt string",))
     return HashAnalysis("unknown", confidence=0.0)
 
 
@@ -498,6 +596,22 @@ def verify_hash(password: str, stored: str) -> tuple[bool | None, str]:
     analysis = identify_hash(stored)
     text = stored.strip()
     try:
+        if analysis.algorithm == "bcrypt":
+            if not HAVE_BCRYPT:
+                return None, "bcrypt package is not installed"
+            check = validate_bcrypt(text)
+            if not check.valid:
+                return False, check.describe()
+            encoded = password.encode("utf-8")
+            if b"\x00" in encoded:
+                return False, "bcrypt rejects NUL bytes in passwords"
+            if len(encoded) > BCRYPT_MAX_PASSWORD_BYTES:
+                return False, (f"password is {len(encoded)} bytes; bcrypt only covers "
+                               f"{BCRYPT_MAX_PASSWORD_BYTES} and ZEUS will not truncate "
+                               "it silently")
+            matched = _bcrypt.checkpw(encoded, text.encode("ascii"))
+            return matched, (f"bcrypt {check.variant} cost {check.cost} "
+                             f"{'verified' if matched else 'did not match'}")
         if analysis.algorithm == "argon2id" and HAVE_ARGON2:
             match = _ARGON2.match(text)
             assert match is not None
