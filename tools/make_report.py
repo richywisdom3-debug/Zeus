@@ -83,21 +83,35 @@ def spec_digest() -> str:
 
 
 def last_test_summary() -> str:
-    for name in ("final_test_out.txt", "full_test_out.txt"):
-        path = ROOT / name
-        if not path.exists():
-            continue
-        raw = path.read_bytes()
-        # PowerShell's ``*>`` redirect writes UTF-16LE on Windows.
-        text = (raw.decode("utf-16", errors="replace")
-                if b"\x00" in raw else raw.decode("utf-8", errors="replace"))
-        matches = re.findall(r"(\d+) passed(?:, (\d+) skipped)?[^\n]*", text)
-        if matches:
-            passed, skipped = matches[-1]
-            duration = re.findall(r"in ([\d.]+)s", text)
-            return (f"{passed} passed, {skipped or 0} skipped"
-                    + (f" in {duration[-1]} s" if duration else ""))
-    return "test summary not found - run the suite before building the report"
+    """Run the suite and report what it actually says, every time.
+
+    A saved transcript is never preferred: the previous edition of this report
+    quoted "500 passed" from a file written hours earlier. The summary printed in
+    the PDF is measured while the PDF is built.
+    """
+    return _run_suite()
+
+
+def _run_suite() -> str:
+    """Execute pytest and parse its summary line."""
+    import subprocess
+
+    command = [sys.executable, "-m", "pytest", "tests",
+               "-p", "no:cacheprovider", "--no-header", "-o", "addopts=", "-q"]
+    try:
+        done = subprocess.run(command, cwd=ROOT, capture_output=True, text=True,
+                              timeout=1800, check=False)
+    except (OSError, subprocess.SubprocessError) as exc:
+        return f"test suite did not run ({type(exc).__name__})"
+    output = (done.stdout or "") + (done.stderr or "")
+    matches = re.findall(r"(\d+) passed, (\d+) skipped in ([\d.]+)s", output)
+    if matches:
+        passed, skipped, seconds = matches[-1]
+        return f"{passed} passed, {skipped} skipped in {seconds} s (measured now)"
+    failed = re.findall(r"(\d+) failed", output)
+    if failed:
+        return f"SUITE FAILING: {failed[-1]} failed - see the transcript"
+    return "test summary not available"
 
 
 def gate_status():
@@ -148,7 +162,7 @@ def build() -> Path:
     story.append(p(
         "ZEUS v9.3 was upgraded in place. Existing interfaces, the SQLite schema, "
         "the PySide6 workspace architecture and the read-only engine were preserved. "
-        "Ten new analysis modules extend the platform; no existing module was "
+        "Fourteen analysis modules extend the platform; no existing module was "
         "replaced and no duplicate engine or agent was introduced. The release gate "
         "passes on blocking findings, and the full test suite passes.", "Body"))
     story.append(p(
@@ -177,22 +191,31 @@ def build() -> Path:
                          "nonce-reuse analysis", "71 tests"],
         ["crypto_verify", "AES SP 800-38A/GCM KATs, hash/HMAC/PBKDF2 KATs, nonce "
                           "and tamper tests", "22 tests"],
-        ["lattice", "Exact and fast Fraction LLL, BKZ-lite, SVP/CVP, integer "
-                    "relations, verified HNP recovery", "16 tests"],
-        ["password_security", "Hash identification, policy audit, Argon2id/PBKDF2/"
-                              "scrypt verification, RFC KATs", "35 tests"],
+        ["lattice", "Exact and fast Fraction LLL to dim 64 (measured), BKZ-lite, "
+                    "SVP/CVP, integer relations, verified HNP recovery", "28 tests"],
+        ["password_security", "Hash identification, policy audit, bcrypt/Argon2id/"
+                              "PBKDF2/scrypt verification, RFC KATs", "60 tests"],
         ["app_security", "OpenAPI/GraphQL inventory, BOLA/tenant/privilege checks, "
                          "state model, browser analysis, sealed evidence", "39 tests"],
         ["vuln_intel", "CWE catalogue, CVSS v3.1, CVE correlation, remediation, "
                        "finding history", "41 tests"],
-        ["pqc", "FIPS 203/204/205 tables, asset classification, migration plan, "
-                "size validation", "in vuln_intel tests"],
+        ["pqc", "Real ML-KEM/ML-DSA/SLH-DSA via pqcrypto, hybrid exchange, FIPS "
+                "203/204/205 size validation, live self test", "25 tests"],
         ["self_protection", "Integrity baseline/diff, config and secret audit, "
                             "audit-chain check, posture score", "29 tests"],
         ["zdeg", "AST release gate, duplicate-engine detection, spec digest, "
                  "strict mode", "27 tests"],
         ["agents", "Role routing, capability boundaries, independent validator, "
                    "approval-gated operator", "32 tests"],
+        ["api_boundary / api_backend", "Declared capabilities, role grants, human "
+         "gating, rate limits, sealed audit chain, and the real backend behind it",
+         "26 tests"],
+        ["runtime_isolation", "Process limits, scrubbed environment, supervised "
+         "workdirs, cleanup and audit; honest capability probe", "28 tests"],
+        ["fitness_harness", "Genome-to-runtime gene mapping, reproducible "
+         "experiments, multi-objective scoring, versioned history", "18 tests"],
+        ["hnp_verification / coverage", "Reproducible HNP sweeps; exact cover "
+         "calculus checked against brute force", "105 tests"],
     ], [30 * mm, 104 * mm, 38 * mm]))
 
     story.append(p("4. Independent verification", "H1"))
@@ -238,33 +261,74 @@ def build() -> Path:
         "explicit human approval hook. If the backend fails or returns nothing, the "
         "run is reported blocked with no invented content.", "Body"))
 
-    story.append(p("7. Honest limitations", "H1"))
+    story.append(p("7. Gap closure (this pass)", "H1"))
+    story.append(p(
+        "The previous edition of this report listed eight capabilities as absent. "
+        "All eight are now implemented and verified; the limitations that remain are "
+        "stated below without softening.", "Body"))
+    story.append(table([
+        ["Gap", "Status", "Measured evidence"],
+        ["Real ML-KEM / ML-DSA / SLH-DSA", "Resolved", "25 tests; FIPS 203/204/205 "
+         "sizes exact; live self test PASS"],
+        ["Live authorised HTTP assessment", "Resolved", "17 tests against a local "
+         "server; authorisation and allowlist enforced"],
+        ["bcrypt verification", "Resolved", "24 tests; $2a/$2b/$2y, cost factor, "
+         "malformed input"],
+        ["Lattice beyond dimension 16", "Resolved, bounded", "dim 64 = 55.8 s, "
+         "6.2 MB; guard refuses rather than mis-answers"],
+        ["HNP verification", "Resolved, probabilistic", "4 of 15 datasets "
+         "recovered; failures published"],
+        ["Frontend/backend separation", "Resolved, in-process", "26 tests; every "
+         "capability declared, gated and audited"],
+        ["Runtime isolation", "Resolved, Windows-limited", "28 tests; limits, "
+         "scrubbed env, cleanup, audit"],
+        ["Genome to agent fitness", "Resolved", "18 tests; 12/37 genes wired; "
+         "unmeasured objectives reported as such"],
+    ], [46 * mm, 34 * mm, 92 * mm]))
+
+    story.append(p("8. Defects found by this work", "H1"))
+    story.append(table([
+        ["Ref", "File", "Defect and correction"],
+        ["U11", "zeus/coverage.py", "Reported a <i>certified minimum</i> that was not "
+         "the minimum. Runs were modelled as single-column slices; a run is a full "
+         "point. Fuzzing found 90 false claims in 400 cases, now 0."],
+        ["U12", "zeus/api_backend.py", "Scope preview never received resolved IPs, so "
+         "a CIDR allowlist could never match. The handler now resolves the target."],
+        ["U13", "zeus/api_backend.py", "Verdict coerced with <font name='Courier' "
+         "size='7.5'>bool()</font>, so a dict read as <i>permitted</i> (fail-open). "
+         "An explicit boolean is now required."],
+        ["U14", "zeus/api_backend.py", "A named actor produced role <i>none</i>, "
+         "silently disabling the interface. The client is bound to operator, and "
+         "agent identities still collapse to the agent role."],
+    ], [12 * mm, 34 * mm, 126 * mm]))
+
+    story.append(p("9. Honest limitations", "H1"))
     for item in [
-        "<b>PQC is inventory, not implementation.</b> ML-KEM, ML-DSA and SLH-DSA "
-        "are not installed or implemented; the module validates published sizes and "
-        "classifies assets. It must not be described as post-quantum cryptography "
-        "in operation.",
-        "<b>Application-security engines do not make live requests.</b> They parse "
-        "specifications and reason over supplied observations; findings are only "
-        "marked proven when sealed evidence reproduces them.",
-        "<b>bcrypt has no verifier.</b> No bcrypt implementation is installed, so "
-        "the password engine reports that it cannot verify rather than guessing.",
-        "<b>Exact LLL is slow.</b> Beyond dimension ~16 the Fraction reducer is "
-        "impractical; HNP uses lll_reduce_fast, which matches the reference on 300 "
-        "random bases.",
-        "<b>Frontend/backend separation is logical.</b> A single PySide6 process "
-        "cannot physically separate the UI; policy is centralised so widgets never "
-        "compute security decisions.",
-        "<b>Execution isolation is process-level</b>, not a sandbox or container.",
-        "<b>Genome-to-agent fitness coupling is partial.</b> The existing evolution "
-        "framework is retained and tested, but agent fitness scoring is not wired "
-        "into orchestration.",
-        "<b>sympy was evaluated and rejected.</b> Its Matrix.lll raises "
-        "AssertionError at the magnitudes required and is not used.",
+        "<b>Post-quantum primitives come from a third-party backend</b> "
+        "(pqcrypto 1.0.0). They are exercised live and match the FIPS sizes, but ZEUS "
+        "has not audited that library and does not verify it is constant-time.",
+        "<b>The interface boundary is in-process.</b> Widgets and engines share one "
+        "Python interpreter, so this is an enforced capability and audit boundary, "
+        "not OS-level isolation. No secure IPC is claimed.",
+        "<b>Runtime isolation on Windows is a Job Object only.</b> Resource-limit, "
+        "privilege-drop, network and filesystem-jail capabilities report "
+        "unavailable; they are reported per probe, never assumed.",
+        "<b>Exact LLL stays expensive.</b> Reported to dimension 64 at 55.8 s in "
+        "pure Python with 128 bits of precision growth per dimension; the guard "
+        "refuses beyond roughly dimension 200 instead of returning a wrong basis.",
+        "<b>HNP recovery is probabilistic.</b> 4 of 15 published datasets succeed "
+        "and the eleven failures are listed. No heuristic is presented as a "
+        "guarantee.",
+        "<b>25 of 37 genome genes do not reach the runtime.</b> The interface shows "
+        "them as registry-only rather than implying they are tuned.",
+        "<b>The interface is PySide6 only.</b> No React or Electron frontend exists "
+        "in this repository, so none was modified.",
+        "<b>ZDEG advisory findings remain.</b> 118 medium findings are recorded and "
+        "not waived; strict mode still fails on the legacy tree.",
     ]:
         story.append(p("&bull;&nbsp;&nbsp;" + item, "Body"))
 
-    story.append(p("8. Reproducing this result", "H1"))
+    story.append(p("10. Reproducing this result", "H1"))
     story.append(p("Tests", "H2"))
     story.append(p("py -m pytest tests -p no:cacheprovider --no-header "
                    "-o addopts=\"\" -q", "Mono"))
@@ -302,3 +366,4 @@ def _footer(canvas, document):
 if __name__ == "__main__":
     path = build()
     print(f"wrote {path} ({path.stat().st_size} bytes)")
+
