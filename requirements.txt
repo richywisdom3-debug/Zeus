@@ -1,7 +1,21 @@
-﻿PySide6>=6.5
+PySide6>=6.5
 psutil>=5.9
 reportlab>=4.0
 cryptography>=41
+
+# Post-quantum cryptography: real ML-KEM, ML-DSA and SLH-DSA (FIPS 203/204/205).
+# Without this, zeus.pqc reports its primitives as unavailable and the PQC tests
+# skip; every other feature still works.
+pqcrypto>=1.0
+
+# bcrypt verification for the password engine. Without this, the engine reports
+# that it cannot verify bcrypt hashes rather than guessing.
+bcrypt>=4.0
+
 # Optional extras:
 #   pip install -r requirements.txt pyqtgraph   # richer charts
 #   pip install -r requirements.txt pytest      # test suite
+
+# Not required and not used: numpy, mpmath, sympy, scipy. They were evaluated
+# during development and rejected (sympy's Matrix.lll raises AssertionError at
+# the magnitudes ZEUS needs). Nothing in zeus/ imports them.

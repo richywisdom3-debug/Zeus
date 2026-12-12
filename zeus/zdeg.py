@@ -211,11 +211,28 @@ def _duplicate_definitions(files: Sequence[Path], root: Path) -> list[Violation]
     return violations
 
 
+def _safe_read(path: Path) -> str:
+    """Read a file for reference scanning; unreadable files contribute nothing.
+
+    Returning "" on failure is deliberate and safe here: it can only make a
+    module look *less* tested, never more, so a read error cannot hide a gap.
+    """
+    try:
+        return path.read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        return ""
+
+
 def _missing_tests(root: Path, package: str, files: Sequence[Path]) -> list[Violation]:
     test_root = root / "tests"
     if not test_root.is_dir():
         return []
     existing = {p.stem.removeprefix("test_") for p in test_root.glob("test_*.py")}
+    # A module is covered when a test file is named after it OR when any test
+    # imports (or otherwise names) it. Filename matching alone reported modules
+    # as untested when their tests lived in a differently named file, which is a
+    # false positive rather than a missing test.
+    referenced = " ".join(_safe_read(p) for p in test_root.glob("test_*.py"))
     violations: list[Violation] = []
     for path in files:
         if path.name.startswith("_") or path.name == "__init__.py":
@@ -226,6 +243,9 @@ def _missing_tests(root: Path, package: str, files: Sequence[Path]) -> list[Viol
         # A package directory counts as covered when any of its modules is named
         # in a test filename or imported by one.
         if stem in existing or any(stem in name for name in existing):
+            continue
+        # Or the module is named in a test file, e.g. ``from zeus.x import y``.
+        if f"{package}.{stem}" in referenced or f"{stem}.py" in referenced:
             continue
         violations.append(Violation(
             "ZDEG011", RULES["ZDEG011"].severity,

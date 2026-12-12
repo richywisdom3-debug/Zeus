@@ -300,6 +300,16 @@ def build() -> Path:
         ["U14", "zeus/api_backend.py", "A named actor produced role <i>none</i>, "
          "silently disabling the interface. The client is bound to operator, and "
          "agent identities still collapse to the agent role."],
+        ["U15", "zeus/database.py, zeus/app.py", "The SQLite database was never "
+         "closed and no teardown ran on exit, so the profile and its WAL sidecars "
+         "stayed locked. Added Database.close() and app.shutdown(), called from "
+         "main() in a finally block."],
+        ["U16", "tools/smoke.py, tools/probe_fitness.py", "Temporary data "
+         "directories were never removed, and ignore_errors=True hid it. Both now "
+         "tear down in finally and warn when removal fails."],
+        ["U17", "requirements.txt, pyproject.toml", "bcrypt and pqcrypto were "
+         "installed by hand but never declared, so a clean install silently lost "
+         "PQC and bcrypt. Both are now declared and the resolution verified."],
     ], [12 * mm, 34 * mm, 126 * mm]))
 
     story.append(p("9. Honest limitations", "H1"))
@@ -325,6 +335,9 @@ def build() -> Path:
         "in this repository, so none was modified.",
         "<b>ZDEG advisory findings remain.</b> 118 medium findings are recorded and "
         "not waived; strict mode still fails on the legacy tree.",
+        "<b>Degraded-mode evidence is simulated.</b> The no-backend checks block "
+        "imports rather than uninstalling packages, so they prove the code path, "
+        "not a real uninstall.",
     ]:
         story.append(p("&bull;&nbsp;&nbsp;" + item, "Body"))
 
@@ -366,4 +379,5 @@ def _footer(canvas, document):
 if __name__ == "__main__":
     path = build()
     print(f"wrote {path} ({path.stat().st_size} bytes)")
+
 

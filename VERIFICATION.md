@@ -286,7 +286,7 @@ Sections 1–9 remain the historical record.
 
 | Check | Command | Observed result |
 |---|---|---|
-| Full suite | `py -m pytest tests -p no:cacheprovider --no-header -o addopts="" -q` | **756 passed, 1 skipped** in 161.19 s |
+| Full suite | `py -m pytest tests -p no:cacheprovider --no-header -o addopts="" -q` | **764 passed, 1 skipped** in 142.36 s |
 | Release gate | `py -m zeus.zdeg` | **PASS**, 0 blocking, 118 advisory (exit 0) |
 | Interface smoke | offscreen Qt, temp data dir, `py tools\smoke.py` | **17 workspaces, 0 failures** |
 | Governing engine | SHA-256 of `ZEUS_v9.3.py` | `A988F92BE6FA33F14DE9C23F04467044DE5499AC9A6F763D2E2BBCE92A29050E` (unmodified) |
@@ -481,7 +481,7 @@ qualifiers state what is **not** proven, and are repeated in §10.4.
 | N4 | **Narrowed** | Exact LLL now practical to ~dimension 64–200, measured; beyond that it refuses (gap 4). |
 | N5 | **Closed** | Fitness couples genome to measured runtime results (gap 8). |
 | N6 | Unchanged | 118 advisory ZDEG findings remain recorded, not waived. |
-| N7 | Unchanged | `sympy` unused. |
+| N7 | **Closed** | `sympy` is not installed by ZEUS, not declared, and not imported by `zeus/`. The unused probe that referenced it was removed. |
 | N8 | HIGH | The API boundary is in-process; there is **no** OS-level separation between interface and engines. |
 | N9 | MEDIUM | Runtime isolation on Windows is a Job Object only: no rlimits, privilege drop or network/filesystem jail. |
 | N10 | MEDIUM | HNP recovery succeeds on 27% of the published sweep; it is probabilistic by nature. |
@@ -492,7 +492,7 @@ qualifiers state what is **not** proven, and are repeated in §10.4.
 ## 10.5 Updated overall result
 
 **PASS for the eight engineering gaps**: each has an implementation, automated tests and
-measured evidence recorded above, and the full suite (756 passed, 1 skipped) and the
+measured evidence recorded above, and the full suite (764 passed, 1 skipped) and the
 release gate (0 blocking) are green. Three real defects — two of them fail-open /
 fail-closed errors in the API backend — were found by these tests and fixed.
 
@@ -502,3 +502,69 @@ probabilistic, and the PQC backend is an unaudited third-party dependency. No cl
 beyond the measurements in this document is made.
 
 
+
+
+---
+
+# 11. Final hardening pass (deployment, lifecycle, packaging)
+
+This section supersedes the totals in §10.5. Everything here was found by asking
+"what would break for someone else?", not by re-running the same checks.
+
+## 11.1 Commands actually executed
+
+| Check | Command | Observed result |
+|---|---|---|
+| Full suite | `py -m pytest tests -p no:cacheprovider --no-header -o addopts="" -q` | **764 passed, 1 skipped** in 142.36 s |
+| Clean clone | `git clone . <tmp>` then the full suite there | **756 passed, 1 skipped** — the tracked tree is self-contained |
+| Dependency resolution | `pip install --dry-run -r requirements.txt` | exit 0; all six declared packages resolve |
+| Degraded start-up | `py tools\verify_degraded.py` | **14/14 checks pass** with `pqcrypto` and `bcrypt` absent |
+| Clean exit | `py tools\verify_clean_exit.py` | **every file released** (checked from a separate process) |
+| Release gate | `py -m zeus.zdeg` | **PASS**, 0 blocking |
+| Interface smoke | `py tools\smoke.py` | **17 workspaces, 0 failures, 0 leaked directories** |
+| Temp-directory leak | count `%TEMP%\zeus-*` before and after the full suite | **0 leaked** |
+
+## 11.2 Defects found and fixed
+
+| Ref | Severity | File | Defect | Correction | Evidence |
+|---|---|---|---|---|---|
+| U15 | **HIGH** | `zeus/database.py`, `zeus/app.py` | **The database was never closed.** `Database` had no `close()`, and `app.main()` returned `app.exec()` with no teardown, so the SQLite file plus its `-wal`/`-shm` sidecars and the log file stayed locked after exit. A profile could not be removed, moved or backed up while ZEUS ran, and every temporary environment leaked. | Added `Database.close()` (idempotent, commits first, reports `closed`), added `app.shutdown(ctx)` that releases engine, store, database, approvals and log handlers, and called it from `main()` in a `finally`. | `tests/test_shutdown.py`; verified to fail (5 tests) when `close()` is neutered |
+| U16 | MEDIUM | `tools/smoke.py`, `tools/probe_fitness.py` | `mkdtemp` directories were never removed; each run left a ~300 kB database behind. `ignore_errors=True` hid the cause. | Both tools now tear down in `finally` and **warn** if removal fails instead of hiding it. | leak counter: before/after delta 0 |
+| U17 | MEDIUM | `requirements.txt`, `pyproject.toml` | `bcrypt` and `pqcrypto` were installed by hand but **never declared**, so a clean `pip install -r requirements.txt` produced a ZEUS whose PQC and bcrypt features silently reported "unavailable". | Both declared in `requirements.txt` and `pyproject.toml` (as core plus optional extras). | `pip --dry-run` exit 0; degraded-mode script |
+| U18 | LOW | `tools/probe_sympy_hnp.py` | Dead probe for a rejected approach (`sympy`), tracked in the repo. | Removed; `sympy` is not imported anywhere in `zeus/`. | N7 closed |
+
+## 11.3 Degraded behaviour, measured
+
+With `pqcrypto` and `bcrypt` genuinely absent (blocked at import), ZEUS still
+imports, starts its engines and reports honestly:
+
+* `pqc.BACKEND_AVAILABLE` is `False` with a reason string; the readiness report
+  does not claim working primitives.
+* `password_security.HAVE_BCRYPT` is `False`; a valid bcrypt hash is still
+  **identified** as bcrypt/2b, and `verify_hash` returns `None` ("cannot verify")
+  rather than `False`, which would read as "wrong password".
+* Lattice, application-security and engine services remain usable.
+
+## 11.4 Remaining limitations
+
+| Ref | Status | Note |
+|---|---|---|
+| N7 | **Closed** | `sympy` no longer referenced. |
+| N8-N13 | Unchanged | In-process boundary, Windows isolation, probabilistic HNP, third-party PQC backend, PySide6-only interface, offscreen font rendering. |
+| N14 | LOW | `tools/verify_degraded.py` and `tools/verify_clean_exit.py` simulate their conditions by blocking imports / driving the window directly rather than uninstalling packages. They prove the code paths, not a real uninstall. |
+
+## 11.5 Result
+
+**764 passed, 1 skipped; gate PASS; clean clone green; dependencies declared and
+resolving; degraded start-up verified; no files left locked on exit.**
+
+The lifecycle defect (U15) is the most consequential finding of the whole effort
+because it was invisible from the interface: the app closed normally while
+holding the data directory open. It is now fixed, proven from a separate process,
+and pinned by tests that fail if the fix is removed.
+
+### 11.6 Gate correction (ZDEG011)
+
+| Ref | Severity | File | Defect | Correction | Evidence |
+|---|---|---|---|---|---|
+| U19 | MEDIUM | `zeus/zdeg.py` | ZDEG011 searched only test *filenames*, so a module tested from a differently named file was reported as having no tests at all. It flagged `engine_service.py`, which six test files import. A quality gate that cries wolf gets ignored. | The rule now also matches a module named inside any test file (`zeus.<module>` or `<module>.py`), with an unreadable file contributing no match (it can only make a module look less tested, never more). | advisory 118 → 109; two new regression tests |

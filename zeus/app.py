@@ -192,7 +192,39 @@ def main(argv: list[str] | None = None) -> int:
         ctx.notify("ZEUS ready", "ok")
 
     QTimer.singleShot(0, lambda: ctx.play("boot"))
-    return app.exec()
+    try:
+        return app.exec()
+    finally:
+        shutdown(ctx)
+
+
+def shutdown(ctx=None) -> None:
+    """Release everything the process holds so files are not left locked.
+
+    Without this, the SQLite database, the store connection and the log file stay
+    open after the window closes, so a temporary data directory cannot be removed
+    and the next start-up contends for the same files. Every step is best-effort:
+    a failure here must not turn a clean exit into a crash.
+    """
+    from contextlib import suppress
+
+    if ctx is not None:
+        for name in ("engine", "store", "approvals", "db", "secrets"):
+            resource = getattr(ctx, name, None)
+            closer = getattr(resource, "close", None)
+            if callable(closer):
+                with suppress(Exception):
+                    closer()
+    # Flush and detach file handlers so the log file is released on Windows.
+    for name in ("zeus", "zeus.app", "zeus.engine"):
+        logger = logging.getLogger(name)
+        for handler in list(logger.handlers):
+            with suppress(Exception):
+                handler.flush()
+                if isinstance(handler, logging.FileHandler):
+                    logger.removeHandler(handler)
+                    handler.close()
+    logging.shutdown()
 
 
 def run() -> None:

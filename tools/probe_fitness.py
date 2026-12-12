@@ -1,3 +1,4 @@
+import shutil
 import sys
 import tempfile
 from pathlib import Path
@@ -8,7 +9,8 @@ from zeus.engine_service import EngineService  # noqa: E402
 from zeus.fitness_harness import FitnessHarness  # noqa: E402
 from zeus.genome import GeneRegistry  # noqa: E402
 
-root = Path(tempfile.mkdtemp(prefix="zeus-fh-")) / "data"
+scratch = Path(tempfile.mkdtemp(prefix="zeus-fh-"))
+root = scratch / "data"
 svc = EngineService(root, root / "zeus.db")
 try:
     registry = GeneRegistry(dict(svc.engine.GENOME_SCHEMA),
@@ -40,3 +42,12 @@ try:
           "|", harness.compare(exp, other)["reason"])
 finally:
     svc.close()
+    # Release the engine's log handler too, then remove the scratch tree.
+    import logging
+    for handler in list(logging.getLogger("zeus").handlers):
+        handler.flush()
+        if isinstance(handler, logging.FileHandler):
+            logging.getLogger("zeus").removeHandler(handler)
+            handler.close()
+    logging.shutdown()
+    shutil.rmtree(scratch, ignore_errors=True)

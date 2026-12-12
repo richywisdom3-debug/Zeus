@@ -114,6 +114,27 @@ def test_missing_tests_are_reported(package):
     assert "ZDEG011" not in codes(package)
 
 
+def test_a_module_named_in_a_differently_named_test_is_covered(package):
+    """Regression: only test *filenames* were searched, so a module imported by
+    e.g. test_shutdown.py was reported as having no tests at all."""
+    (package / "tests").mkdir()
+    write(package, "service.py", "VALUE = 1\n")
+    assert "ZDEG011" in codes(package)
+    (package / "tests" / "test_unrelated_name.py").write_text(
+        "from zeus.service import VALUE\n\ndef test_x():\n    assert VALUE == 1\n",
+        encoding="utf-8")
+    assert "ZDEG011" not in codes(package), "importing the module must count as coverage"
+
+
+def test_a_merely_similar_name_does_not_count_as_coverage(package):
+    """The check must not be so loose that any mention clears the finding."""
+    (package / "tests").mkdir()
+    write(package, "payments.py", "VALUE = 1\n")
+    (package / "tests" / "test_other.py").write_text(
+        "def test_x():\n    assert 'payments-ish' == 'unrelated'\n", encoding="utf-8")
+    assert "ZDEG011" in codes(package)
+
+
 def test_todo_in_security_module_is_reported(package):
     write(package, "security.py", "def guard():\n    # FIXME: fail closed\n    return True\n")
     assert "ZDEG009" in codes(package)

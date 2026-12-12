@@ -163,6 +163,7 @@ class Database:
         self.path = Path(path)
         self.path.parent.mkdir(parents=True, exist_ok=True)
         self.lock = threading.RLock()
+        self.close_error = ""
         self.conn = sqlite3.connect(str(self.path), check_same_thread=False, timeout=30)
         self.conn.row_factory = sqlite3.Row
         self.conn.execute("PRAGMA journal_mode=WAL")
@@ -215,6 +216,39 @@ class Database:
             except Exception:
                 self.conn.rollback()
                 raise
+
+    def close(self) -> None:
+        """Close the connection and release the database file.
+
+        SQLite keeps the ``-wal`` and ``-shm`` files open while a connection
+        exists. Without this, the data directory cannot be removed or replaced
+        until the process exits, which breaks temporary environments and any
+        backup or move of a live profile.
+
+        Safe to call more than once. The connection object is kept (closed), so a
+        later use raises SQLite's own ``ProgrammingError: Cannot operate on a
+        closed database`` rather than a confusing ``AttributeError``.
+        """
+        with self.lock:
+            try:
+                self.conn.commit()
+            except sqlite3.Error as exc:
+                # Nothing to persist (already closed, or read-only medium). The
+                # close below still runs — releasing the file matters more — but
+                # the reason is kept rather than silently discarded.
+                self.close_error = f"{type(exc).__name__}: {exc}"
+            self.conn.close()
+
+    @property
+    def closed(self) -> bool:
+        """True once :meth:`close` has released the file."""
+        try:
+            self.conn.execute("SELECT 1")
+        except sqlite3.ProgrammingError:
+            return True
+        except sqlite3.Error:
+            return False
+        return False
 
     def execute(self, sql: str, params: Iterable[Any] = ()) -> sqlite3.Cursor:
         with self.lock:
