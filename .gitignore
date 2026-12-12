@@ -3,3 +3,9 @@ outputs/
 .selftest/
 __pycache__/
 *.pyc
+.pytest_cache/
+final_test_out.txt
+full_test_out.txt
+smoke_out.txt
+zdeg_out.txt
+zdeg_strict.txt

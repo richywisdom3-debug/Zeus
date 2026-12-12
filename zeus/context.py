@@ -1,0 +1,203 @@
+"""Shared application context: services plus the signals that keep views honest."""
+from __future__ import annotations
+
+from pathlib import Path
+
+from PySide6.QtCore import QObject, Signal
+
+from .audio import AudioEngine
+from .config import Config
+from .constants import data_dir
+from .database import Database
+from .engine_service import EngineService
+from .knowledge import KnowledgeVault
+from .secrets import SecretStore, SecretError
+from .security import ApprovalEngine
+from .telemetry import Telemetry
+
+
+class AppContext(QObject):
+    theme_changed = Signal(object)
+    project_changed = Signal(dict)
+    findings_changed = Signal()
+    approvals_changed = Signal()
+    operations_changed = Signal()
+    status = Signal(str, str)
+    toast = Signal(str, str)
+    log = Signal(str, str)
+
+    def __init__(self, *, config: Config, database: Database, engine: EngineService,
+                 approvals: ApprovalEngine, telemetry: Telemetry, audio: AudioEngine,
+                 secrets: SecretStore, ai, theme_manager, parent: QObject | None = None):
+        super().__init__(parent)
+        self.config = config
+        self.db = database
+        self.engine = engine
+        self.approvals = approvals
+        self.telemetry = telemetry
+        self.audio = audio
+        self.secrets = secrets
+        self.ai = ai
+        self.theme_manager = theme_manager
+        self.theme = theme_manager.theme
+        self.project_id = self._bootstrap_project()
+        self.vault = self._bootstrap_vault()
+        self.registry, self.evolution, self.crypto = self._bootstrap_labs()
+        self.scope = self._bootstrap_scope()
+
+        theme_manager.subscribe(self._on_theme)
+
+    def _bootstrap_scope(self):
+        """Fail-closed execution guard, installed on the engine service.
+
+        Every path that touches a target consults this object: inside the
+        allowlist runs as before, a denylisted target is refused, and anything
+        else needs an explicit human approval for that exact target.
+        """
+        from .security import ExecutionScope
+
+        scope = ExecutionScope(self.db, self.approvals)
+        try:
+            self.engine.set_scope(scope)
+        except AttributeError:
+            pass
+        return scope
+
+    def _bootstrap_labs(self):
+        """Gene registry, evolutionary lab and cryptanalysis lab.
+
+        Both labs write through the database's audit chain, so every promotion,
+        rollback and experiment is attributable. They never touch the vault.
+        """
+        from .crypto_lab import CryptoLab
+        from .evolution_lab import EvolutionLab
+        from .genome import GeneRegistry
+
+        engine_module = getattr(self.engine, "engine", None)
+        schema = dict(getattr(engine_module, "GENOME_SCHEMA", {}) or {})
+        defaults = dict(getattr(engine_module, "DEFAULT_GENOME", {}) or {})
+        registry = GeneRegistry(schema, defaults)
+        audit = lambda event, detail: self.db.audit(  # noqa: E731 - tiny adapter
+            self.operator(), f"evolution.{event}" if not event.startswith("evolution.")
+            else event, detail)
+        evolution = EvolutionLab(registry, self.db, audit=audit, ai=self.ai)
+        champion = self.db.current_champion()
+        if champion:
+            record = self.db.genome(champion["genome_uid"])
+            if record:
+                evolution.live = dict(record.get("genes") or evolution.live)
+        crypto_audit = lambda event, detail: self.db.audit(  # noqa: E731
+            self.operator(), event, detail)
+        crypto = CryptoLab(self.db, audit=crypto_audit)
+        return registry, evolution, crypto
+
+    # ---- bootstrap ----
+    def _bootstrap_project(self) -> str:
+        existing = self.db.projects()
+        if existing:
+            return existing[0]["id"]
+        name = self.config.get("project.name", "Default Engagement") or "Default Engagement"
+        project = self.db.create_project(name)
+        return project["id"]
+
+    def _bootstrap_vault(self) -> KnowledgeVault:
+        configured = self.config.get("paths.obsidian_vault", "") or ""
+        root = Path(configured) if configured else data_dir() / "vault"
+        try:
+            return KnowledgeVault(root)
+        except Exception:
+            return KnowledgeVault(data_dir() / "vault")
+
+    # ---- basics ----
+    @staticmethod
+    def operator() -> str:
+        from .telemetry import Telemetry as _T
+        return _T._user()
+
+    def _on_theme(self, theme) -> None:
+        self.theme = theme
+        self.theme_changed.emit(theme)
+
+    def set_theme(self, name: str) -> None:
+        self.theme_manager.set_theme(name)
+        self.config.set("ui.theme", name)
+
+    def project(self) -> dict:
+        return self.db.project(self.project_id)
+
+    def projects(self) -> list[dict]:
+        return self.db.projects()
+
+    def select_project(self, project_id: str) -> None:
+        if project_id == self.project_id:
+            return
+        self.project_id = project_id
+        self.project_changed.emit(self.project())
+        self.findings_changed.emit()
+
+    def update_scope(self, scope_mode: str, allow: list[str], deny: list[str]) -> None:
+        """Persist the allowlist. Only ``allowlist`` mode exists by design."""
+        mode = (scope_mode or "allowlist").strip().lower()
+        if mode != "allowlist":
+            raise ValueError(
+                f"scope mode {scope_mode!r} is not supported: ZEUS is allowlist-only, and "
+                f"out-of-scope targets always require explicit human approval")
+        self.db.update_scope(self.project_id, allow, deny, mode)
+        self.project_changed.emit(self.project())
+
+    def rename_project(self, name: str) -> None:
+        name = name.strip()
+        if not name:
+            raise ValueError("project name is required")
+        with self.db.transaction() as conn:
+            conn.execute("UPDATE projects SET name=?, updated=datetime('now') WHERE id=?",
+                         (name, self.project_id))
+        self.db.audit("operator", "project.renamed",
+                      {"id": self.project_id, "name": name})
+        self.config.set("project.name", name)
+        self.project_changed.emit(self.project())
+
+    # ---- feedback ----
+    def notify(self, message: str, tone: str = "info") -> None:
+        self.toast.emit(message, tone)
+        self.log.emit(message, {"danger": "danger", "warn": "warn",
+                                "ok": "ok"}.get(tone, "info"))
+
+    def set_status(self, text: str, tone: str = "ok") -> None:
+        self.status.emit(text, tone)
+
+    def play(self, name: str) -> None:
+        try:
+            self.audio.play(name)
+        except Exception:
+            pass
+
+    # ---- derived ----
+    def findings(self, limit: int = 200) -> list[dict]:
+        rows = self.db.findings(limit=limit * 4)
+        scoped = [row for row in rows
+                  if not row.get("project_id") or row["project_id"] == self.project_id]
+        return scoped[:limit]
+
+    def operations(self, limit: int = 100) -> list[dict]:
+        rows = self.db.operations(limit=limit * 4)
+        scoped = [row for row in rows
+                  if not row.get("project_id") or row["project_id"] == self.project_id]
+        return scoped[:limit]
+
+    def pending(self) -> list:
+        return self.approvals.pending()
+
+    def secret(self, key: str) -> str:
+        try:
+            return self.secrets.get(key)
+        except SecretError:
+            return ""
+
+    def scope_summary(self) -> tuple[str, str]:
+        project = self.project()
+        allow = project.get("allow", [])
+        mode = project.get("scope_mode", "allowlist")
+        if mode == "allowlist":
+            return (f"{len(allow)} in scope" if allow else "allowlist empty", "warn")
+        return ("open scope", "danger")

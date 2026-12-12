@@ -1,0 +1,15 @@
+[Desktop Entry]
+Type=Application
+Version=1.0
+Name=ZEUS
+GenericName=Security Operations Platform
+Comment=Autonomous security operations and intelligence platform
+Comment[en]=Autonomous security operations and intelligence platform
+Exec=zeus
+TryExec=zeus
+Icon=zeus
+Terminal=false
+StartupNotify=false
+StartupWMClass=zeus
+Categories=Security;Network;Monitor;Utility;
+Keywords=security;operations;intelligence;recon;threat;monitoring;audit;

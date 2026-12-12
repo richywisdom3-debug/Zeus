@@ -1,0 +1,22 @@
+{
+  "platform": "win32",
+  "qt_init_ms": 12.0,
+  "services_ms": 579.9,
+  "window_ms": 993.7,
+  "first_frame_ms": 1585.5,
+  "rss_mb_first": 129.8,
+  "rss_mb_last": 130.1,
+  "rss_mb_max": 130.1,
+  "growth_mb": 0.3,
+  "samples": 12,
+  "close_ms": 3378.9,
+  "intelligence": {
+    "registry_ms": 0.101,
+    "evolution_lab_ms": 0.05,
+    "crypto_lab_ms": 0.005,
+    "genes": 37,
+    "promotion_ms": 2.867,
+    "workspace_refresh_ms": 55.672
+  },
+  "note": "offscreen platform; software rasterisation"
+}
