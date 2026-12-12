@@ -337,10 +337,18 @@ class Dashboard(QWidget):
 
         operations = Panel("Operations", self.theme, caption="recorded runs",
                            tier="quiet")
+        self.ops_empty = EmptyState(
+            "clock", "No runs recorded",
+            "Runs appear here after you execute.", self.theme)
+        operations.add(self.ops_empty, 1)
         self.ops_table = QTableWidget(0, 3, operations.body)
         self.ops_table.setHorizontalHeaderLabels(["TARGET", "STATUS", "STARTED"])
         self.ops_table.verticalHeader().setVisible(False)
         self.ops_table.setShowGrid(False)
+        # A quiet tier has no frame of its own, so the table must not draw one
+        # either or the surface reappears as a bordered grid around nothing.
+        self.ops_table.setFrameShape(QTableWidget.Shape.NoFrame)
+        self.ops_table.setVisible(False)
         self.ops_table.setSelectionBehavior(QAbstractItemView.SelectionBehavior.SelectRows)
         self.ops_table.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
         self.ops_table.horizontalHeader().setStretchLastSection(True)
@@ -740,6 +748,7 @@ class Dashboard(QWidget):
     # ------------------------------------------------------------- operations
     def _refresh_operations(self) -> None:
         rows = self.ctx.operations(limit=40)
+        self._show_content(self.ops_empty, self.ops_table, show_content=bool(rows))
         self.ops_table.setRowCount(len(rows))
         for index, row in enumerate(rows):
             target = QTableWidgetItem(str(row.get("target", ""))[:34])

@@ -294,19 +294,33 @@ class EmptyState(QWidget):
             f"color: {theme.palette.text_dim}; font-weight: 600; letter-spacing: 0.6px;")
         self._detail = QLabel(detail)
         self._detail.setAlignment(Qt.AlignmentFlag.AlignCenter)
-        # Word wrap needs a bounded width, otherwise the label asks for the
-        # full unwrapped line, gets clipped by the panel, and the operator sees
-        # half a sentence.
+        # Wrapped text must be allowed to be narrower than its ideal width, and
+        # its minimum height must follow the wrap or the label is cut off at the
+        # bottom of a short panel (the text asks for one long line, gets the
+        # column width, and the surplus lines fall outside the widget).
         self._detail.setWordWrap(True)
         self._detail.setSizePolicy(QSizePolicy.Policy.Ignored,
                                    QSizePolicy.Policy.Preferred)
-        self._detail.setMinimumWidth(120)
+        self._detail.setMinimumWidth(100)
         self._detail.setStyleSheet(
             f"color: {theme.palette.muted}; font-family: '{theme.typography.mono}';"
             f"font-size: {max(8, theme.typography.micro_size)}pt;")
         layout.addWidget(self._icon)
         layout.addWidget(self._title)
         layout.addWidget(self._detail)
+
+    def resizeEvent(self, event) -> None:  # noqa: N802
+        """Grow the wrapped label to the height its current width needs.
+
+        A wrapped QLabel does not tell the layout how tall it must be, so in a
+        short panel the trailing lines fall outside the widget. Only ever grows:
+        reducing the height here squeezes the text and clips it further.
+        """
+        super().resizeEvent(event)
+        width = max(40, self._detail.width())
+        needed = self._detail.heightForWidth(width)
+        if needed > self._detail.height():
+            self._detail.setMinimumHeight(needed)
 
 
 class MetricRow(QWidget):

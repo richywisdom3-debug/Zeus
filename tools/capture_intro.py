@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import os
+import shutil
 import sys
 import tempfile
 from pathlib import Path
@@ -16,6 +17,18 @@ def main() -> int:
     tmp = tempfile.mkdtemp(prefix="zeus-intro-")
     os.environ["ZEUS_DATA_DIR"] = tmp
     os.environ["ZEUS_NO_INTRO"] = "1"
+    try:
+        return _run()
+    finally:
+        # A capture run must not leave a profile behind, and a failure to remove
+        # it is worth seeing rather than hiding.
+        shutil.rmtree(tmp, ignore_errors=True)
+        if os.path.exists(tmp):
+            print(f"WARNING: could not remove {tmp} (files still open)",
+                  file=sys.stderr)
+
+
+def _run() -> int:
     from PySide6.QtCore import QTimer
     from PySide6.QtWidgets import QApplication
     from zeus.app import build_context, shutdown
