@@ -1,0 +1,14 @@
+#!/usr/bin/env bash
+# ZEUS single-file engine launcher - works from the repo, through a symlink
+# (e.g. /usr/local/bin/zeus-cli) and on any Kali / Debian install.
+# No arguments opens the Tk dashboard.
+set -euo pipefail
+SRC="${BASH_SOURCE[0]}"
+while [ -L "$SRC" ]; do
+  DIR="$(cd -P -- "$(dirname -- "$SRC")" && pwd)"
+  SRC="$(readlink -- "$SRC")"
+  [[ "$SRC" != /* ]] && SRC="$DIR/$SRC"
+done
+HERE="$(cd -P -- "$(dirname -- "$SRC")" && pwd)"
+PY="${ZEUS_PYTHON:-python3}"
+exec "$PY" "$HERE/ZEUS_v9.3.py" "$@"
