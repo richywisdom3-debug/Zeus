@@ -13,6 +13,10 @@ from PySide6.QtWidgets import (
 )
 
 from ..theme import Theme
+from ..ai_client import (
+    DEFAULT_BITLLM_MODEL, DEFAULT_BITLLM_URL, DEFAULT_FREEPI_MODEL,
+    DEFAULT_FREEPI_URL, is_uncensored_model, provider_models,
+)
 from .dialogs import _Framed
 
 
@@ -140,7 +144,21 @@ class SettingsDialog(_Framed):
         form = QFormLayout(page)
         form.setSpacing(10)
         self.provider = QComboBox()
-        self.provider.addItems(["ollama", "openai", "disabled"])
+        self.provider.addItem("BitLLM Uncensored (default)", "bitllm")
+        self.provider.addItem("FreePi", "freepi")
+        self.provider.addItem("Ollama", "ollama")
+        self.provider.addItem("External OpenAI-compatible", "openai")
+        self.provider.addItem("Disabled", "disabled")
+        self.bitllm_url = QLineEdit()
+        self.bitllm_url.setPlaceholderText(DEFAULT_BITLLM_URL)
+        self.bitllm_model = QComboBox()
+        self.bitllm_model.setEditable(False)
+        self.bitllm_model.addItems(provider_models("bitllm"))
+        self.freepi_url = QLineEdit()
+        self.freepi_url.setPlaceholderText(DEFAULT_FREEPI_URL)
+        self.freepi_model = QComboBox()
+        self.freepi_model.setEditable(False)
+        self.freepi_model.addItems(provider_models("freepi"))
         self.ollama_url = QLineEdit()
         self.ollama_model = QLineEdit()
         self.external_url = QLineEdit()
@@ -150,6 +168,10 @@ class SettingsDialog(_Framed):
         self.personality.addItems(["ZEUS", "JARVIS", "NEUTRAL"])
         self.stream = QCheckBox("Stream tokens into the assistant panel")
         form.addRow("Provider", self.provider)
+        form.addRow("BitLLM URL", self.bitllm_url)
+        form.addRow("BitLLM model (uncensored only)", self.bitllm_model)
+        form.addRow("FreePi URL", self.freepi_url)
+        form.addRow("FreePi model (uncensored only)", self.freepi_model)
         form.addRow("Ollama URL", self.ollama_url)
         form.addRow("Ollama model", self.ollama_model)
         form.addRow("External base URL", self.external_url)
@@ -159,8 +181,10 @@ class SettingsDialog(_Framed):
         form.addRow("", self.stream)
         self.api_state = _hint("", self.theme_obj)
         form.addRow("External key", self.api_state)
-        form.addRow(_hint("External calls are gated at T2. The API key lives in the "
-                          "encrypted secret store, never in this file.",
+        form.addRow(_hint("BitLLM is the local uncensored default and needs no key. "
+                          "FreePi reads FREEPI_API_KEY; external calls are gated at T2. "
+                          "The external API key lives in the encrypted secret store, "
+                          "never in this file.",
                           self.theme_obj))
         return page
 
@@ -209,7 +233,22 @@ class SettingsDialog(_Framed):
         self.request_timeout.setValue(int(get("network.request_timeout", 20)))
         self.verify_tls.setChecked(bool(get("network.verify_tls", True)))
         self.scan_timeout.setValue(float(get("network.scan_timeout", 0.55)))
-        self.provider.setCurrentText(get("ai.provider", "ollama"))
+        provider_index = self.provider.findData(get("ai.provider", "bitllm"))
+        self.provider.setCurrentIndex(max(0, provider_index))
+        self.bitllm_url.setText(get("ai.bitllm_url", "") or "")
+        bitllm_model = get("ai.bitllm_model", "") or self.bitllm_model.itemText(0)
+        if not is_uncensored_model(bitllm_model):
+            bitllm_model = DEFAULT_BITLLM_MODEL
+        if bitllm_model and self.bitllm_model.findText(bitllm_model) < 0:
+            self.bitllm_model.addItem(bitllm_model)
+        self.bitllm_model.setCurrentText(bitllm_model)
+        self.freepi_url.setText(get("ai.freepi_url", "") or "")
+        freepi_model = get("ai.freepi_model", "") or self.freepi_model.itemText(0)
+        if not is_uncensored_model(freepi_model):
+            freepi_model = DEFAULT_FREEPI_MODEL
+        if freepi_model and self.freepi_model.findText(freepi_model) < 0:
+            self.freepi_model.addItem(freepi_model)
+        self.freepi_model.setCurrentText(freepi_model)
         self.ollama_url.setText(get("ai.ollama_url", ""))
         self.ollama_model.setText(get("ai.ollama_model", ""))
         self.external_url.setText(get("ai.external_base_url", ""))
@@ -247,7 +286,11 @@ class SettingsDialog(_Framed):
             "network.request_timeout": self.request_timeout.value(),
             "network.verify_tls": self.verify_tls.isChecked(),
             "network.scan_timeout": self.scan_timeout.value(),
-            "ai.provider": self.provider.currentText(),
+            "ai.provider": self.provider.currentData() or self.provider.currentText(),
+            "ai.bitllm_url": self.bitllm_url.text().strip(),
+            "ai.bitllm_model": self.bitllm_model.currentText().strip(),
+            "ai.freepi_url": self.freepi_url.text().strip(),
+            "ai.freepi_model": self.freepi_model.currentText().strip(),
             "ai.ollama_url": self.ollama_url.text().strip(),
             "ai.ollama_model": self.ollama_model.text().strip(),
             "ai.external_base_url": self.external_url.text().strip(),

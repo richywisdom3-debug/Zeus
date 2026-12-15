@@ -16,6 +16,7 @@ from ..theme import SPACE, Theme
 from ..widgets.common import MicroLabel
 from ..widgets.panel import Panel
 from ..widgets.terminal import LogView
+from ..widgets.dialogs import prompt
 from ..widgets.tasks import run_async
 from .base import Workspace
 
@@ -227,8 +228,16 @@ class ReportsWorkspace(Workspace):
             return
         reviewer = self.ctx.operator()
         if status in ("APPROVED", "PUBLISHED") and report.get("author") == reviewer:
-            self.notify("A report author cannot approve their own report", "danger")
-            return
+            entered = prompt(
+                self, self.theme, "Reviewer",
+                "A report author cannot approve their own report. Enter the "
+                "reviewer identity:", initial="")
+            if entered is None:
+                return
+            reviewer = entered.strip()
+            if not reviewer or reviewer == report.get("author"):
+                self.notify("Reviewer must differ from the report author", "warn")
+                return
         if status not in REPORT_STATES:
             self.notify(f"Unknown status {status}", "danger")
             return

@@ -18,7 +18,7 @@ def test_defaults_are_typed_and_complete(config):
     assert snapshot["ui"]["theme"] == "matrix"
     assert isinstance(snapshot["monitoring"]["interval_ms"], int)
     assert snapshot["security"]["auto_approve_level"] == "OFF"
-    assert snapshot["ai"]["provider"] == "ollama"
+    assert snapshot["ai"]["provider"] == "bitllm"
     assert snapshot["audio"]["master"] == pytest.approx(0.55)
 
 
@@ -47,7 +47,7 @@ def test_validation_repairs_out_of_range_values(config):
     assert config.get("security.auto_approve_level") == "OFF"
     assert config.get("security.auto_approve_tiers") == ["T0", "T1"]
     assert config.get("network.request_timeout") == 3
-    assert config.get("ai.provider") == "ollama"
+    assert config.get("ai.provider") == "bitllm"
 
 
 def test_validation_returns_human_readable_issues(config):

@@ -75,7 +75,7 @@ class GraphModel:
                 " VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
                 (node_id, self.project_id, node_type, title.strip(), description, status,
                  source, evidence, confidence, action, approval_state, x, y, stamp, stamp))
-        self.db.audit("graph.node.add", {"id": node_id, "type": node_type,
+        self.db.audit("operator", "graph.node.add", {"id": node_id, "type": node_type,
                                          "title": title.strip()})
         return self.node(node_id) or {}
 
@@ -103,7 +103,7 @@ class GraphModel:
             conn.execute("DELETE FROM graph_edges WHERE source=? OR target=?",
                          (node_id, node_id))
             conn.execute("DELETE FROM graph_nodes WHERE id=?", (node_id,))
-        self.db.audit("graph.node.delete", {"id": node_id})
+        self.db.audit("operator", "graph.node.delete", {"id": node_id})
 
     def add_edge(self, source: str, target: str, kind: str, label: str = "") -> dict:
         if kind not in EDGE_TYPES:
@@ -123,7 +123,7 @@ class GraphModel:
                     (edge_id, source, target, kind, label, _now()))
         except Exception as exc:
             raise GraphError(f"edge already exists or is invalid: {exc}") from exc
-        self.db.audit("graph.edge.add", {"id": edge_id, "source": source,
+        self.db.audit("operator", "graph.edge.add", {"id": edge_id, "source": source,
                                          "target": target, "kind": kind})
         return {"id": edge_id, "source": source, "target": target, "kind": kind,
                 "label": label}
@@ -131,7 +131,7 @@ class GraphModel:
     def delete_edge(self, edge_id: str) -> None:
         with self.db.transaction() as conn:
             conn.execute("DELETE FROM graph_edges WHERE id=?", (edge_id,))
-        self.db.audit("graph.edge.delete", {"id": edge_id})
+        self.db.audit("operator", "graph.edge.delete", {"id": edge_id})
 
     # ---- analysis ----
     def validate(self) -> list[str]:

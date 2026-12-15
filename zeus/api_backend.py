@@ -18,6 +18,8 @@ Registered surface (all methods return plain dictionaries, never objects):
 ``report.build``             evidence report over recorded findings
 ``self_protection.audit``    configuration and source audits
 ``agent.status``             orchestrator roles and routing
+``agent.specialized``        specialized agents: list, describe, route, history
+``agent.invoke``             run a specialized agent action (gated actions need approval)
 ``secrets.catalogue``        secret *names* and masks only
 ```
 
@@ -54,6 +56,10 @@ PERMISSIONS = (
     Permission("self_protection.audit", "Configuration and source audit",
                ("configuration", "source", "integrity")),
     Permission("agent.status", "Agent roles and routing", ("roles",)),
+    Permission("agent.specialized", "Specialized agent registry and routing",
+               ("list", "describe", "route", "history")),
+    Permission("agent.invoke", "Invoke a specialized agent", ("invoke",),
+               rate_limit=(120, 60.0)),
     Permission("secrets.catalogue", "Secret names and masks only", ("list",)),
 )
 
@@ -262,7 +268,7 @@ def build_backend(ctx: Any, *,
         from pathlib import Path
 
         from .self_protection import audit_source_for_secrets
-        root = Path(__file__).resolve().parents[1] / "zeus"
+        root = Path(__file__).resolve().parents[1]
         return [_as_dict(finding) for finding in audit_source_for_secrets(root)]
 
     @server.expose("self_protection.audit", "integrity")
@@ -270,9 +276,9 @@ def build_backend(ctx: Any, *,
         from pathlib import Path
 
         from .self_protection import IntegrityMonitor
-        monitor = IntegrityMonitor(None, Path(__file__).resolve().parents[1] / "zeus")
+        monitor = IntegrityMonitor(None, Path(__file__).resolve().parents[1])
         diff = monitor.compare()
-        return {"clean": diff.clean(), "summary": diff.summary(),
+        return {"clean": bool(diff.clean), "summary": diff.summary(),
                 "changed": [str(path) for path in getattr(diff, "changed", [])][:50]}
 
     # ---- agents --------------------------------------------------------
@@ -280,6 +286,68 @@ def build_backend(ctx: Any, *,
     def agent_roles() -> dict[str, Any]:
         from .agents import ROLES, ROUTING
         return {"roles": sorted(ROLES), "routing": dict(ROUTING)}
+
+    def _specialized_manager():
+        manager = (getattr(ctx, "specialized", None)
+                   or getattr(ctx, "specialized_agents", None))
+        if manager is None:
+            from .specialized_agents import build_manager
+            manager = build_manager(ctx)
+            for attribute in ("specialized", "specialized_agents"):
+                try:
+                    setattr(ctx, attribute, manager)
+                except Exception:
+                    pass
+        return manager
+
+    @server.expose("agent.specialized", "list")
+    def specialized_list() -> list[dict[str, Any]]:
+        return _specialized_manager().descriptions()
+
+    @server.expose("agent.specialized", "describe")
+    def specialized_describe(agent: str) -> dict[str, Any]:
+        from .specialized_agents import AgentError
+        agent = _require({"agent": agent}, "agent", str)
+        try:
+            return _specialized_manager().describe(agent)
+        except AgentError as exc:
+            raise InvalidArguments(str(exc)) from None
+
+    @server.expose("agent.specialized", "route")
+    def specialized_route(task: str) -> dict[str, Any]:
+        from .specialized_agents import AgentError
+        task = _require({"task": task}, "task", str)
+        if len(task) > 4000:
+            raise InvalidArguments("task description is too long")
+        try:
+            return _specialized_manager().route(task)
+        except AgentError as exc:
+            raise InvalidArguments(str(exc)) from None
+
+    @server.expose("agent.specialized", "history")
+    def specialized_history(limit: int = 50, agent: str = "") -> list[dict[str, Any]]:
+        if isinstance(limit, bool) or not isinstance(limit, int):
+            raise InvalidArguments("'limit' must be an integer")
+        limit = max(1, min(500, limit))
+        if not isinstance(agent, str):
+            raise InvalidArguments("'agent' must be a string")
+        return _specialized_manager().history(limit, agent=agent or None)
+
+    @server.expose("agent.invoke", "invoke")
+    def specialized_invoke(agent: str, action: str,
+                           params: dict[str, Any] | None = None,
+                           approved: bool = False) -> dict[str, Any]:
+        agent = _require({"agent": agent}, "agent", str)
+        action = _require({"action": action}, "action", str)
+        if params is not None and not isinstance(params, dict):
+            raise InvalidArguments("'params' must be an object")
+        if not isinstance(approved, bool):
+            raise InvalidArguments("'approved' must be a boolean")
+        manager = _specialized_manager()
+        envelope = manager.dispatch(agent, action, params or {},
+                                    approved=approved, raise_errors=True)
+        manager.mark_run(envelope)
+        return envelope
 
     # ---- secrets (never values) ---------------------------------------
     @server.expose("secrets.catalogue", "list")

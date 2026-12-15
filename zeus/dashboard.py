@@ -272,6 +272,14 @@ class Dashboard(QWidget):
         self.ai_model = QComboBox()
         self.ai_model.setEditable(False)
         self.ai_model.addItem("model —")
+        try:
+            default_model = self.ctx.ai.default_model()
+        except Exception:
+            default_model = ""
+        if default_model:
+            self.ai_model.addItem(
+                f"{default_model} · {self.ctx.ai.provider}", default_model)
+            self.ai_model.setCurrentIndex(1)
         self.ai_refresh = QPushButton("LIST MODELS")
         self.ai_refresh.setProperty("role", "ghost")
         model_row = QHBoxLayout()
@@ -863,10 +871,19 @@ class Dashboard(QWidget):
             self.ai_refresh.setEnabled(True)
             self.ai_refresh.setText("LIST MODELS")
             self.ai_model.clear()
+            default_model = ""
+            try:
+                default_model = self.ctx.ai.default_model()
+            except Exception:
+                default_model = ""
             for model in models:
                 self.ai_model.addItem(f"{model.name} · {model.provider}", model.name)
             if not models:
                 self.ai_model.addItem("no models")
+            else:
+                wanted = self.ai_model.findData(default_model)
+                if wanted >= 0:
+                    self.ai_model.setCurrentIndex(wanted)
 
         def failed(message: str) -> None:
             self.ai_refresh.setEnabled(True)
@@ -884,23 +901,28 @@ class Dashboard(QWidget):
             return
         model = self.ai_model.currentData() or self.ai_model.currentText()
         if not model or model in ("model —", "unavailable", "no models"):
+            try:
+                model = self.ctx.ai.default_model()
+            except Exception:
+                model = ""
+        if not model:
             self.ctx.notify("Select a model first (LIST MODELS)", "warn")
             return
         self.ai_input.clear()
         self.chat_view.append_line(f"YOU  {text}", "accent", timestamp=False)
         context = self._assistant_context()
+        from .ai_client import SYSTEM_PROMPT, local_response
         messages = [
             {"role": "system", "content":
-                "You are the ZEUS operations assistant inside a security orchestration "
-                "console. Answer using only the supplied operational context. If the "
-                "context lacks the answer, say what is missing instead of guessing. "
-                "Be concise and technical."},
+                SYSTEM_PROMPT + " Answer using only the supplied operational context. "
+                "If the context lacks the answer, say what is missing instead of "
+                "guessing. Be concise and technical."},
             {"role": "user", "content": f"{context}\n\nQUESTION\n{text}"},
         ]
         import threading
         cancel = threading.Event()
         self._ai_cancel = cancel
-        provider = self.ctx.config.get("ai.provider", "ollama")
+        provider = self.ctx.config.get("ai.provider", "bitllm")
 
         if provider == "openai":
             self.ctx.notify("External provider transfer requires approval", "warn")
@@ -934,8 +956,11 @@ class Dashboard(QWidget):
             self.ctx.play("complete")
 
         def failed(message: str) -> None:
-            self.chat_view.append_line(f"assistant error: {message}", "danger",
-                                       timestamp=False)
+            fallback = local_response(text, context)
+            self.chat_view.append_line(
+                f"[offline fallback · {message}]\n{fallback}", "warn",
+                timestamp=False)
+            self.ctx.notify("Model unavailable; answered offline", "warn")
 
         self.chat_view.append_line("…", "dim", timestamp=False)
         run_async(self, work, done, failed, name="zeus-ai")

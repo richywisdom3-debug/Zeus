@@ -232,8 +232,14 @@ class MainWindow(QMainWindow):
         self._sync_model()
 
     def _sync_model(self) -> None:
-        model = self.ctx.config.get("ai.roles.general", "") or \
-            self.ctx.config.get("ai.ollama_model", "") or ""
+        model = ""
+        try:
+            model = self.ctx.ai.default_model()
+        except Exception:
+            model = ""
+        if not model:
+            model = (self.ctx.config.get("ai.roles.general", "") or
+                     self.ctx.config.get("ai.bitllm_model", "") or "")
         self.header.set_model(model)
 
     def _sync_approvals(self) -> None:

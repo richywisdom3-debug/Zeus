@@ -43,6 +43,9 @@ class AppContext(QObject):
         self.project_id = self._bootstrap_project()
         self.vault = self._bootstrap_vault()
         self.registry, self.evolution, self.crypto = self._bootstrap_labs()
+        self._bootstrap_intelligence()
+        self.specialized = self._bootstrap_specialized()
+        self.specialized_agents = self.specialized
         self.scope = self._bootstrap_scope()
         self.api = self._bootstrap_api()
 
@@ -60,6 +63,62 @@ class AppContext(QObject):
             return build_backend(self)
         except Exception as exc:  # pragma: no cover - surfaced in the UI
             self.api_error = f"{type(exc).__name__}: {exc}"
+            return None
+
+    def _bootstrap_intelligence(self):
+        """Crypto intelligence, evolution partials and health services."""
+        from .capabilities import CapabilityMappingEngine
+        from .crypto_integrity import CryptoIntegrityMonitor
+        from .crypto_report import CryptoReportEngine
+        from .crypto_research import CryptoResearchAgent
+        from .health import SystemHealthMonitor
+        from .key_intel import KeyIntelligenceManager
+        from .module_genome import ModuleGenomeManager
+        from .optimizer import AdaptiveOptimizationEngine
+        from .regression import RegressionTestingEngine
+        from .version_genome import VersionGenomeManager
+
+        root = Path(__file__).resolve().parents[1]
+        audit = lambda event, detail: self.db.audit(  # noqa: E731
+            self.operator(), event, detail)
+        try:
+            self.key_intel = KeyIntelligenceManager(self.db, self.secrets,
+                                                    audit=audit)
+            self.crypto_integrity = CryptoIntegrityMonitor(self.db, root,
+                                                           audit=audit)
+            self.crypto_research = CryptoResearchAgent(self.db, self.crypto,
+                                                       audit=audit)
+            self.crypto_report = CryptoReportEngine(
+                self.db, root, key_manager=self.key_intel,
+                integrity=self.crypto_integrity, audit=audit)
+            self.module_genome = ModuleGenomeManager(self.db, root, audit=audit)
+            self.capabilities = CapabilityMappingEngine(self.db, root,
+                                                        audit=audit)
+            if self.capabilities.status().get("capabilities", 0) == 0:
+                self.capabilities.seed_defaults()
+            self.optimizer = AdaptiveOptimizationEngine(self.db, audit=audit)
+            self.regression = RegressionTestingEngine(self.db, audit=audit)
+            self.version_genome = VersionGenomeManager(
+                self.db, root, module_manager=self.module_genome,
+                capability_engine=self.capabilities, audit=audit)
+            self.health = SystemHealthMonitor(self.db, root, audit=audit)
+            self.intelligence_error = ""
+        except Exception as exc:  # pragma: no cover - surfaced in the UI
+            self.intelligence_error = f"{type(exc).__name__}: {exc}"
+            for attribute in ("key_intel", "crypto_integrity",
+                              "crypto_research", "crypto_report",
+                              "module_genome", "capabilities", "optimizer",
+                              "regression", "version_genome", "health"):
+                if not hasattr(self, attribute):
+                    setattr(self, attribute, None)
+
+    def _bootstrap_specialized(self):
+        """Registry of the fourteen specialized agents over the real engines."""
+        try:
+            from .specialized_agents import build_manager
+            return build_manager(self)
+        except Exception as exc:  # pragma: no cover - surfaced in the UI
+            self.specialized_error = f"{type(exc).__name__}: {exc}"
             return None
 
     def _bootstrap_scope(self):

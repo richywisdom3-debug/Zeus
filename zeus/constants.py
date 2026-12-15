@@ -37,7 +37,7 @@ REPORT_TYPES = (
     "Threat intelligence", "Investigation", "Development", "Performance", "AI usage",
 )
 REPORT_STATES = (
-    "DRAFT", "REVIEW", "EDIT", "EVIDENCE VALIDATION", "SUBMISSION",
+    "DRAFT", "IN REVIEW", "REVIEW", "EDIT", "EVIDENCE VALIDATION", "SUBMISSION",
     "APPROVED", "REJECTED", "PUBLISHED",
 )
 

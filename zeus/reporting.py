@@ -49,7 +49,7 @@ def collect(db, project_id: str, report_id: str | None = None) -> dict:
         project = conn.execute("SELECT * FROM projects WHERE id=?",
                                (project_id,)).fetchone()
         findings = conn.execute(
-            "SELECT * FROM findings WHERE project_id=? ORDER BY created DESC",
+            "SELECT * FROM findings WHERE project_id=? ORDER BY ts DESC",
             (project_id,)).fetchall()
         operations = conn.execute(
             "SELECT * FROM operations WHERE project_id=? ORDER BY started DESC",
@@ -57,18 +57,103 @@ def collect(db, project_id: str, report_id: str | None = None) -> dict:
         reports = conn.execute(
             "SELECT * FROM reports WHERE project_id=? ORDER BY created DESC",
             (project_id,)).fetchall()
+    project_data = dict(project) if project else {}
+    # Renderers expect allow/deny as JSON strings and read the schema's
+    # canonical column names (ts -> created). Keep the raw columns too so
+    # callers that inspect collector output are not broken.
+    if "allow_json" in project_data:
+        project_data["allow"] = project_data.get("allow_json") or "[]"
+    if "deny_json" in project_data:
+        project_data["deny"] = project_data.get("deny_json") or "[]"
     findings = [dict(row) for row in findings]
+    for finding in findings:
+        if "created" not in finding:
+            finding["created"] = finding.get("ts", "")
+        if "status" not in finding:
+            finding["status"] = finding.get("verification", "")
     findings.sort(key=lambda f: (SEVERITY_ORDER.get(f.get("severity", "info"), 4),
                                  f.get("title", "")))
+    ops: list[dict] = []
+    for row in operations:
+        item = dict(row)
+        raw = item.get("result_json") or "{}"
+        payload: object
+        try:
+            payload = json.loads(raw) if isinstance(raw, str) else raw
+        except (TypeError, ValueError):
+            payload = {"detail": str(raw)}
+        if not isinstance(payload, dict):
+            payload = {"detail": str(payload)}
+        detail = payload.get("detail")
+        summary = payload
+        if isinstance(detail, str):
+            stripped = detail.strip()
+            if stripped.startswith("{"):
+                try:
+                    inner = json.loads(stripped)
+                except ValueError:
+                    inner = None
+                if isinstance(inner, dict):
+                    summary = inner
+            item.setdefault("summary", stripped)
+        if "summary" not in item:
+            if isinstance(summary, dict) and summary.get("total") is not None:
+                item["summary"] = (
+                    f"executed {summary.get('executed', 0)}/{summary.get('total', 0)} "
+                    f"hits {summary.get('hits', 0)} failed {summary.get('failed', 0)}")
+            else:
+                item["summary"] = str(detail or "")
+        if "task_count" not in item:
+            total = None
+            if isinstance(summary, dict):
+                total = summary.get("total")
+            if total is None and isinstance(detail, str):
+                lines = [line for line in detail.splitlines() if line.strip()]
+                total = len(lines) if lines and not detail.strip().startswith("{") else 0
+            item["task_count"] = int(total or 0)
+        ops.append(item)
     evidence = []
+
+    def _add_evidence(entry, finding):
+        if isinstance(entry, dict):
+            evidence.append(entry)
+        elif entry not in (None, ""):
+            evidence.append({
+                "kind": "finding-evidence",
+                "reference": str(entry),
+                "created": finding.get("created", ""),
+                "sha256": "",
+            })
+
     for finding in findings:
-        evidence.extend(json.loads(finding.get("evidence") or "[]")
-                        if isinstance(finding.get("evidence"), str) else [])
+        raw_evidence = finding.get("evidence")
+        if isinstance(raw_evidence, str):
+            try:
+                parsed = json.loads(raw_evidence)
+            except ValueError:
+                parsed = [raw_evidence] if raw_evidence.strip() else []
+            if isinstance(parsed, list):
+                for entry in parsed:
+                    _add_evidence(entry, finding)
+            elif parsed:
+                _add_evidence(parsed, finding)
+        elif isinstance(raw_evidence, list):
+            for entry in raw_evidence:
+                _add_evidence(entry, finding)
+    report_rows = []
+    for row in reports:
+        item = dict(row)
+        raw_content = item.pop("content_json", "{}")
+        try:
+            item["content"] = json.loads(raw_content) if isinstance(raw_content, str) else raw_content
+        except ValueError:
+            item["content"] = {}
+        report_rows.append(item)
     return {
-        "project": dict(project) if project else {},
+        "project": project_data,
         "findings": findings,
-        "operations": [dict(row) for row in operations],
-        "reports": [dict(row) for row in reports],
+        "operations": ops,
+        "reports": report_rows,
         "evidence": evidence,
         "report_id": report_id or "",
         "generated": _now(),

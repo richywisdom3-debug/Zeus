@@ -198,6 +198,8 @@ class Database:
                     "INSERT OR IGNORE INTO agents(name,role,permissions,status) VALUES(?,?,?,?)",
                     (name, role, "read", "idle"))
             self.conn.commit()
+        from .specialized_agents import seed_registry
+        seed_registry(self)
 
     def _migrate_v2(self) -> None:
         existing = {r["name"] for r in self.conn.execute("PRAGMA table_info(approvals)")}
@@ -539,6 +541,32 @@ class Database:
 
     def agents(self) -> list[dict]:
         return self.query("SELECT * FROM agents ORDER BY role")
+
+    def upsert_agent(self, name: str, role: str, permissions: str = "read",
+                     status: str = "idle", last_run: str = "") -> None:
+        """Insert or update a registry row without clobbering live run state."""
+        with self.lock:
+            self.conn.execute(
+                "INSERT INTO agents(name,role,permissions,status,last_run)"
+                " VALUES(?,?,?,?,?) ON CONFLICT(name) DO UPDATE SET"
+                " role=excluded.role, permissions=excluded.permissions,"
+                " status=CASE WHEN agents.status='active' THEN agents.status"
+                " ELSE excluded.status END,"
+                " last_run=CASE WHEN excluded.last_run!='' THEN excluded.last_run"
+                " ELSE agents.last_run END",
+                (name, role, permissions, status, last_run))
+            self.conn.commit()
+
+    def mark_agent_run(self, name: str, status: str = "idle",
+                       last_run: str | None = None) -> bool:
+        """Record the latest status/time for a registered agent."""
+        stamp = last_run if last_run is not None else utcnow()
+        with self.lock:
+            cur = self.conn.execute(
+                "UPDATE agents SET status=?, last_run=? WHERE name=?",
+                (status, stamp, name))
+            self.conn.commit()
+            return cur.rowcount > 0
 
     def broadcast(self, title: str, body: str = "", severity: str = "info",
                   channel: str = "general") -> int:

@@ -432,7 +432,7 @@ class EngineService:
         try:
             db = getattr(self.store, "db", None)
             if db is not None and hasattr(db, "audit"):
-                db.audit(event, payload=detail)
+                db.audit("engine", event, detail)
             elif db is not None and hasattr(db, "exec"):
                 db.exec("INSERT INTO audit(ts, event, detail) VALUES(?,?,?)",
                         (time.time(), event, json.dumps(detail, default=str)))

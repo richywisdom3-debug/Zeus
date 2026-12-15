@@ -60,7 +60,11 @@ DEFAULT_CONFIG: dict[str, Any] = {
         "wordlists_dir": "",
     },
     "ai": {
-        "provider": "ollama",
+        "provider": "bitllm",
+        "bitllm_url": os.getenv("BITLLM_BASE_URL", "http://127.0.0.1:7778/v1"),
+        "bitllm_model": "deepseek-v4.1-flash-1214-uncensored",
+        "freepi_url": os.getenv("FREEPI_BASE_URL", "https://inference.freepi.ai/v1"),
+        "freepi_model": "deepseek-v4.1-flash-1214-uncensored",
         "ollama_url": "http://127.0.0.1:11434",
         "ollama_model": "",
         "external_base_url": "",
@@ -208,8 +212,11 @@ class Config:
             pass
 
         ai = self.data.setdefault("ai", {})
-        if ai.get("provider") not in {"ollama", "openai", "disabled"}:
-            ai["provider"] = "ollama"
+        if ai.get("provider") not in {"bitllm", "freepi", "ollama", "openai", "disabled"}:
+            issues.append("invalid AI provider; reset to bitllm")
+            ai["provider"] = "bitllm"
+        if not str(ai.get("bitllm_model", "") or "").strip():
+            ai["bitllm_model"] = "deepseek-v4.1-flash-1214-uncensored"
         if ai.get("personality") not in {"ZEUS", "JARVIS", "NEUTRAL"}:
             ai["personality"] = "ZEUS"
         timeout = self.data.setdefault("network", {}).get("request_timeout", 20)

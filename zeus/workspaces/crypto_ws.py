@@ -348,7 +348,11 @@ class CryptographyWorkspace(Workspace):
         except Exception:
             default = ""
         if default:
-            self.model_box.setCurrentText(default)
+            index = self.model_box.findData(default)
+            if index >= 0:
+                self.model_box.setCurrentIndex(index)
+            else:
+                self.model_box.setCurrentText(default)
 
     def _fill_kdf_inventory(self) -> None:
         self.kdf_view.clear_log()
@@ -552,10 +556,11 @@ class CryptographyWorkspace(Workspace):
         if not report:
             self.notify("Analyse something first", "warn")
             return
+        from ..ai_client import SYSTEM_PROMPT
         prompt = (
-            "You are a cryptography analyst. Explain only what the following "
-            "ZEUS analysis actually found, distinguishing confirmed findings "
-            "from hypotheses. Do not invent values.\n\n"
+            SYSTEM_PROMPT + " As the ZEUS cryptography analyst, explain only what "
+            "the following analysis actually found, distinguishing confirmed "
+            "findings from hypotheses. Do not invent values.\n\n"
             f"STATISTICS: {report.get('statistics')}\n"
             f"FINDINGS: {report.get('findings')}\n")
         self.assistant.append_line("querying model…", "dim")
@@ -566,9 +571,36 @@ class CryptographyWorkspace(Workspace):
                 temperature=float(self.ctx.registry.defaults().get("ai_temperature",
                                                                    0.2)))
 
+        def failed(detail: str) -> None:
+            local = self._offline_explanation(report)
+            self._explained(local, "offline")
+            self.notify(f"Model unavailable ({detail}); showing offline analysis",
+                        "warn")
+
         run_async(self, work, on_done=lambda text: self._explained(text, model),
-                  on_error=lambda detail: self.notify(f"Assistant unavailable: {detail}",
-                                                      "err"))
+                  on_error=failed)
+
+    @staticmethod
+    def _offline_explanation(report: dict) -> str:
+        lines = [
+            "Offline analysis summary (model backend unavailable).",
+            f"Kind: {report.get('kind', 'crypto analysis')}",
+            f"Statistics: {report.get('statistics')}",
+        ]
+        findings = report.get("findings") or []
+        if not findings:
+            lines.append("Findings: none recorded in this result.")
+        else:
+            lines.append(f"Findings ({len(findings)}):")
+            for finding in findings[:20]:
+                if isinstance(finding, dict):
+                    title = finding.get("title") or finding.get("kind") or "finding"
+                    severity = finding.get("severity", "info")
+                    detail = finding.get("detail") or finding.get("description") or ""
+                    lines.append(f"- [{severity}] {title} {detail}".strip())
+                else:
+                    lines.append(f"- {finding}")
+        return "\n".join(lines)
 
     def _explained(self, text: str, model: str) -> None:
         self.assistant.append_line(f"[{model} · hypothesis, not verified]", "warn")

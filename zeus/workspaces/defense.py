@@ -237,7 +237,7 @@ class DefenseWorkspace(Workspace):
             values = {
                 "verify_tls": bool(self.ctx.config.get("network.verify_tls", True)),
                 "ai_provider": self.ctx.config.get("ai.provider", ""),
-                "ai_external_base_url": self.ctx.config.get("ai.base_url", ""),
+                "ai_external_base_url": self.ctx.config.get("ai.external_base_url", ""),
                 "auto_approve": self.ctx.approvals.armed(),
                 "auto_level": self.ctx.approvals.auto_state().get("level", "OFF"),
             }

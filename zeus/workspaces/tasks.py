@@ -12,8 +12,10 @@ from ..theme import SPACE, Theme
 from ..widgets.common import MicroLabel
 from ..widgets.dialogs import prompt
 from ..widgets.panel import Panel
+from ..widgets.tasks import run_async
 from ..widgets.terminal import LogView
 from .base import Workspace
+from .gating import gated
 
 STATUSES = ("queued", "active", "blocked", "complete", "cancelled")
 
@@ -38,6 +40,12 @@ class TasksWorkspace(Workspace):
         bar.addWidget(self.new_task, 1)
         bar.addWidget(self.agent)
         bar.addWidget(self.add)
+        self.agent_action = QLineEdit()
+        self.agent_action.setPlaceholderText("agent action (status)")
+        self.agent_action.setFixedWidth(170)
+        self.run_agent = QPushButton("RUN AGENT")
+        bar.addWidget(self.agent_action)
+        bar.addWidget(self.run_agent)
         root.addLayout(bar)
 
         splitter = QSplitter(Qt.Orientation.Horizontal, self)
@@ -101,6 +109,7 @@ class TasksWorkspace(Workspace):
 
         self._rows: list[dict] = []
         self.add.clicked.connect(self._add)
+        self.run_agent.clicked.connect(self._run_agent)
         self.start.clicked.connect(lambda: self._set_status("active"))
         self.complete.clicked.connect(lambda: self._set_status("complete"))
         self.cancel.clicked.connect(lambda: self._set_status("cancelled"))
@@ -137,8 +146,19 @@ class TasksWorkspace(Workspace):
                 item = QTableWidgetItem(str(text))
                 item.setForeground(QColor(colour))
                 self.agents.setItem(row, column, item)
+        manager = getattr(self.ctx, "specialized", None)
+        names = list(manager.names()) if manager is not None else []
+        if not names:
+            names = [agent.get("name", "") for agent in agents if agent.get("name")]
+        if "operator" not in names:
+            names.append("operator")
+        current = self.agent.currentText().strip()
         self.agent.clear()
-        self.agent.addItems([agent.get("name", "") for agent in agents] + ["operator"])
+        self.agent.addItems(names)
+        if current and current in names:
+            self.agent.setCurrentText(current)
+        else:
+            self.agent.setCurrentIndex(0)
         self._load_feed()
 
     def _load_feed(self) -> None:
@@ -159,6 +179,51 @@ class TasksWorkspace(Workspace):
         self.new_task.clear()
         self.notify("Task queued", "ok")
         self.refresh()
+
+    def _run_agent(self) -> None:
+        manager = getattr(self.ctx, "specialized", None)
+        if manager is None:
+            self.notify("Specialized agent registry is unavailable", "danger")
+            return
+        name = self.agent.currentText().strip() or "operator"
+        action = self.agent_action.text().strip() or "status"
+        agent = manager.get(name)
+        if agent is None:
+            self.notify(f"Unknown specialized agent: {name}", "warn")
+            return
+        if not agent.handles(action):
+            self.notify(f"{agent.name} has no action {action}", "warn")
+            return
+        self.run_agent.setEnabled(False)
+
+        def work() -> dict:
+            envelope = manager.dispatch(agent.key, action, {}, approved=True)
+            manager.mark_run(envelope)
+            return envelope
+
+        def done(envelope: dict) -> None:
+            self.run_agent.setEnabled(True)
+            tone = "ok" if envelope.get("ok") else "danger"
+            detail = ("ok" if envelope.get("ok")
+                      else envelope.get("error") or envelope.get("approval", ""))
+            self.notify(
+                f"{envelope.get('name') or agent.name} {action}: {detail} "
+                f"({envelope.get('elapsed_ms', 0)} ms)", tone)
+            self.refresh()
+
+        def failed(message: str) -> None:
+            self.run_agent.setEnabled(True)
+            self.notify(message, "danger")
+
+        title = self.new_task.text().strip() or action
+        if agent.needs_approval(action):
+            gated(self.ctx, self, action=f"Run {agent.name} action {action}",
+                  tier="T1", category="agent",
+                  reason=f"{agent.name} action {action} runs on the host or network.",
+                  evidence=f"Task: {title}", work=work, on_done=done,
+                  on_error=failed)
+        else:
+            run_async(self, work, done, failed, name="zeus-agent-run")
 
     def _set_status(self, status: str) -> None:
         rows = self.table.selectionModel().selectedRows() if self.table.selectionModel() else []

@@ -12,7 +12,7 @@ from .constants import TIER_ORDER
 from .database import Database, new_id, utcnow
 from .engine_service import EngineService
 from .performance import AdaptiveConcurrency, Metrics, TaskScheduler, Timer
-from .security import ApprovalEngine
+from .security import ApprovalEngine, PERMIT
 
 TERMINAL_STATES = {"completed", "failed", "stopped", "planned"}
 
