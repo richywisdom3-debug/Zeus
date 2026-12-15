@@ -1,0 +1,95 @@
+{
+  "results": [
+    {
+      "name": "port_scan",
+      "unit": "s",
+      "ports": 200,
+      "baseline": 0.5191282000014326,
+      "optimized": 0.293608599997242,
+      "speedup": 1.768096029906171
+    },
+    {
+      "name": "normalize",
+      "unit": "s",
+      "calls": 200,
+      "baseline": 0.04382149999582907,
+      "optimized": 0.0007285000028787181,
+      "speedup": 60.15305397757775
+    },
+    {
+      "name": "assistant_context",
+      "unit": "chars",
+      "baseline": 9855,
+      "optimized": 7426,
+      "reduction": 0.2464738711314054,
+      "baseline_build_s": 6.240000220714137e-05,
+      "optimized_build_s": 0.013319700003194157
+    },
+    {
+      "name": "task_scheduler",
+      "unit": "s",
+      "tasks": 24,
+      "baseline": 1.2087014999997336,
+      "optimized": 0.19484079999529058,
+      "speedup": 6.20353385958664,
+      "stats": {
+        "queued": 0,
+        "running": 0,
+        "done": 24,
+        "failed": 0,
+        "capacity": 8
+      }
+    },
+    {
+      "name": "cache_after_run",
+      "unit": "ratio",
+      "caches": {
+        "normalize": {
+          "name": "normalize",
+          "entries": 1,
+          "maxsize": 256,
+          "ttl": 120.0,
+          "hits": 200,
+          "misses": 1,
+          "hit_rate": 0.995,
+          "evictions": 0,
+          "inflight": 0
+        },
+        "cert": {
+          "name": "cert",
+          "entries": 0,
+          "maxsize": 256,
+          "ttl": 60.0,
+          "hits": 0,
+          "misses": 0,
+          "hit_rate": 0.0,
+          "evictions": 0,
+          "inflight": 0
+        },
+        "scan": {
+          "name": "scan",
+          "entries": 0,
+          "maxsize": 16,
+          "ttl": 20.0,
+          "hits": 0,
+          "misses": 0,
+          "hit_rate": 0.0,
+          "evictions": 0,
+          "inflight": 0
+        },
+        "models": {
+          "name": "models",
+          "entries": 0,
+          "maxsize": 4,
+          "ttl": 30.0,
+          "hits": 0,
+          "misses": 0,
+          "hit_rate": 0.0,
+          "evictions": 0,
+          "inflight": 0
+        }
+      }
+    }
+  ],
+  "timestamp": "2026-12-12T12:08:25"
+}

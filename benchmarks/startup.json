@@ -1,0 +1,14 @@
+{
+  "platform": "win32",
+  "qt_init_ms": 10.5,
+  "services_ms": 460.1,
+  "window_ms": 992.7,
+  "first_frame_ms": 1463.3,
+  "rss_mb_first": 120.5,
+  "rss_mb_last": 120.5,
+  "rss_mb_max": 120.5,
+  "growth_mb": 0.0,
+  "samples": 12,
+  "close_ms": 3318.6,
+  "note": "offscreen platform; software rasterisation"
+}

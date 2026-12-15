@@ -1,0 +1,53 @@
+[build-system]
+requires = ["setuptools>=68", "wheel"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "zeus-ops"
+version = "9.3.0"
+description = "ZEUS v9.3 security operations and intelligence platform (native PySide6)"
+readme = "README.md"
+requires-python = ">=3.11"
+license = {text = "Proprietary"}
+authors = [{name = "ZEUS"}]
+keywords = ["security", "operations", "intelligence", "pyside6", "kali"]
+classifiers = [
+    "Environment :: X11 Applications :: Qt",
+    "Operating System :: POSIX :: Linux",
+    "Programming Language :: Python :: 3",
+    "Topic :: Security",
+]
+dependencies = [
+    "PySide6>=6.5",
+    "psutil>=5.9",
+    "reportlab>=4.0",
+    "cryptography>=41",
+    "pqcrypto>=1.0",
+    "bcrypt>=4.0",
+]
+
+[project.optional-dependencies]
+charts = ["pyqtgraph>=0.13"]
+dev = ["pytest>=8"]
+# Without these two, ZEUS still runs: post-quantum primitives report themselves
+# unavailable and the password engine reports that it cannot verify bcrypt.
+pqc = ["pqcrypto>=1.0"]
+bcrypt = ["bcrypt>=4.0"]
+
+[project.scripts]
+zeus = "zeus.app:run"
+
+[project.gui-scripts]
+zeus-ui = "zeus.app:run"
+
+[tool.setuptools]
+packages = ["zeus", "zeus.widgets", "zeus.workspaces"]
+include-package-data = false
+
+[tool.setuptools.package-data]
+zeus = []
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+addopts = "-q"
+filterwarnings = ["ignore::DeprecationWarning"]

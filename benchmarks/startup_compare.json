@@ -1,0 +1,128 @@
+{
+  "median": {
+    "base": {
+      "qt_init_ms": 21.0,
+      "services_ms": 845.7,
+      "rss_mb": 86.8
+    },
+    "full": {
+      "qt_init_ms": 22.2,
+      "services_ms": 765.4,
+      "rss_mb": 86.8
+    }
+  },
+  "delta": {
+    "services_ms": -80.3,
+    "rss_mb": 0.0
+  },
+  "samples": {
+    "base": [
+      {
+        "qt_init_ms": 22.6,
+        "services_ms": 867.0,
+        "rss_mb": 86.9,
+        "stages": {}
+      },
+      {
+        "qt_init_ms": 19.6,
+        "services_ms": 875.4,
+        "rss_mb": 86.8,
+        "stages": {}
+      },
+      {
+        "qt_init_ms": 21.0,
+        "services_ms": 836.1,
+        "rss_mb": 86.5,
+        "stages": {}
+      },
+      {
+        "qt_init_ms": 19.2,
+        "services_ms": 845.7,
+        "rss_mb": 86.8,
+        "stages": {}
+      },
+      {
+        "qt_init_ms": 29.8,
+        "services_ms": 840.1,
+        "rss_mb": 86.7,
+        "stages": {}
+      }
+    ],
+    "full": [
+      {
+        "qt_init_ms": 24.1,
+        "services_ms": 765.4,
+        "rss_mb": 86.7,
+        "stages": {
+          "registry_ms": 0.19,
+          "evolution_state_ms": 0.79,
+          "crypto_lab_ms": 0.01,
+          "evolution_workspace_ms": 182.16,
+          "crypto_analyse_ms": 10.92,
+          "crypto_chain_ms": 0.76
+        }
+      },
+      {
+        "qt_init_ms": 25.7,
+        "services_ms": 1019.4,
+        "rss_mb": 86.8,
+        "stages": {
+          "registry_ms": 0.18,
+          "evolution_state_ms": 0.8,
+          "crypto_lab_ms": 0.01,
+          "evolution_workspace_ms": 186.24,
+          "crypto_analyse_ms": 13.19,
+          "crypto_chain_ms": 1.37
+        }
+      },
+      {
+        "qt_init_ms": 22.2,
+        "services_ms": 890.2,
+        "rss_mb": 86.7,
+        "stages": {
+          "registry_ms": 0.18,
+          "evolution_state_ms": 0.7,
+          "crypto_lab_ms": 0.01,
+          "evolution_workspace_ms": 174.84,
+          "crypto_analyse_ms": 16.21,
+          "crypto_chain_ms": 1.13
+        }
+      },
+      {
+        "qt_init_ms": 12.3,
+        "services_ms": 515.6,
+        "rss_mb": 86.8,
+        "stages": {
+          "registry_ms": 0.1,
+          "evolution_state_ms": 0.36,
+          "crypto_lab_ms": 0.01,
+          "evolution_workspace_ms": 71.44,
+          "crypto_analyse_ms": 6.58,
+          "crypto_chain_ms": 0.77
+        }
+      },
+      {
+        "qt_init_ms": 12.7,
+        "services_ms": 468.0,
+        "rss_mb": 86.9,
+        "stages": {
+          "registry_ms": 0.06,
+          "evolution_state_ms": 0.22,
+          "crypto_lab_ms": 0.0,
+          "evolution_workspace_ms": 52.48,
+          "crypto_analyse_ms": 6.89,
+          "crypto_chain_ms": 0.37
+        }
+      }
+    ]
+  },
+  "stages": {
+    "registry_ms": 0.18,
+    "evolution_state_ms": 0.7,
+    "crypto_lab_ms": 0.01,
+    "evolution_workspace_ms": 174.84,
+    "crypto_analyse_ms": 10.92,
+    "crypto_chain_ms": 0.77
+  },
+  "note": "offscreen; separate processes; medians over --repeat runs"
+}
