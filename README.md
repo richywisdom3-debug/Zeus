@@ -193,9 +193,9 @@ The PySide6 workspace app in `zeus/` remains the `zeus` command installed by its
 ### AI providers (uncensored, BitLLM default)
 
 Default provider is **BitLLM Uncensored** (`http://127.0.0.1:7778/v1`) with
-`deepseek-v4.1-flash-1214-uncensored`. The UI header has PROVIDER / MODEL selectors, and every
-uncensored model exposed by BitLLM (plus FreePI / Ollama) is selectable and persisted in
-`ai_config.json`:
+`deepseek-v4.1-flash-1214-uncensored`. The UI header has PROVIDER / MODEL selectors, and **only
+uncensored models** are listed/selectable for BitLLM (the live model list is filtered too),
+persisted in `ai_config.json`:
 
 ```bash
 zeus-cli --provider bitllm --model lyber/kimi-k3.1-pro-uncensored

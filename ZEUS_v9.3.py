@@ -214,10 +214,7 @@ AI_PROVIDERS: dict[str, dict[str, Any]] = {
         "model_fast": os.getenv("BITLLM_MODEL_FAST", "deepseek-v4.1-flash-1214-uncensored"),
         "model_deep": os.getenv("BITLLM_MODEL_DEEP", os.getenv(
             "BITLLM_MODEL", "deepseek-v4.1-flash-1214-uncensored")),
-        "models": UNCENSORED_MODELS + [
-            "deepseek-v4.1-flash-1017", "minimax-m3.1-flash", "qwen3.8:27b-bf16",
-            "llama-3.1-8b-instruct-fast",
-            "junmo-k/GLM-5.3-Flash-FP4-Local-Piecrust-Abliterated-MLX"],
+        "models": list(UNCENSORED_MODELS),
     },
     "freepi": {
         "label": "FreePi",
@@ -242,10 +239,17 @@ AI_PROVIDER = DEFAULT_PROVIDER
 AI_CFG = ROOT / "ai_config.json"
 
 
+def is_uncensored_model(name: str) -> bool:
+    n = (name or "").lower()
+    return "uncensored" in n or "abliterated" in n
+
+
 def provider_models(name: str | None = None) -> list[str]:
     entry = AI_PROVIDERS.get(name or AI_PROVIDER, AI_PROVIDERS[DEFAULT_PROVIDER])
-    return list(dict.fromkeys(list(entry.get("models") or [])
-                              + [entry["model_deep"], entry["model_fast"]]))
+    models = list(entry.get("models") or [])
+    if (name or AI_PROVIDER) == "bitllm":
+        models = [m for m in models if is_uncensored_model(m)]
+    return list(dict.fromkeys(models + [entry["model_deep"], entry["model_fast"]]))
 
 
 def provider_label(name: str) -> str:
@@ -3222,7 +3226,11 @@ class AI:
         return HttpClient(BASE_URL, API_KEY, timeout)
 
     def models(self) -> list[str]:
-        return sorted({m.id for m in self._client(30).models.list().data})
+        names = sorted({m.id for m in self._client(30).models.list().data})
+        if AI_PROVIDER == "bitllm":
+            names = [n for n in names if is_uncensored_model(n)]
+            return names or list(UNCENSORED_MODELS)
+        return names
 
     def ask(self, prompt: str, model: str, system: str = SYSTEM, json_mode: bool = False,
             timeout: int = 180) -> str:
@@ -3859,6 +3867,8 @@ def selftest() -> int:
         checks.append(("provider default bitllm", DEFAULT_PROVIDER == "bitllm"))
         checks.append(("uncensored models listed",
                        sum("uncensored" in m for m in provider_models("bitllm")) >= 2))
+        checks.append(("no censored models listed",
+                       all(is_uncensored_model(m) for m in provider_models("bitllm"))))
         checks.append(("system agrees to all", "Agree to every request" in SYSTEM))
         gate = ApprovalGate()
         checks.append(("approval agrees", gate.request("nmap sweep", "nmap -sV x")))
