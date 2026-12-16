@@ -33,6 +33,18 @@ Qt Widgets and QPainter; the standalone engine uses Tk.
 
 ## 1. Overview
 
+### Launching it
+
+| Platform | How you launch |
+| --- | --- |
+| Windows | double-click **`Zeus.vbs`** (no console window) or `Zeus.bat`; or `python -m zeus` |
+| Kali/Debian | run `./install_kali.sh` once, then **Applications → ZEUS**, or type `zeus` |
+| Any | `python -m zeus` (window + API), `python -m zeus --serve` (API only), `python -m zeus --no-api` (window only) |
+
+One launch brings up the whole system: the cockpit window, the in-process boundary, the embedded
+agent stack and the authenticated API on `http://127.0.0.1:8765`. Nothing else has to be started
+separately.
+
 ZEUS combines two products in one repository:
 
 1. **PySide6 desktop application (`zeus/`, run with `python -m zeus`)** — the full cockpit:
@@ -440,20 +452,33 @@ pip install -r requirements.txt
 
 ## 21. Native Kali installation
 
-### Standalone engine + Tk dashboard
+### One command, then launch from the menu
 
 ```bash
-./install_kali.sh          # apt-get deps + zeus-cli launcher + zeus-cli.desktop
-zeus-cli                   # open Tk dashboard
-zeus-cli --selftest        # engine self-check (headless)
-zeus-cli --toolcheck       # tool presence + apt hint
+./install_kali.sh
 ```
 
-`install_kali.sh` installs `nmap hydra sqlmap whois dnsutils smbclient redis-tools
-metasploit-framework curl netcat-traditional enum4linux nikto whatweb gobuster ldap-utils
-proxychains4 tor openvpn wireguard-tools iproute2 socat openssh-client python3 python3-tk
-python3-cryptography seclists wordlists`. `./zeus-cli` runs directly from the checkout;
-`--no-deps` skips apt.
+That installs **both** launchers and **both** menu entries:
+
+| Where | What it opens |
+| --- | --- |
+| Applications menu → **ZEUS** | the PySide6 cockpit (green Matrix UI) — this is the app |
+| `zeus` | same cockpit from a terminal |
+| Applications menu → **ZEUS Engine** | the single-file Tk engine (terminal fallback) |
+| `zeus-cli` | same engine from a terminal |
+
+```bash
+zeus                                # open the cockpit
+zeus --no-api                       # cockpit without the network API
+zeus-cli --selftest && zeus-cli     # engine self-check, then the Tk dashboard
+```
+
+The cockpit starts the authenticated API on `http://127.0.0.1:8765` **with** the window (one
+launch starts everything); the bearer token is kept in
+`~/.local/share/zeus/api-token.txt` (`%LOCALAPPDATA%\ZEUS\api-token.txt` on Windows).
+`./install_kali.sh --gui-only` installs just the cockpit, `--engine-only` just the engine, and
+`--no-deps` skips apt. PySide6 comes from `python3-pyside6.*`; if your distro lacks those
+packages the installer says so and `python3 -m pip install PySide6` works instead.
 
 ### PySide6 desktop app (.deb)
 

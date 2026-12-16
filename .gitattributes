@@ -5,4 +5,9 @@ ZEUS_v9.3.py -text
 # Linux launchers and packaging scripts must stay LF even on Windows checkouts.
 *.sh text eol=lf
 zeus-cli text eol=lf
+zeus-gui text eol=lf
 *.desktop text eol=lf
+
+# Windows launchers stay CRLF.
+*.bat text eol=crlf
+*.vbs text eol=crlf

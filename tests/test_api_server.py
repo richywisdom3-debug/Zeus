@@ -279,3 +279,68 @@ def test_http_results_match_the_in_process_boundary(workspace):
         assert body["result"] == in_process
     finally:
         server.stop()
+
+
+# ---------------------------------------------------------------- one launch
+
+def _launch_ctx(workspace, **overrides):
+    """Stand-in for AppContext: only the fields the launcher helper touches."""
+    from types import SimpleNamespace
+    from zeus.api_backend import build_backend  # noqa: F401  (contract reference)
+    notes = []
+
+    class _Client:
+        server = boundary()
+
+    ctx = SimpleNamespace(db=workspace["db"], config=workspace["config"],
+                          api=_Client(), notify=lambda *a, **k: notes.append(a))
+    for key, value in overrides.items():
+        setattr(ctx, key, value)
+    ctx.notes = notes
+    return ctx
+
+
+def test_one_launch_starts_the_api_with_the_window(workspace):
+    from zeus.app import _start_embedded_api, _api_token, shutdown
+
+    ctx = _launch_ctx(workspace)
+    args = type("Args", (), {"no_api": False, "host": "127.0.0.1", "port": 0,
+                             "remote": False})()
+    try:
+        _start_embedded_api(ctx, args)
+        server = getattr(ctx, "api_server", None)
+        assert server is not None and server.running is True
+        token_file = workspace["root"] / "data" / "api-token.txt"
+        assert token_file.exists()
+        token = token_file.read_text(encoding="utf-8").strip()
+        status, payload = call(server, "/health", method="GET")
+        assert status == 200 and payload["ok"] is True
+        status, payload = call(server, "/api/v1/call", read("x"), token=token)
+        assert status == 200 and payload["result"] == "value-of-x"
+        # the same plaintext token keeps working across launches
+        assert _api_token(TokenStore(workspace["db"])) == token
+    finally:
+        shutdown(ctx)
+    assert ctx.api_server.running is False
+
+
+def test_launch_can_opt_out_of_the_api(workspace):
+    from zeus.app import _start_embedded_api
+
+    ctx = _launch_ctx(workspace)
+    args = type("Args", (), {"no_api": True, "host": "127.0.0.1", "port": 0,
+                             "remote": False})()
+    _start_embedded_api(ctx, args)
+    assert getattr(ctx, "api_server", None) is None
+    assert not (workspace["root"] / "data" / "api-token.txt").exists()
+
+
+def test_config_switch_can_keep_the_api_down(workspace):
+    from zeus.app import _start_embedded_api
+
+    workspace["config"].set("api.auto_start", False)
+    ctx = _launch_ctx(workspace)
+    args = type("Args", (), {"no_api": False, "host": "127.0.0.1", "port": 0,
+                             "remote": False})()
+    _start_embedded_api(ctx, args)
+    assert getattr(ctx, "api_server", None) is None

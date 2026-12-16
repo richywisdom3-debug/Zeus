@@ -11,6 +11,7 @@ import logging
 import os
 import sys
 import traceback
+from contextlib import suppress
 from pathlib import Path
 
 from PySide6.QtCore import Qt, QTimer
@@ -55,6 +56,8 @@ def _parse(argv: list[str]) -> tuple[argparse.Namespace, list[str]]:
                         help="forward every remaining argument to the engine CLI")
     parser.add_argument("--list-workspaces", action="store_true")
     parser.add_argument("--serve", action="store_true", help="run the authenticated API without a window")
+    parser.add_argument("--no-api", action="store_true",
+                        help="do not start the network API with the window")
     parser.add_argument("--host", default="127.0.0.1", help="API bind address (default loopback)")
     parser.add_argument("--port", type=int, default=8765, help="API port")
     parser.add_argument("--remote", action="store_true",
@@ -205,6 +208,16 @@ def main(argv: list[str] | None = None) -> int:
     else:
         ctx.notify("ZEUS ready", "ok")
 
+    # One launch starts the whole system: window first, then the network API on
+    # the same in-process boundary (loopback + bearer token by default).
+    _start_embedded_api(ctx, args)
+    _log_startup(ctx, window)
+
+    exit_after = os.environ.get("ZEUS_EXIT_AFTER_MS", "").strip()
+    if exit_after.isdigit() and int(exit_after) > 0:
+        # Lets CI and packaging prove the real launch path completes.
+        QTimer.singleShot(int(exit_after), app.quit)
+
     QTimer.singleShot(0, lambda: ctx.play("boot"))
     try:
         return app.exec()
@@ -215,19 +228,26 @@ def main(argv: list[str] | None = None) -> int:
 def _serve(ctx, args) -> int:
     """Run only the HTTP adapter; no MainWindow or display surface is created."""
     import signal
+    import threading
     from .api_server import NetworkApiServer, TokenStore
+    client = getattr(ctx, "api", None)
+    if client is None:
+        print(f"ZEUS API cannot start: in-process boundary unavailable "
+              f"({getattr(ctx, 'api_error', '')})", flush=True)
+        return 1
     store = TokenStore(ctx.db)
-    token = store.bootstrap()
-    server = NetworkApiServer(__import__("zeus.api_backend", fromlist=["build_backend"]).build_backend(ctx).server,
-                              store, host=args.host, port=args.port, allow_remote=args.remote)
-    stopped = __import__("threading").Event()
+    token = _api_token(store)
+    server = NetworkApiServer(client.server, store, host=args.host, port=args.port,
+                              allow_remote=args.remote, db=ctx.db)
+    stopped = threading.Event()
     previous = signal.getsignal(signal.SIGINT)
     signal.signal(signal.SIGINT, lambda *_: stopped.set())
     try:
         server.start()
-        if token:
-            # Printed once on explicit bootstrap. Only its digest was persisted.
-            print(f"ZEUS API bearer token: {token}", flush=True)
+        # Explicit `--serve` prints the token once; it is also kept in the
+        # user-only token file so scripted clients do not need the console.
+        print(f"ZEUS API bearer token: {token}", flush=True)
+        print(f"ZEUS API token file: {data_dir() / 'api-token.txt'}", flush=True)
         print(f"ZEUS API listening on {server.url}", flush=True)
         while not stopped.wait(0.25):
             pass
@@ -236,6 +256,84 @@ def _serve(ctx, args) -> int:
         server.stop()
         signal.signal(signal.SIGINT, previous)
         shutdown(ctx)
+
+
+def _api_token(store) -> str:
+    """Return the operator bearer token, creating and persisting it once.
+
+    Only the digest is ever stored in the database, so the plaintext lives in a
+    user-only file next to the config. An existing file is reused when it still
+    authenticates; otherwise a fresh token is issued and the file rewritten.
+    """
+    path = data_dir() / "api-token.txt"
+    try:
+        if path.exists():
+            token = path.read_text(encoding="utf-8").strip()
+            if token and store.authenticate(token):
+                return token
+    except OSError:
+        pass
+    token = store.issue("operator")
+    try:
+        path.write_text(token + "\n", encoding="utf-8")
+        with suppress(OSError):
+            os.chmod(path, 0o600)
+    except OSError:
+        log.warning("could not persist the API token to %s", path)
+    return token
+
+
+def _start_embedded_api(ctx, args) -> None:
+    """Start the network API alongside the window, so one launch starts everything.
+
+    Skipped with ``--no-api`` or ``api.auto_start = false``. A failure (for
+    example the port is taken by another instance) is reported, never fatal:
+    the desktop app keeps working, the API just stays down.
+    """
+    if getattr(args, "no_api", False):
+        log.info("network API not started: --no-api")
+        return
+    if not cfg_bool(ctx, "api.auto_start", True):
+        log.info("network API not started: api.auto_start is false")
+        return
+    client = getattr(ctx, "api", None)
+    if client is None:
+        log.warning("network API not started: in-process boundary unavailable (%s)",
+                    getattr(ctx, "api_error", "") or "unknown error")
+        return
+    from .api_server import NetworkApiServer, TokenStore
+    try:
+        store = TokenStore(ctx.db)
+        _api_token(store)
+        server = NetworkApiServer(client.server, store,
+                                  host=args.host, port=args.port,
+                                  allow_remote=args.remote, db=ctx.db)
+        server.start()
+    except Exception as exc:
+        log.warning("network API failed to start: %s", exc, exc_info=True)
+        with suppress(Exception):
+            ctx.notify("API offline", "warning", f"{type(exc).__name__}: {exc}")
+        return
+    ctx.api_server = server
+    log.info("network API listening on %s (bearer token file: %s)",
+             server.url, data_dir() / "api-token.txt")
+    with suppress(Exception):
+        ctx.notify("API live", "ok", f"{server.url} · token in api-token.txt")
+
+
+def _log_startup(ctx, window) -> None:
+    """Record what the window actually got, so a wrong-looking screen is diagnosable."""
+    try:
+        sheet = len(ctx.theme.stylesheet())
+        nav = getattr(window, "nav", None)
+        count = len(getattr(nav, "_buttons", {}) or {}) or len(WORKSPACES)
+        log.info("startup: theme=%s accent=%s stylesheet=%d chars workspaces=%d",
+                 ctx.theme.palette.name, ctx.theme.accent, sheet, count)
+        log.info("startup: fonts mono=%r sans=%r base=%s",
+                 ctx.theme.typography.mono, ctx.theme.typography.sans,
+                 ctx.theme.typography.base_size)
+    except Exception:
+        log.warning("startup diagnostics failed", exc_info=True)
 
 
 def shutdown(ctx=None) -> None:
@@ -249,9 +347,9 @@ def shutdown(ctx=None) -> None:
     from contextlib import suppress
 
     if ctx is not None:
-        for name in ("validation", "engine", "store", "approvals", "db", "secrets"):
+        for name in ("api_server", "validation", "engine", "store", "approvals", "db", "secrets"):
             resource = getattr(ctx, name, None)
-            closer = getattr(resource, "close", None)
+            closer = getattr(resource, "close", None) or getattr(resource, "stop", None)
             if callable(closer):
                 with suppress(Exception):
                     closer()

@@ -1,0 +1,24 @@
+#!/usr/bin/env bash
+# ZEUS cockpit launcher - the PySide6 desktop app (not the Tk engine).
+# Works from the repo, through a symlink (e.g. /usr/local/bin/zeus) and on any
+# Kali / Debian install. Opens the window; the network API starts with it.
+set -euo pipefail
+SRC="${BASH_SOURCE[0]}"
+while [ -L "$SRC" ]; do
+  DIR="$(cd -P -- "$(dirname -- "$SRC")" && pwd)"
+  SRC="$(readlink -- "$SRC")"
+  [[ "$SRC" != /* ]] && SRC="$DIR/$SRC"
+done
+HERE="$(cd -P -- "$(dirname -- "$SRC")" && pwd)"
+PY="${ZEUS_PYTHON:-python3}"
+export PYTHONPATH="$HERE${PYTHONPATH:+:$PYTHONPATH}"
+
+if ! "$PY" -c "import PySide6" >/dev/null 2>&1; then
+  echo "ZEUS cockpit needs PySide6. Install it with:" >&2
+  echo "  sudo apt install python3-pyside6.qtwidgets python3-pyside6.qtmultimedia" >&2
+  echo "  # or: $PY -m pip install --user PySide6" >&2
+  echo "The single-file engine still works: zeus-cli" >&2
+  exit 1
+fi
+
+exec "$PY" -m zeus "$@"

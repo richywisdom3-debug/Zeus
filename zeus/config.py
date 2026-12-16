@@ -15,8 +15,15 @@ from typing import Any
 from .constants import AUTO_LEVELS, TIERS, data_dir
 
 DEFAULT_CONFIG: dict[str, Any] = {
+    "api": {
+        # The network API comes up with the window so one launch starts
+        # everything; `--no-api` or auto_start=false keeps it desktop-only.
+        "auto_start": True,
+        "host": "127.0.0.1",
+        "port": 8765,
+    },
     "app": {
-        "version": "9.3.0",
+        "version": "10.0",
         "first_run": True,
         "startup_intro": True,
         "reduced_motion": False,

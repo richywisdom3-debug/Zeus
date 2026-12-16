@@ -128,7 +128,7 @@ class StartupOverlay(QWidget):
         self._timer.stop()
         if self.remember.isChecked() and self.ctx is not None:
             try:
-                self.ctx.config.set("app.intro", False)
+                self.ctx.config.set("app.startup_intro", False)
             except Exception:
                 pass
         self.finished.emit()

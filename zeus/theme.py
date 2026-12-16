@@ -5,6 +5,7 @@ this module invents data; it only describes appearance.
 """
 from __future__ import annotations
 
+import sys
 from dataclasses import dataclass, field
 from typing import Any
 
@@ -112,12 +113,23 @@ PALETTES: dict[str, Palette] = {
 }
 
 
-def _first_available(candidates: list[str]) -> str:
+def _first_available(candidates: list[str], fallback: str = "") -> str:
     available = {f.lower() for f in QFontDatabase.families()} if QApplication.instance() else set()
     for candidate in candidates:
         if candidate.lower() in available:
             return candidate
-    return candidates[-1]
+    if available:
+        return candidates[-1]
+    # No enumerable font database (offscreen/headless or a minimal Linux image):
+    # a generic alias like "sans-serif" renders as empty boxes there, so fall
+    # back to an explicit platform default family instead.
+    if fallback:
+        return fallback
+    app = QApplication.instance()
+    family = app.font().family() if app is not None else ""
+    if family and family.lower() not in ("", "sans serif", "sans-serif"):
+        return family
+    return "Consolas" if sys.platform == "win32" else candidates[0]
 
 
 @dataclass
@@ -136,15 +148,17 @@ class Typography:
     @classmethod
     def discover(cls, preferred_mono: str = "", preferred_sans: str = "",
                  base_size: int = 10) -> "Typography":
+        platform_mono = "Consolas" if sys.platform == "win32" else "DejaVu Sans Mono"
+        platform_sans = "Segoe UI" if sys.platform == "win32" else "DejaVu Sans"
         mono = preferred_mono or _first_available([
             "JetBrains Mono", "Cascadia Mono", "Cascadia Code", "Fira Code",
             "IBM Plex Mono", "DejaVu Sans Mono", "Consolas", "Menlo",
             "Liberation Mono", "Courier New", "monospace",
-        ])
+        ], fallback=platform_mono)
         sans = preferred_sans or _first_available([
             "Inter", "Segoe UI Variable Text", "Segoe UI", "SF Pro Text",
             "Ubuntu", "Cantarell", "Noto Sans", "DejaVu Sans", "sans-serif",
-        ])
+        ], fallback=platform_sans)
         size = max(8, min(18, int(base_size)))
         return cls(mono=mono, sans=sans, display=sans, base_size=size,
                    micro_size=max(7, size - 2), label_size=max(7, size - 1),
