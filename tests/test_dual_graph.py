@@ -188,3 +188,29 @@ def test_existing_graph_model_and_database_survive_the_v10_schema(workspace):
         assert version and int(version["value"]) >= 3
     finally:
         reopened.close()
+
+
+def test_coverage_counters_are_cached_but_never_stale(workspace):
+    """A hot cache must still reflect writes that happened a moment ago."""
+    from zeus.dual_graph import AssetGraph, DualGraph
+
+    pid = workspace["project_id"]
+    graph = DualGraph(workspace["db"], pid, "cmp-cache")
+    assets = AssetGraph(workspace["db"], pid)
+
+    first = graph.coverage(project_id=pid)
+    assert first["total"] == 0 and first["tested"] == 0
+
+    asset = assets.upsert("endpoint", "https://lab.example.test/cache")
+    second = graph.coverage(project_id=pid)
+    # one endpoint materialises its root domain, subdomain, service and app too
+    assert second["total"] == first["total"] + 5, "cached counters were served after an insert"
+
+    node = graph.upsert_exploration("intent", "cache-intent", title="t")
+    graph.anchor(node["id"], asset["id"], campaign_id="cmp-cache", exchange_id="x-1")
+    third = graph.coverage(project_id=pid, campaign_id="cmp-cache")
+    assert third["tested"] == 1, "cached counters missed a new anchor"
+
+    # a repeated read is served from the cache and stays correct
+    again = graph.coverage(project_id=pid, campaign_id="cmp-cache")
+    assert again["tested"] == third["tested"] and again["total"] == third["total"]

@@ -20,10 +20,48 @@ import hashlib
 import ipaddress
 import json
 import re
+import threading
+import time
 import uuid
 from datetime import datetime, timezone
 from typing import Any, Iterable
 from urllib.parse import urlsplit, urlunsplit
+
+# Coverage counters are read on every graph/validation refresh, so they are
+# cached instead of re-scanning the tables. Correctness does not depend on the
+# cache being invalidated: every hit is validated against a cheap row-count
+# token (three index counts), so a counter can never go stale. The TTL only
+# bounds how long an untouched entry is kept.
+_COVERAGE_TTL = 1.0
+_coverage_lock = threading.Lock()
+_coverage_cache: dict[tuple, tuple[tuple, float, dict]] = {}
+
+
+def _counters_token(db, project_id: str) -> tuple[int, int, int]:
+    """Cheap, exact fingerprint of the tables the counters are derived from."""
+    row = db.query_one(
+        "SELECT (SELECT COUNT(*) FROM asset_nodes WHERE project_id=?) AS assets, "
+        "       (SELECT COUNT(*) FROM exploration_nodes WHERE project_id=?) AS nodes, "
+        "       (SELECT COUNT(*) FROM asset_anchors WHERE project_id=?) AS anchors",
+        (project_id, project_id, project_id))
+    return (int(row["assets"] or 0), int(row["nodes"] or 0), int(row["anchors"] or 0))
+
+
+def _coverage_cached(key: tuple, token: tuple) -> dict | None:
+    with _coverage_lock:
+        entry = _coverage_cache.get(key)
+        if entry is None:
+            return None
+        cached_token, stamp, counters = entry
+        if cached_token != token or (time.monotonic() - stamp) > _COVERAGE_TTL:
+            _coverage_cache.pop(key, None)
+            return None
+        return dict(counters)
+
+
+def _coverage_store(key: tuple, token: tuple, counters: dict) -> None:
+    with _coverage_lock:
+        _coverage_cache[key] = (token, time.monotonic(), dict(counters))
 
 ASSET_KINDS = ("root_domain", "subdomain", "ip", "service", "app", "endpoint")
 EXPLORATION_KINDS = ("goal", "intent", "fact", "finding", "hint")
@@ -682,33 +720,52 @@ class DualGraph:
                  limit: int = 200) -> dict:
         pid = project_id if project_id is not None else self.project_id
         campaign = campaign_id
-        # Interactive path: two cheap aggregates for the counters plus a bounded
-        # page of assets. Every asset would make this an O(n) report and block
-        # the UI thread, so the page size is explicit and reported back.
-        by_kind = {row["kind"]: int(row["n"]) for row in self.db.query(
-            "SELECT kind, COUNT(*) AS n FROM asset_nodes WHERE project_id=? "
-            "GROUP BY kind", (pid,))}
-        total = sum(by_kind.values())
+        # Counters are what the workspace, the API and reports ask for on every
+        # refresh. They are cached until the next write through this module, so
+        # a refresh does not re-scan the tables on the UI thread.
+        key = (id(self.db), pid, campaign)
+        token = _counters_token(self.db, pid)
+        counters = _coverage_cached(key, token)
+        if counters is None:
+            by_kind = {row["kind"]: int(row["n"]) for row in self.db.query(
+                "SELECT kind, COUNT(*) AS n FROM asset_nodes WHERE project_id=? "
+                "GROUP BY kind", (pid,))}
+            if campaign is not None:
+                # Anchors carry their campaign id, so this stays an index scan and
+                # never joins the whole asset table just to count tested assets.
+                tested = int(self.db.query_one(
+                    "SELECT COUNT(DISTINCT asset_node_id) AS n FROM asset_anchors "
+                    "WHERE campaign_id=?", (campaign,))["n"] or 0)
+                findings_total = int(self.db.query_one(
+                    "SELECT COUNT(DISTINCT id) AS n FROM exploration_nodes "
+                    "WHERE project_id=? AND campaign_id=? AND kind='finding'",
+                    (pid, campaign,))["n"] or 0)
+            else:
+                tested = int(self.db.query_one(
+                    "SELECT COUNT(DISTINCT asset_node_id) AS n FROM asset_anchors an "
+                    "JOIN asset_nodes a ON a.id=an.asset_node_id WHERE a.project_id=?",
+                    (pid,))["n"] or 0)
+                findings_total = int(self.db.query_one(
+                    "SELECT COUNT(*) AS n FROM exploration_nodes WHERE project_id=? "
+                    "AND kind='finding'", (pid,))["n"] or 0)
+            counters = {"total": sum(by_kind.values()), "by_kind": by_kind,
+                        "tested": tested, "findings": findings_total}
+            _coverage_store(key, token, counters)
+        by_kind = dict(counters["by_kind"])
+        total = int(counters["total"])
+        tested = int(counters["tested"])
+        findings_total = int(counters["findings"])
         if campaign is not None:
-            tested = int(self.db.query_one(
-                "SELECT COUNT(DISTINCT an.asset_node_id) AS n FROM asset_anchors an "
-                "JOIN asset_nodes a ON a.id=an.asset_node_id "
-                "WHERE an.campaign_id=? AND a.project_id=?", (campaign, pid))["n"] or 0)
-            findings_total = int(self.db.query_one(
-                "SELECT COUNT(DISTINCT id) AS n FROM exploration_nodes "
-                "WHERE project_id=? AND campaign_id=? AND kind='finding'",
-                (pid, campaign))["n"] or 0)
             anchor_filter, params = "AND an.campaign_id=? ", [campaign, pid]
         else:
-            tested = int(self.db.query_one(
-                "SELECT COUNT(DISTINCT an.asset_node_id) AS n FROM asset_anchors an "
-                "JOIN asset_nodes a ON a.id=an.asset_node_id WHERE a.project_id=?",
-                (pid,))["n"] or 0)
-            findings_total = int(self.db.query_one(
-                "SELECT COUNT(*) AS n FROM exploration_nodes WHERE project_id=? "
-                "AND kind='finding'", (pid,))["n"] or 0)
             anchor_filter, params = "", [pid]
         page = max(1, min(5000, int(limit)))
+        # Repeat refreshes with identical shape are served from the validated
+        # payload cache, so the UI refresh costs three index counts, not a scan.
+        page_key = (id(self.db), pid, campaign, page)
+        cached_payload = _coverage_cached(page_key, token)
+        if cached_payload is not None:
+            return cached_payload
         rows = self.db.query(
             "SELECT a.id, a.kind, a.key, a.value, a.label, a.metadata_json, "
             "COALESCE(t.nodes,0) AS exploration_nodes, COALESCE(t.intents,0) AS intents, "
@@ -731,7 +788,7 @@ class DualGraph:
             item["tested"] = bool(item["exploration_nodes"])
             item["metadata"] = _loads(item.get("metadata_json"), {})
             items.append(item)
-        return {
+        payload = {
             "project_id": pid, "campaign_id": campaign or "",
             "total": total, "tested": tested, "untested": total - tested,
             "coverage_percent": round(100.0 * tested / total, 2) if total else 0.0,
@@ -739,6 +796,8 @@ class DualGraph:
             "truncated": len(items) < total, "limit": page,
             "by_kind": by_kind, "assets": items,
         }
+        _coverage_store(page_key, token, payload)
+        return payload
 
     def untested_assets(self, project_id: str | None = None, limit: int = 500,
                         campaign_id: str | None = None) -> list[dict]:

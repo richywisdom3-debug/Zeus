@@ -144,3 +144,32 @@ def test_refused_campaign_never_touches_the_target(workspace):
         httpd.shutdown()
         httpd.server_close()
         thread.join(timeout=3)
+
+
+def test_the_validation_view_reads_through_the_api_boundary():
+    """Front end -> back end: the view prefers the same boundary the API uses."""
+    from types import SimpleNamespace
+
+    from zeus.workspaces.validation import ValidationWorkspace
+
+    calls = []
+
+    class _Client:
+        def call(self, capability, method, **arguments):
+            calls.append((capability, method, arguments))
+            return ["from-api"]
+
+    class _Service:
+        def traffic_list(self, *args, **kwargs):
+            return ["from-service"]
+
+    stub = SimpleNamespace(ctx=SimpleNamespace(api=_Client()), validation=_Service())
+    got = ValidationWorkspace._boundary(stub, "traffic.evidence", "list",
+                                        stub.validation.traffic_list, limit=5)
+    assert got == ["from-api"]
+    assert calls == [("traffic.evidence", "list", {"limit": 5})]
+
+    # without a boundary the view still works, straight from the service
+    offline = SimpleNamespace(ctx=SimpleNamespace(api=None), validation=_Service())
+    assert ValidationWorkspace._boundary(offline, "traffic.evidence", "list",
+                                         offline.validation.traffic_list) == ["from-service"]

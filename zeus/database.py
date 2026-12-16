@@ -234,6 +234,9 @@ CREATE TABLE IF NOT EXISTS asset_nodes(
     metadata_json TEXT NOT NULL DEFAULT '{}', created TEXT NOT NULL,
     updated TEXT NOT NULL, UNIQUE(project_id, kind, key));
 CREATE INDEX IF NOT EXISTS idx_asset_nodes_project_kind ON asset_nodes(project_id, kind, key);
+-- Coverage pages read assets ordered by (kind, value); this index satisfies that
+-- ORDER BY so the query never sorts the whole graph on the UI thread.
+CREATE INDEX IF NOT EXISTS idx_asset_nodes_project_order ON asset_nodes(project_id, kind, value);
 
 CREATE TABLE IF NOT EXISTS asset_edges(
     id TEXT PRIMARY KEY, project_id TEXT NOT NULL, source TEXT NOT NULL,

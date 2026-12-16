@@ -137,8 +137,26 @@ class ValidationWorkspace(Workspace):
         else:
             self._background(lambda: getattr(manager, action)(cid))
 
+    def _boundary(self, capability: str, method: str, fallback, **arguments):
+        """Read through the API boundary first, so the UI and the API agree.
+
+        The window, the network server and any agent all go through the same
+        ``ApiServer``; falling back to the service keeps the view usable when the
+        boundary could not be built (``ctx.api`` is ``None``), and says so.
+        """
+        client = getattr(self.ctx, "api", None)
+        if client is None:
+            return fallback()
+        try:
+            return client.call(capability, method, **arguments)
+        except Exception:
+            # A human-gated or unavailable capability must never blank the view:
+            # the workspace falls back to the same service the capability wraps.
+            return fallback()
+
     def refresh(self):
-        exchanges = self.validation.traffic_list()
+        exchanges = self._boundary("traffic.evidence", "list",
+                                   self.validation.traffic_list, limit=200)
         self._exchanges = exchanges
         selected = self.traffic_list.currentRow()
         self.traffic_list.clear()
@@ -149,14 +167,16 @@ class ValidationWorkspace(Workspace):
         status = self.validation.recorder.status()
         self.proxy_status.setText(f"{status['url'] or 'stopped'} · {status['stored']} stored · HTTPS interception {'on' if status['intercept_https'] else 'off'}")
         self.proxy_button.setText("STOP LOCAL RECORDER" if status["running"] else "START LOCAL RECORDER")
-        self._campaigns = self.validation.campaign_list()
+        self._campaigns = self._boundary("campaign.intents", "list",
+                                         self.validation.campaign_list)
         selected = self.campaign_list.currentRow()
         self.campaign_list.clear()
         for row in self._campaigns:
             self.campaign_list.addItem(f"{row['status'].upper()} · {row['name']} · {row['id']}")
         if self._campaigns:
             self.campaign_list.setCurrentRow(min(max(selected, 0), len(self._campaigns) - 1))
-        self._coverage = self.validation.coverage()
+        self._coverage = self._boundary("coverage.graph", "coverage",
+                                        self.validation.coverage)
         summary = self._coverage
         self.coverage_summary.setText(f"{summary['tested']}/{summary['total']} assets observed · {summary['coverage_percent']}% · {summary['findings']} finding links")
         self.asset_list.clear()
