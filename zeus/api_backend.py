@@ -70,9 +70,17 @@ PERMISSIONS = (
     Permission("traffic.evidence", "Recorded traffic and evidence lineage", ("list",)),
     Permission("traffic.control", "Start or stop the loopback recorder", ("control",),
                requires_human=True, dangerous=True),
-    Permission("campaign.intents", "Durable campaign controls and timeline",
-               ("create", "control", "list", "timeline"), requires_human=True),
+    Permission("campaign.intents", "Create or control a durable campaign",
+               ("create", "control"), requires_human=True),
+    Permission("campaign.read", "Campaign list and timeline", ("list", "timeline")),
     Permission("coverage.graph", "Asset coverage and reverse evidence anchors", ("coverage",)),
+    Permission("desktop.launch", "Open an allowlisted desktop application",
+               ("list", "open")),
+    # Tier B: one approved local command per call. requires_human means the
+    # boundary refuses until a human approves that exact call; the command can
+    # never approve itself.
+    Permission("desktop.command", "Run one approved local command",
+               ("run",), requires_human=True, dangerous=True, rate_limit=(30, 60.0)),
 )
 
 
@@ -481,17 +489,49 @@ def build_backend(ctx: Any, *,
         campaign_id = _require({"campaign_id": campaign_id}, "campaign_id", str)
         return validation(locals()).campaign_action(campaign_id, action)
 
-    @server.expose("campaign.intents", "list")
+    @server.expose("campaign.read", "list")
     def campaign_list(project_id: str = "") -> list[dict]:
         return validation(locals()).campaign_list()
 
-    @server.expose("campaign.intents", "timeline")
+    @server.expose("campaign.read", "timeline")
     def campaign_timeline(campaign_id: str, project_id: str = "") -> list[dict]:
         return validation(locals()).campaign_timeline(campaign_id)
 
     @server.expose("coverage.graph", "coverage")
     def coverage_graph(project_id: str = "") -> dict:
         return validation(locals()).coverage()
+
+    # ---- allowlisted desktop apps (Tier A: never a shell) --------------
+    def _launcher():
+        from .launcher import Launcher
+        return Launcher(getattr(ctx, "db", None), getattr(ctx, "project_id", ""))
+
+    @server.expose("desktop.launch", "list")
+    def desktop_list() -> list[dict]:
+        return _launcher().list()
+
+    @server.expose("desktop.launch", "open")
+    def desktop_open(app: str) -> dict:
+        from .launcher import LauncherError
+        app = _require({"app": app}, "app", str)
+        if len(app) > 64:
+            raise InvalidArguments("application name is too long")
+        try:
+            return _launcher().open(app)
+        except LauncherError as exc:
+            raise InvalidArguments(str(exc)) from None
+
+    @server.expose("desktop.command", "run")
+    def desktop_command(command: str, cwd: str = "", timeout: float = 0.0) -> dict:
+        from .operator_shell import OperatorShell, OperatorShellError
+        command = _require({"command": command}, "command", str)
+        shell = OperatorShell(getattr(ctx, "db", None), getattr(ctx, "config", None),
+                              getattr(ctx, "project_id", ""))
+        try:
+            return shell.run(command, cwd=cwd if isinstance(cwd, str) else "",
+                             timeout=float(timeout) if timeout else None)
+        except OperatorShellError as exc:
+            raise InvalidArguments(str(exc)) from None
 
     return ApiClient(server, actor or operator_identity(ctx), role="operator")
 

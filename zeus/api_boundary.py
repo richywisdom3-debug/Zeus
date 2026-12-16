@@ -81,6 +81,13 @@ DEFAULT_ROLES = {
         "gating.pending", "gating.history", "gating.review", "report.build",
         "system.status", "self_protection.audit", "agent.status",
         "agent.specialized", "agent.invoke", "vpn.status", "vpn.control",
+        # v10 validation loop: evidence, coverage, campaigns. Creating or
+        # controlling a campaign still needs a human approval per call; the
+        # read side does not, or the UI could not refresh its own view.
+        "traffic.evidence", "traffic.control", "campaign.intents",
+        "campaign.read", "coverage.graph",
+        # Tier A: opening an allowlisted local app. No scope, no args, audited.
+        "desktop.launch", "desktop.command",
         # Names and masks only; no capability exposes a secret value.
         "secrets.catalogue",
     }),
@@ -90,7 +97,9 @@ DEFAULT_ROLES = {
         "agent.specialized",
     }),
     # Read-only observer: dashboards, exports, external viewers.
-    "observer": Role("observer", {"system.status", "agent.status"}),
+    "observer": Role("observer", {"system.status", "agent.status",
+                                  "traffic.evidence", "campaign.read",
+                                  "coverage.graph"}),
 }
 
 

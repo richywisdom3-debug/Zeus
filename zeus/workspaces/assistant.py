@@ -92,6 +92,26 @@ def _host_of(target: str) -> str:
     return host.strip().strip(".").lower()
 
 
+_LOCAL_WORDS = frozenset({"open", "start", "launch", "run"})
+
+
+def _local_app(text: str) -> str:
+    """An allowlisted desktop app named after a local verb, e.g. ``open vlc``.
+
+    Local app launches reach no network target, so they must never be dressed up
+    as a scoped campaign - that is what used to turn "open vlc" into a request
+    for a host.
+    """
+    from ..launcher import APPS
+    words = [w.strip(" ,.!?") for w in (text or "").lower().split()]
+    if not words or words[0] not in _LOCAL_WORDS:
+        return ""
+    for word in words[1:]:
+        if word in APPS:
+            return word
+    return ""
+
+
 class AssistantWorkspace(QWidget):
     """Conversation-first landing view with propose-and-approve control."""
 
@@ -409,6 +429,27 @@ class AssistantWorkspace(QWidget):
         return {"mode": mode, "target": target,
                 "verb": "run" if mode == "run" else "plan"}
 
+    def _open_app(self, app: str) -> None:
+        """Open an allowlisted desktop app through the boundary, and say so."""
+        client = getattr(self.ctx, "api", None)
+        try:
+            if client is not None:
+                result = client.call("desktop.launch", "open", app=app)
+            else:
+                from ..launcher import Launcher
+                result = Launcher(getattr(self.ctx, "db", None),
+                                  getattr(self.ctx, "project_id", "")).open(app)
+        except Exception as exc:
+            self.view.append_line(f"Could not open {app}: {exc}", "warn", timestamp=False)
+            self._busy = False
+            self.send_button.setEnabled(True)
+            return
+        self.view.append_line(f"OPENED Â· {result.get('label', app)} "
+                              f"(pid {result.get('pid', '?')})", "accent", timestamp=False)
+        self.ctx.play("submit")
+        self._busy = False
+        self.send_button.setEnabled(True)
+
     def _agent_route(self, text: str) -> dict | None:
         """Ask the agent registry who owns this task (read-only, no execution).
 
@@ -558,6 +599,11 @@ class AssistantWorkspace(QWidget):
         self.input.clear()
         self.view.append_line("", "dim", timestamp=False)
         self.view.append_line(f"YOU   {text}", "accent", timestamp=False)
+
+        app = _local_app(text)
+        if app:
+            self._open_app(app)
+            return
 
         proposal = self._proposal_for(text)
         if proposal is not None:

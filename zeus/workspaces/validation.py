@@ -167,7 +167,7 @@ class ValidationWorkspace(Workspace):
         status = self.validation.recorder.status()
         self.proxy_status.setText(f"{status['url'] or 'stopped'} · {status['stored']} stored · HTTPS interception {'on' if status['intercept_https'] else 'off'}")
         self.proxy_button.setText("STOP LOCAL RECORDER" if status["running"] else "START LOCAL RECORDER")
-        self._campaigns = self._boundary("campaign.intents", "list",
+        self._campaigns = self._boundary("campaign.read", "list",
                                          self.validation.campaign_list)
         selected = self.campaign_list.currentRow()
         self.campaign_list.clear()
