@@ -1,7 +1,7 @@
 """APPROVALS workspace: the full decision queue and its history."""
 from __future__ import annotations
 
-from PySide6.QtCore import Qt
+from PySide6.QtCore import Qt, QTimer
 from PySide6.QtGui import QColor
 from PySide6.QtWidgets import (
     QAbstractItemView, QCheckBox, QComboBox, QGridLayout, QHBoxLayout, QLabel,
@@ -18,6 +18,11 @@ from .base import Workspace
 
 STATE_COLOUR = {"APPROVED": "primary", "REJECTED": "danger", "BLOCKED": "danger",
                 "PENDING": "amber", "CANCELLED": "muted", "EXPIRED": "muted"}
+
+# Execution transitions worth a tone. The operator needs to know when a request
+# lands on the gate and when the engine finishes (or fails); plain polling does not.
+EXECUTION_TONES = {"completed": "complete", "failed": "error", "error": "error",
+                   "blocked": "error", "stopped": "reject"}
 
 
 class ApprovalsWorkspace(Workspace):
@@ -72,17 +77,23 @@ class ApprovalsWorkspace(Workspace):
         splitter.setChildrenCollapsible(False)
 
         pending_panel = Panel("Pending", self.theme, caption="awaiting decision")
-        self.pending_table = self._table(["TIER", "ACTION", "TARGET", "CLASS", "RAISED"])
+        self.pending_table = self._table(["TIER", "ACTION", "TARGET", "CLASS", "RAISED",
+                                          "EXECUTION"])
         pending_panel.add(self.pending_table, 1)
         pending_actions = QHBoxLayout()
         pending_actions.setSpacing(SPACE["xs"])
+        self.execution_note = QLabel("No decision yet.")
+        self.execution_note.setWordWrap(True)
+        self.execution_note.setStyleSheet(
+            f"color: {self.theme.palette.muted}; font-size:"
+            f" {self.theme.typography.micro_size}pt;")
         self.details_button = QPushButton("DETAILS")
         self.details_button.setProperty("role", "ghost")
         self.reject_button = QPushButton("REJECT")
         self.reject_button.setProperty("role", "danger")
         self.approve_button = QPushButton("APPROVE")
         self.approve_button.setProperty("role", "primary")
-        pending_actions.addStretch(1)
+        pending_actions.addWidget(self.execution_note, 1)
         pending_actions.addWidget(self.details_button)
         pending_actions.addWidget(self.reject_button)
         pending_actions.addWidget(self.approve_button)
@@ -90,7 +101,8 @@ class ApprovalsWorkspace(Workspace):
         splitter.addWidget(pending_panel)
 
         history_panel = Panel("History", self.theme, caption="decided requests")
-        self.history_table = self._table(["DECIDED", "TIER", "ACTION", "STATUS", "REVIEWER"])
+        self.history_table = self._table(["DECIDED", "TIER", "ACTION", "STATUS", "REVIEWER",
+                                          "EXECUTION"])
         history_panel.add(self.history_table, 1)
         splitter.addWidget(history_panel)
 
@@ -110,6 +122,59 @@ class ApprovalsWorkspace(Workspace):
         self.reject_button.clicked.connect(self._reject)
         self.details_button.clicked.connect(self._details)
         self.ctx.approvals_changed.connect(self.refresh)
+        # Execution continues after the decision; poll so the gate shows the
+        # engine's live progress instead of a frozen "approved".
+        self.status_timer = QTimer(self)
+        self.status_timer.setInterval(1500)
+        self.status_timer.timeout.connect(self._refresh_execution)
+        self.status_timer.start()
+
+    # ---- execution feedback ---------------------------------------------
+    @staticmethod
+    def _execution_text(request) -> tuple[str, str]:
+        """What the engine did with this decision, and the tone to draw it in."""
+        status = (getattr(request, "execution_status", "") or "").strip().lower()
+        detail = (getattr(request, "execution_detail", "") or "").strip()
+        if not status:
+            return ("—" if getattr(request, "campaign_id", "") else "no engine action",
+                    "muted")
+        tone = {"completed": "primary", "failed": "danger", "error": "danger",
+                "blocked": "danger", "running": "amber", "queued": "amber",
+                "awaiting_approval": "dim", "stopped": "muted",
+                "paused": "amber"}.get(status, "text")
+        label = status.replace("_", " ").upper()
+        return (f"{label} · {detail[:48]}" if detail else label, tone)
+
+    def _refresh_execution(self) -> None:
+        """Update only the execution column without disturbing the selection."""
+        if not hasattr(self, "_tracks"):
+            self._tracks: dict[str, str] = {}
+        for table, ids in ((self.pending_table, self._pending_ids),
+                           (self.history_table, self._history_ids)):
+            for row, approval_id in enumerate(ids):
+                request = self.ctx.approvals.get(approval_id)
+                if request is None or table.columnCount() < 1:
+                    continue
+                text, tone = self._execution_text(request)
+                self._set_cell(table, row, table.columnCount() - 1, text, tone)
+                self._track_execution(request)
+
+    def _track_execution(self, request) -> None:
+        """Sound only on a real transition, never on every poll."""
+        if not hasattr(self, "_tracks"):
+            self._tracks = {}
+        status = (getattr(request, "execution_status", "") or "").lower()
+        previous = self._tracks.get(request.id)
+        self._tracks[request.id] = status
+        if previous is None or previous == status or not status:
+            return
+        tone = EXECUTION_TONES.get(status)
+        if tone:
+            self.ctx.play(tone)
+        detail = (getattr(request, "execution_detail", "") or "").strip()
+        if status in ("completed", "failed", "error"):
+            self.execution_note.setText(
+                f"{request.id} · {status.upper()}" + (f" · {detail}" if detail else ""))
 
     def _table(self, headers: list[str]) -> QTableWidget:
         table = QTableWidget(0, len(headers))
@@ -128,26 +193,40 @@ class ApprovalsWorkspace(Workspace):
         for tier, box in self.tier_checks.items():
             box.setChecked(tier in state.get("tiers", []))
         pending = self.ctx.approvals.pending()
+        known = set(getattr(self, "_seen_pending", set()))
         self._pending_ids = [request.id for request in pending]
+        # A new request means the engine is waiting on a human: say so audibly.
+        fresh = [request.id for request in pending if request.id not in known]
+        if fresh and known:
+            self.ctx.play("request")
+            newest = next(r for r in pending if r.id == fresh[0])
+            self.execution_note.setText(
+                f"{len(fresh)} new request(s) · {newest.tier} {newest.action[:60]}")
+        self._seen_pending = set(self._pending_ids)
+        self._tracks = dict(getattr(self, "_tracks", {}))
         self.pending_table.setRowCount(len(pending))
         for row, request in enumerate(pending):
+            exec_text, exec_tone = self._execution_text(request)
             self._fill(self.pending_table, row, [
                 (request.tier, "amber" if request.tier in ("T2", "T3") else "danger"),
                 (request.action[:90], "text"),
                 (request.target, "dim"),
                 (request.classification, "dim"),
                 (request.ts.replace("T", " ")[:19], "muted"),
+                (exec_text, exec_tone),
             ])
         history = self.ctx.approvals.history(limit=200)
         self._history_ids = [request.id for request in history]
         self.history_table.setRowCount(len(history))
         for row, request in enumerate(history):
+            exec_text, exec_tone = self._execution_text(request)
             self._fill(self.history_table, row, [
                 (request.decided.replace("T", " ")[:19] if request.decided else "—", "muted"),
                 (request.tier, "dim"),
                 (request.action[:90], "text"),
                 (request.status, STATE_COLOUR.get(request.status, "text")),
                 (request.reviewer or "—", "dim"),
+                (exec_text, exec_tone),
             ])
         self._load_audit()
         self.approve_button.setEnabled(bool(pending))
@@ -155,14 +234,21 @@ class ApprovalsWorkspace(Workspace):
         self.details_button.setEnabled(bool(pending))
 
     def _fill(self, table: QTableWidget, row: int, cells) -> None:
+        for column, (text, tone) in enumerate(cells):
+            self._set_cell(table, row, column, text, tone)
+
+    def _set_cell(self, table: QTableWidget, row: int, column: int, text, tone: str) -> None:
         palette = self.theme.palette
         colour_map = {"amber": palette.amber, "danger": palette.danger,
                       "primary": palette.primary, "dim": palette.text_dim,
                       "muted": palette.muted, "text": palette.text}
-        for column, (text, tone) in enumerate(cells):
+        item = table.item(row, column)
+        if item is None:
             item = QTableWidgetItem(str(text))
-            item.setForeground(QColor(colour_map.get(tone, palette.text)))
             table.setItem(row, column, item)
+        else:
+            item.setText(str(text))
+        item.setForeground(QColor(colour_map.get(tone, palette.text)))
 
     def _load_audit(self) -> None:
         rows = self.ctx.db.query(
@@ -186,13 +272,39 @@ class ApprovalsWorkspace(Workspace):
             self.notify("Select a pending request", "warn")
             return
         try:
-            self.ctx.approvals.approve(approval_id, comments="approved in queue")
+            decided = self.ctx.approvals.approve(approval_id, comments="approved in queue")
         except Exception as exc:
             self.notify(f"Approval failed: {exc}", "danger")
             return
         self.ctx.play("approve")
+        self._report_handoff(decided)
         self.ctx.approvals_changed.emit()
         self.refresh()
+
+    def _report_handoff(self, request) -> None:
+        """Say plainly whether the approved work reached the engine."""
+        execution = (getattr(request, "execution_status", "") or "").lower()
+        detail = (getattr(request, "execution_detail", "") or "").strip()
+        campaign = getattr(request, "campaign_id", "") or ""
+        if execution in ("error", "failed"):
+            message = f"HANDOFF FAILED · {detail or 'the engine did not accept this approval'}"
+            self.notify(message, "danger")
+            self.execution_note.setText(message)
+            return
+        if not campaign:
+            message = ("Approved — this request has no campaign attached, so nothing "
+                       "was executed.")
+            self.notify(message, "warn")
+            self.execution_note.setText(message)
+            return
+        if execution:
+            message = f"Approved — {campaign} {execution.replace('_', ' ')}"
+            if detail:
+                message += f" · {detail}"
+        else:
+            message = f"Approved — {campaign} handed to the engine"
+        self.notify(message, "ok")
+        self.execution_note.setText(message)
 
     def _reject(self) -> None:
         approval_id = self._selected(self.pending_table, self._pending_ids)
@@ -224,7 +336,10 @@ class ApprovalsWorkspace(Workspace):
             f"EVIDENCE\n{request.evidence}\n\nROLLBACK\n{request.rollback}\n\n"
             f"DECISION     {request.decision or 'pending'}\n"
             f"REVIEWER     {request.reviewer or '—'}\n"
-            f"COMMENTS     {request.comments or '—'}"))
+            f"COMMENTS     {request.comments or '—'}\n\n"
+            f"CAMPAIGN     {request.campaign_id or '—'}\n"
+            f"EXECUTION    {request.execution_status or 'not started'}\n"
+            f"DETAIL       {request.execution_detail or '—'}"))
 
     def _apply(self) -> None:
         level = self.level.currentText()

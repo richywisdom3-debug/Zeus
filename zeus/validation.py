@@ -1,35 +1,87 @@
-"""Integrated local-only traffic, campaign and coverage service facade."""
+"""Integrated local-only traffic, campaign and coverage service facade.
+
+This is the one place where an approval becomes engine work. The gate records a
+human decision; :meth:`ValidationService.on_approval_resolved` is the consumer
+installed on ``ApprovalEngine`` that hands the approved campaign to the same
+``CampaignManager`` the workspace controls, so approving actually runs it.
+"""
 from __future__ import annotations
+
+import logging
 
 from .database import Database
 from .dual_graph import DualGraph
 from .planner_loop import CampaignManager
 from .traffic import TrafficRecorder
 
+log = logging.getLogger("zeus.validation")
+
 
 class ValidationService:
-    def __init__(self, db: Database, scope, project_id: str):
+    def __init__(self, db: Database, scope, project_id: str, *, engine=None,
+                 approvals=None):
         self.db, self.scope, self.project_id = db, scope, project_id
+        self.engine = engine
+        self.approvals = approvals if approvals is not None else getattr(scope, "approvals", None)
         self.recorder = TrafficRecorder(db, project_id, scope=scope)
+        self.manager = CampaignManager(db, scope, project_id, engine=engine)
+
+    def install(self) -> None:
+        """Make this service the consumer of every resolved approval."""
+        if self.approvals is not None:
+            self.approvals.set_on_resolved(self.on_approval_resolved)
 
     def for_project(self, project_id):
         if not project_id or project_id == self.project_id:
             return self
-        return ValidationService(self.db, self.scope, project_id)
+        return ValidationService(self.db, self.scope, project_id, engine=self.engine,
+                                 approvals=self.approvals)
 
+    # ---- approval -> engine handoff -------------------------------------
+    def on_approval_resolved(self, request) -> dict:
+        """Route a gate decision to the campaign engine that must act on it."""
+        project_id = str(getattr(request, "project_id", "") or self.project_id)
+        service = self.for_project(project_id)
+        approval_id = str(getattr(request, "id", "") or "")
+        campaign_id = str(getattr(request, "campaign_id", "") or "")
+        try:
+            outcome = service.manager.dispatch(request)
+        except Exception as exc:
+            note = f"engine handoff failed: {type(exc).__name__}: {exc}"
+            log.warning("approval %s: %s", approval_id or "?", note)
+            self.db.audit("system", "campaign.dispatch.failed", {
+                "approval_id": approval_id, "campaign_id": campaign_id, "error": note})
+            if self.approvals is not None and approval_id:
+                try:
+                    self.approvals.record_execution(approval_id, "error", note)
+                except Exception:
+                    pass
+            return {"handled": False, "detail": note}
+        if outcome.get("handled") and self.approvals is not None and approval_id:
+            status = str(getattr(request, "status", "") or "")
+            mapped = "queued" if status == "APPROVED" else "stopped"
+            try:
+                self.approvals.record_execution(approval_id, mapped,
+                                                outcome.get("detail", ""))
+            except Exception:
+                pass
+        return outcome
+
+    # ---- traffic --------------------------------------------------------
     def traffic_list(self, limit=200):
         return self.recorder.store.list(project_id=self.project_id, limit=limit)
 
+    # ---- campaigns ------------------------------------------------------
     def campaign_create(self, params, actor="operator"):
-        manager = CampaignManager(self.db, self.scope, self.project_id)
-        return manager.create(params.get("goal", "Passive validation"), params.get("target", ""),
-                              name=params.get("name", "Validation campaign"),
-                              max_steps=params.get("max_steps", 4),
-                              budget_seconds=params.get("budget_seconds", 60),
-                              max_attempts=params.get("max_attempts", 2), actor=actor)
+        return self.manager.create(params.get("goal", "Passive validation"),
+                                   params.get("target", ""),
+                                   name=params.get("name", "Validation campaign"),
+                                   max_steps=params.get("max_steps", 4),
+                                   budget_seconds=params.get("budget_seconds", 60),
+                                   max_attempts=params.get("max_attempts", 2), actor=actor)
 
     def campaign_action(self, campaign_id, action):
-        manager = CampaignManager(self.db, self.scope, self.project_id)
+        manager = self.manager
         if action == "start":
             return manager.start(campaign_id)
         if action == "stop":
@@ -43,10 +95,20 @@ class ValidationService:
         return manager.get(campaign_id)
 
     def campaign_list(self):
-        return CampaignManager(self.db, self.scope, self.project_id).list()
+        return self.manager.list()
 
     def campaign_timeline(self, campaign_id):
-        return CampaignManager(self.db, self.scope, self.project_id).timeline(campaign_id)
+        return self.manager.timeline(campaign_id)
+
+    def verified_findings(self, campaign_id: str, limit: int = 500) -> list[dict]:
+        """Findings backed by a recorded exchange from a succeeded campaign step."""
+        return self.db.query(
+            "SELECT DISTINCT f.* FROM findings f "
+            "JOIN evidence_links l ON l.finding_id=f.id "
+            "JOIN traffic_exchanges t ON t.id=l.exchange_id "
+            "JOIN campaign_intents i ON i.id=t.intent_id "
+            "WHERE t.campaign_id=? AND i.status='succeeded' AND f.verification='verified' "
+            "ORDER BY f.ts LIMIT ?", (campaign_id, int(limit)))
 
     def coverage(self):
         return DualGraph(self.db, self.project_id).coverage()

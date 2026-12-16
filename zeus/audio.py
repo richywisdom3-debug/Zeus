@@ -35,6 +35,7 @@ TONES: dict[str, tuple[float, list[tuple[float, float, float]], float, str]] = {
     "critical":   (0.80, [(880, 880, 0.5), (587, 587, 0.3), (440, 440, 0.2)], 0.34, "alerts"),
     "complete":   (0.36, [(659, 659, 0.4), (880, 880, 0.4), (1175, 1175, 0.2)], 0.18, "alerts"),
     "error":      (0.34, [(220, 200, 0.7), (180, 140, 0.3)], 0.26, "alerts"),
+    "request":    (0.22, [(740, 990, 0.6), (988, 1319, 0.4)], 0.16, "approvals"),
 }
 
 CATEGORY_KEYS = {
@@ -56,6 +57,7 @@ TONE_CATEGORY = {
     "critical": ("critical", "critical"),
     "complete": ("task", "task"),
     "error": ("warning", "warning"),
+    "request": ("approval", "approval"),
 }
 
 

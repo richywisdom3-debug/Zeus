@@ -136,7 +136,10 @@ def build_context(app: QApplication) -> tuple[AppContext, OperationController]:
                      telemetry=telemetry, audio=audio, secrets=secrets, ai=ai,
                      theme_manager=theme_manager)
     from .validation import ValidationService
-    ctx.validation = ValidationService(db, ctx.scope, ctx.project_id)
+    ctx.validation = ValidationService(db, ctx.scope, ctx.project_id, engine=ctx.engine)
+    # The gate must reach the engine: a decision taken in APPROVALS resumes the
+    # campaign it authorised even when no worker thread was waiting for it.
+    ctx.validation.install()
     controller = OperationController(db, engine, approvals, scope=ctx.scope)
     return ctx, controller
 

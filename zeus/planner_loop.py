@@ -7,6 +7,7 @@ Every network action passes through ExecutionScope immediately before use.
 from __future__ import annotations
 
 import json
+import re
 import threading
 import time
 import urllib.error
@@ -18,7 +19,7 @@ from urllib.parse import urljoin, urlsplit
 
 from .database import new_id, utcnow
 from .dual_graph import DualGraph
-from .security import PERMIT, PROMPT
+from .security import BLOCK, PERMIT, PROMPT, normalise_host
 from .traffic import TrafficStore
 
 
@@ -106,10 +107,14 @@ class CampaignManager:
     _controls: dict[str, dict[str, Any]] = {}
 
     def __init__(self, db, scope, project_id, *, planner=None, sender=None, body_limit=65536,
-                 lease_seconds=120):
+                 lease_seconds=120, engine=None):
         self.db, self.scope, self.project_id = db, scope, project_id
         self.planner = planner or Planner()
         self.sender = sender or self._send
+        # The engine that actually touches a target. When present it re-checks
+        # scope and permissions immediately before execution, so an approved
+        # campaign is still refused if the grant or allowlist changed meanwhile.
+        self.engine = engine
         self.body_limit = min(65536, max(1024, int(body_limit)))
         # A claim is a lease: another worker may only recover it once it is stale.
         self.lease_seconds = max(1, int(lease_seconds))
@@ -131,22 +136,22 @@ class CampaignManager:
         goal, target = str(goal).strip(), str(target).strip()
         if not goal or not target:
             raise ValueError("goal and target are required")
-        # Campaign creation is itself a consequential operation. Per-action
-        # checks below are still mandatory; this grant never covers another URL.
-        decision = self.scope.authorise(self.project_id, target, "campaign.validate", "T0",
-                                        requester=actor, category="campaign",
-                                        reason="Create a bounded passive HTTP validation campaign")
-        if decision.decision not in (PERMIT, PROMPT):
-            raise PermissionError(decision.reason)
+        # A proposed campaign is gated at creation time, not when a worker
+        # happens to start: that is what puts it in front of the operator.
+        classification, why = self.scope.approvals.classify(self.project_id, target)
+        if classification == "DENYLISTED":
+            raise PermissionError(f"blocked: {why}")
+        gated = classification != "ALLOWLISTED"
         max_steps = min(32, max(1, int(max_steps)))
         budget_seconds = min(300, max(1, int(budget_seconds)))
         stamp, cid, gid, iid = utcnow(), new_id("cmp"), new_id("goal"), new_id("int")
-        params = {"initial_target": target}
+        params = {"initial_target": target, "classification": classification}
         with self.db.transaction() as conn:
             conn.execute("INSERT INTO campaigns(id,project_id,name,goal,status,budget_json,"
                          "usage_json,criteria_json,params_json,created,updated) "
                          "VALUES(?,?,?,?,?,?,?,?,?,?,?)",
-                         (cid, self.project_id, name[:160], goal[:2000], "pending",
+                         (cid, self.project_id, name[:160], goal[:2000],
+                          "waiting_approval" if gated else "pending",
                           json.dumps({"max_steps": max_steps, "seconds": budget_seconds}),
                           "{}", "{}", json.dumps(params), stamp, stamp))
             conn.execute("INSERT INTO campaign_goals(id,campaign_id,project_id,title,"
@@ -154,12 +159,21 @@ class CampaignManager:
                          (gid, cid, self.project_id, goal[:160], goal[:2000], "open", stamp, stamp))
             self._insert_intent(conn, cid, gid, iid, "observe_http", target, [],
                                 max_attempts, stamp)
-            self._event(conn, cid, "created", {"goal_id": gid, "intent_id": iid}, actor)
+            self._event(conn, cid, "created", {"goal_id": gid, "intent_id": iid,
+                                               "gated": gated, "reason": why}, actor)
         graph = DualGraph(self.db, self.project_id, cid)
         goal_node = graph.upsert_exploration("goal", gid, title=goal[:160], body=goal[:2000])
         intent_node = graph.upsert_exploration("intent", iid, title=f"Observe {target}",
                                                metadata={"url": target, "action": "observe_http"})
         graph.link_exploration(goal_node["id"], intent_node["id"], "spawns")
+        if gated:
+            decision = self.scope.authorise(
+                self.project_id, target, "campaign.execute", "T0",
+                requester=actor, category="campaign",
+                reason="Run the proposed passive campaign", campaign_id=cid)
+            if decision.decision == BLOCK:
+                self._set_status(cid, "stopped", decision.reason)
+                raise PermissionError(decision.reason)
         return self.get(cid)
 
     def _insert_intent(self, conn, cid, gid, iid, action, target, dependencies, attempts, stamp):
@@ -231,12 +245,134 @@ class CampaignManager:
                         (status, error[:1000], finished, finished, utcnow(), cid, self.project_id))
         with self.db.transaction() as conn:
             self._event(conn, cid, status, {"error": error[:1000]}, "worker")
+        self._stamp_execution(cid, status, error)
+
+    # ---- approval <-> engine handoff -----------------------------------
+    def approval_for_campaign(self, cid: str):
+        """The newest approval this campaign raised, or ``None``."""
+        row = self.db.query_one(
+            "SELECT * FROM approvals WHERE campaign_id=? AND project_id=? "
+            "ORDER BY ts DESC, rowid DESC LIMIT 1", (cid, self.project_id))
+        return row
+
+    def _stamp_execution(self, cid: str, status: str, detail: str = "") -> None:
+        """Publish the engine's progress on the approval the gate displays.
+
+        The gate owns the decision; this writes the execution outcome next to it
+        so the operator sees what the engine did with what they approved.
+        """
+        row = self.approval_for_campaign(cid)
+        if not row:
+            return
+        mapped = {"pending": "queued", "running": "running",
+                  "waiting_approval": "awaiting_approval", "paused": "paused",
+                  "stopping": "stopping", "completed": "completed",
+                  "failed": "failed", "stopped": "stopped"}.get(status, status)
+        note = (detail or "").strip()
+        if mapped in ("completed", "failed", "stopped"):
+            counts = self.db.query_one(
+                "SELECT COUNT(*) AS n, SUM(CASE WHEN status='succeeded' THEN 1 ELSE 0 END) AS ok "
+                "FROM campaign_intents WHERE campaign_id=?", (cid,)) or {}
+            intents = int(counts.get("n") or 0)
+            succeeded = int(counts.get("ok") or 0)
+            findings_row = self.db.query_one(
+                "SELECT COUNT(*) AS n FROM findings f JOIN evidence_links l "
+                "ON l.finding_id=f.id JOIN traffic_exchanges t ON t.id=l.exchange_id "
+                "WHERE t.campaign_id=?", (cid,)) or {}
+            findings = int(findings_row.get("n") or 0)
+            summary = f"{succeeded}/{intents} steps verified, {findings} finding(s) recorded"
+            note = f"{note} · {summary}" if note else summary
+        try:
+            self.scope.approvals.record_execution(row["id"], mapped, note)
+        except Exception:
+            # The approval row is the gate's ledger; losing the status note must
+            # never abort an execution that is otherwise healthy.
+            pass
+
+    def _ensure_approval(self, cid: str, target: str) -> dict | None:
+        """Reuse the campaign's own decision, or raise one exactly once.
+
+        Called from the worker, so a campaign that was created earlier, or whose
+        worker died before the human answered, resumes against the same request
+        instead of raising a second one.
+        """
+        row = self.approval_for_campaign(cid)
+        if row is not None:
+            status = str(row.get("status") or "")
+            if status in ("PENDING", "APPROVED"):
+                return {"id": row["id"], "status": status,
+                        "target": row.get("target") or target,
+                        "reviewer": row.get("reviewer") or "",
+                        "comments": row.get("comments") or ""}
+        decision = self.scope.authorise(
+            self.project_id, target, "campaign.execute", "T0",
+            requester="agent:campaign", category="campaign",
+            reason="Run approved passive campaign", campaign_id=cid)
+        approval_id = decision.detail.get("approval_id") or ""
+        if decision.decision == BLOCK:
+            self._stamp_execution(cid, "blocked", decision.reason)
+            self._set_status(cid, "stopped", decision.reason)
+            return None
+        if decision.decision == PERMIT and not approval_id:
+            # Allowlisted target: no human gate is involved, nothing to record.
+            return {"id": "", "status": "APPROVED", "target": target,
+                    "reviewer": "policy", "comments": decision.reason}
+        return {"id": approval_id, "status": "PENDING", "target": target,
+                "reviewer": "", "comments": ""}
+
+    def _verify_grant(self, approval: dict, target: str) -> tuple[bool, str]:
+        """Re-check a human grant against the engine's scope at execution time."""
+        approval_id = approval.get("id") or ""
+        if not approval_id:
+            return True, "policy permit"
+        if str(approval.get("status")) != "APPROVED":
+            return False, f"approval is {approval.get('status')}"
+        return self.scope.verify_grant(approval_id, self.project_id, target)
+
+
+    def dispatch(self, request) -> dict:
+        """Act on a decision that arrived while no worker was listening.
+
+        This is the gate's route into the engine: an approval taken in the
+        APPROVALS workspace resumes the campaign it authorised, and a rejection
+        stops it. Returns what happened so the interface can report it honestly.
+        """
+        cid = str(getattr(request, "campaign_id", "") or "")
+        status = str(getattr(request, "status", "") or "")
+        if not cid:
+            return {"handled": False,
+                    "detail": "no campaign is attached to this request"}
+        try:
+            campaign = self.get(cid)
+        except KeyError:
+            return {"handled": False, "detail": f"campaign {cid} no longer exists"}
+        terminal = campaign["status"] in ("completed", "failed", "stopped")
+        if status == "APPROVED":
+            if terminal:
+                return {"handled": True,
+                        "detail": f"campaign {cid} already {campaign['status']}"}
+            live = self._control(cid).get("thread")
+            if live is not None and live.is_alive():
+                return {"handled": True, "detail": f"campaign {cid} already running"}
+            self.start(cid)
+            return {"handled": True, "detail": f"campaign {cid} handed to the engine"}
+        if status in ("REJECTED", "CANCELLED", "EXPIRED", "BLOCKED"):
+            if not terminal:
+                self._finish_intents(cid, "stopped")
+                self._set_status(cid, "stopped",
+                                 f"approval {status.lower()} by "
+                                 f"{getattr(request, 'reviewer', '') or 'system'}")
+            return {"handled": True, "detail": f"campaign {cid} not executed ({status.lower()})"}
+        return {"handled": False, "detail": f"approval is {status or 'unknown'}"}
 
     def start(self, campaign_id, *, wait=False):
         ctrl = self._control(campaign_id)
         with self._runners_lock:
             campaign = self.get(campaign_id)
-            if campaign["status"] not in ("pending", "paused"):
+            # ``waiting_approval`` is resumable on purpose: the decision may have
+            # arrived while no worker was alive (app restart, gate used later),
+            # and the approved work still has to reach the engine.
+            if campaign["status"] not in ("pending", "paused", "waiting_approval"):
                 raise ValueError(f"campaign is {campaign['status']}")
             live = ctrl.get("thread")
             if live is not None and live.is_alive():
@@ -343,15 +479,17 @@ class CampaignManager:
         campaign = self.get(cid)
         budget = campaign["budget"]
         deadline = time.monotonic() + int(budget.get("seconds", 60))
-        approved = self.scope.authorise(self.project_id, campaign["target"] if campaign.get("target") else
-                                        campaign["params"].get("initial_target", ""),
-                                        "campaign.execute", "T0", requester="agent:campaign",
-                                        category="campaign", reason="Run approved passive campaign")
+        target = campaign.get("target") or campaign["params"].get("initial_target", "")
+        # This is the handoff: the campaign's own approval is reused when it
+        # exists, so a decision taken in the gate always reaches the engine.
+        approval = self._ensure_approval(cid, target)
+        if approval is None:
+            return
         granted_target = ""
-        if approved.decision == PROMPT:
+        if approval["status"] == "PENDING":
             self._set_status(cid, "waiting_approval")
-            approval_id = approved.detail.get("approval_id")
-            while approved.decision == PROMPT and not stop.is_set():
+            approval_id = approval["id"]
+            while approval["status"] == "PENDING" and not stop.is_set():
                 if time.monotonic() >= deadline:
                     self.scope.approvals.cancel(approval_id, "agent:campaign:budget")
                     self._set_status(cid, "stopped", "campaign budget exhausted")
@@ -364,26 +502,29 @@ class CampaignManager:
                     self._set_status(cid, "failed", "approval disappeared")
                     return
                 if current.status != "PENDING":
-                    approved = current
+                    approval = {"id": current.id, "status": current.status,
+                                "target": current.target or target,
+                                "reviewer": current.reviewer,
+                                "comments": current.comments}
             if stop.is_set():
                 self.scope.approvals.cancel(approval_id, "agent:campaign:cancelled")
         if stop.is_set():
             self._finish_intents(cid, "stopped")
             self._set_status(cid, "stopped")
             return
-        if getattr(approved, "decision", None) == PERMIT:
-            granted_target = campaign.get("target") or campaign["params"].get("initial_target", "")
-        elif getattr(approved, "status", "") == "APPROVED":
-            # ApprovalEngine only ever sets APPROVED from a human reviewer (agent
-            # identities are refused), so a granted campaign approval is a human
-            # decision. It covers this exact target and nothing else.
-            granted_target = approved.target or (campaign.get("target")
-                                                or campaign["params"].get("initial_target", ""))
-        else:
+        if approval["status"] != "APPROVED":
             self._finish_intents(cid, "stopped")
             self._set_status(cid, "stopped",
-                             getattr(approved, "comments", "campaign not approved"))
+                             approval.get("comments") or "campaign not approved")
             return
+        # Item 4 of the integration contract: the engine re-validates the grant
+        # against the project allowlist and the recorded decision before it runs.
+        allowed, why = self._verify_grant(approval, approval["target"] or target)
+        if not allowed:
+            self._finish_intents(cid, "stopped")
+            self._set_status(cid, "failed", f"approval refused at execution time: {why}")
+            return
+        granted_target = approval["target"] or target
         self._set_status(cid, "running")
         worker = f"worker-{uuid.uuid4().hex[:12]}"
         seen = {i["target"] for i in campaign["intents"]}
@@ -418,7 +559,7 @@ class CampaignManager:
                     continue
             used += 1
             try:
-                result = self._execute(intent, worker)
+                result = self._execute(intent, worker, approval)
                 next_steps = self.planner.follow_up(result["url"], result["content_type"],
                                                     result["body"], seen,
                                                     int(budget.get("max_steps", 4)) - used)
@@ -469,7 +610,10 @@ class CampaignManager:
                         "headers": dict(response.headers.items()),
                         "body_bytes": response.read(body_limit + 1)}
 
-    def _execute(self, intent, worker):
+    def _execute(self, intent, worker, approval=None):
+        # Scope and permissions are re-checked by the engine immediately before
+        # the target is touched, not merely when the campaign was approved.
+        self._guard_intent(intent, approval)
         started = datetime.now(timezone.utc)
         raw = self.sender(intent["target"], min(5.0, max(0.1, 5.0)), self.body_limit + 1)
         body = raw["body_bytes"]
@@ -490,9 +634,81 @@ class CampaignManager:
                          worker, "succeeded", json.dumps({"exchange_id": exchange["id"]}),
                          started.isoformat(), finished.isoformat(),
                          (finished-started).total_seconds()*1000))
-        return {"url": raw["url"], "status": raw["status"], "content_type": headers.get("Content-Type", ""),
-                "body": text if not truncated else text, "exchange_id": exchange["id"],
-                "truncated": truncated}
+        result = {"url": raw["url"], "status": raw["status"],
+                  "content_type": headers.get("Content-Type", ""),
+                  "body": text, "exchange_id": exchange["id"],
+                  "truncated": truncated}
+        # A recorded exchange is the evidence: only now can a finding be called
+        # verified, and only verified results may reach the ledger or a report.
+        finding_id = self._capture_findings(intent, exchange, result)
+        if finding_id:
+            result["finding_id"] = finding_id
+        return result
+
+    def _guard_intent(self, intent, approval=None) -> None:
+        """Refuse the observation unless scope or a live grant still allows it.
+
+        The engine's own guard is allowlist-only, so an approved out-of-scope
+        target is authorised here by re-verifying the exact recorded decision:
+        same project, same target, still APPROVED, never reversed.
+        """
+        from .security import ScopeDenied
+
+        host = normalise_host(intent["target"])
+        if self.engine is not None and self.engine.scope is None:
+            raise ScopeDenied(f"{host}: no execution scope is installed")
+        allowed = self.scope.approvals.within_allowlist(
+            self.project_id, host, None, self.db)
+        if not allowed and approval and approval.get("id"):
+            allowed, why = self.scope.verify_grant(approval["id"], self.project_id, host)
+            if not allowed:
+                raise ScopeDenied(f"{host}: approval no longer valid ({why})")
+        if not allowed:
+            raise ScopeDenied(f"{host}: not covered by the allowlist or an approval")
+
+    def _capture_findings(self, intent, exchange, result) -> str:
+        """Turn one verified observation into a ledger finding with evidence."""
+        host = normalise_host(intent["target"]) or intent["target"]
+        status = int(result.get("status") or 0)
+        raw_headers = exchange.get("response_headers") or {}
+        headers = ({str(k).lower(): str(v) for k, v in raw_headers.items()}
+                   if isinstance(raw_headers, dict) else {})
+        server = headers.get("server", "")
+        title = f"HTTP {status} response observed on {host}"
+        existing = self.db.query_one(
+            "SELECT id FROM findings WHERE project_id=? AND asset=? AND title=? LIMIT 1",
+            (self.project_id, host, title))
+        if existing:
+            return str(existing["id"])
+        content_type = result.get("content_type") or headers.get("content-type", "")
+        versioned = bool(re.search(r"\d+\.\d+", server))
+        evidence = "\n".join(filter(None, [
+            f"GET {exchange.get('url') or result.get('url')}",
+            f"status: {status}",
+            f"server: {server}" if server else "",
+            f"content-type: {content_type}" if content_type else "",
+            f"bytes: {len(result.get('body') or '')}",
+            f"exchange: {exchange.get('id')}",
+        ]))
+        description = (f"The engine observed an HTTP {status} response from {host} "
+                       f"during campaign {intent['campaign_id']}.")
+        if server:
+            description += f" Server header: {server}."
+        finding_id = self.db.add_finding(
+            asset=host, title=title, severity="low" if versioned else "info",
+            confidence=0.95, description=description, evidence=evidence,
+            project_id=self.project_id, verification="verified")
+        try:
+            self.traffic.link_evidence(finding_id, exchange["id"], excerpt=evidence[:300],
+                                       relation="observed_in")
+        except Exception:
+            # The finding itself is durable; a missing link must not lose it.
+            pass
+        self.db.audit("agent:campaign", "finding.verified", {
+            "id": finding_id, "asset": host, "campaign_id": intent["campaign_id"],
+            "exchange_id": exchange["id"], "status": status})
+        return finding_id
+
 
     def _fail_intent(self, intent, worker, error):
         retry = intent["attempts"] < intent["max_attempts"]

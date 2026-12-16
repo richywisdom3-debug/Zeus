@@ -11,7 +11,6 @@ from PySide6.QtWidgets import (
     QSpinBox, QSplitter, QTabWidget, QVBoxLayout,
 )
 
-from ..planner_loop import CampaignManager
 from ..reporting import export_validation
 from .base import Workspace
 
@@ -122,7 +121,7 @@ class ValidationWorkspace(Workspace):
             self._background(self.validation.recorder.start)
 
     def _campaign_action(self, action):
-        manager = CampaignManager(self.ctx.db, self.ctx.scope, self.validation.project_id)
+        manager = self.validation.manager
         if action == "create":
             self._background(lambda: manager.create(self.goal.text(), self.target.text(),
                                                     max_steps=self.steps.value()))
@@ -191,7 +190,7 @@ class ValidationWorkspace(Workspace):
     def _show_timeline(self, row):
         if 0 <= row < len(getattr(self, "_campaigns", [])):
             cid = self._campaigns[row]["id"]
-            manager = CampaignManager(self.ctx.db, self.ctx.scope, self.validation.project_id)
+            manager = self.validation.manager
             self.timeline.setPlainText(json.dumps(manager.timeline(cid), indent=2))
 
     def _show_anchors(self, row):

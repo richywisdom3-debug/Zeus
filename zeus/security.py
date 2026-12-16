@@ -84,10 +84,16 @@ class ApprovalRequest:
     expires: str = ""
     auto: int = 0
     project_id: str = ""
+    # The campaign this decision authorises, so the gate can hand the approved
+    # work to the engine, and the execution outcome, so the gate can show it.
+    campaign_id: str = ""
+    execution_status: str = ""
+    execution_detail: str = ""
 
     @classmethod
     def from_row(cls, row: dict) -> "ApprovalRequest":
-        data = {k: row.get(k, "") for k in cls.__dataclass_fields__}
+        data = {k: ("" if row.get(k) is None else row.get(k))
+                for k in cls.__dataclass_fields__}
         data["auto"] = int(row.get("auto", 0) or 0)
         return cls(**data)
 
@@ -242,14 +248,15 @@ class ApprovalEngine:
                target: str, tier: str, reason: str = "", scope: str = "",
                evidence: str = "", rollback: str = "", expires: str = "",
                ips: list[str] | None = None,
-               timeout: float | None = None) -> ApprovalRequest:
+               timeout: float | None = None,
+               campaign_id: str = "") -> ApprovalRequest:
         evaluation = self.evaluate(project_id, target, tier, category, ips, requester, action)
         req = ApprovalRequest(
             id="apr-" + uuid.uuid4().hex[:12], ts=_utc(), requester=requester,
             category=category, action=action, target=target,
             scope=scope or target, tier=tier, classification=evaluation.classification,
             reason=reason or evaluation.reason, evidence=evidence, rollback=rollback,
-            expires=expires, project_id=project_id,
+            expires=expires, project_id=project_id, campaign_id=campaign_id,
         )
         if evaluation.decision == PERMIT:
             req.status = "APPROVED"
@@ -291,6 +298,27 @@ class ApprovalEngine:
                 callback(req)
             except Exception:
                 pass
+
+    def set_on_resolved(self, callback: Callable[[ApprovalRequest], None] | None) -> None:
+        """Install the consumer that turns a human decision into engine work.
+
+        The gate is only a decision recorder on its own: without a consumer an
+        approved request changes a row and nothing runs. The application wires
+        the campaign dispatcher here (see ``zeus.validation``), so an approval
+        reaches the engine even when no worker thread is waiting on it.
+        """
+        self._on_resolved = callback
+
+    def record_execution(self, approval_id: str, status: str, detail: str = "") -> None:
+        """Store what the engine did with this decision, for the gate to show."""
+        note = str(detail or "")[:500]
+        status = str(status or "")[:40]
+        try:
+            self.db.update_approval(approval_id, execution_status=status,
+                                    execution_detail=note)
+            self.db.add_approval_event(approval_id, "EXECUTION", "engine", note)
+        finally:
+            self._invalidate(approval_id)
 
     def get(self, approval_id: str) -> ApprovalRequest | None:
         with self._lock:
@@ -509,7 +537,8 @@ class ExecutionScope:
     def authorise(self, project_id: str, target: str, action: str, tier: str,
                   *, requester: str = "operator", ips: list[str] | None = None,
                   reason: str = "", evidence: str = "",
-                  category: str = "operation") -> Evaluation:
+                  category: str = "operation",
+                  campaign_id: str = "") -> Evaluation:
         """Decide whether ``action`` may run against ``target`` right now.
 
         Returns the decision plus the approval request, so a caller that gets
@@ -532,7 +561,8 @@ class ExecutionScope:
             action=action, target=target, tier=tier, ips=ips,
             reason=(reason or "") + (f" ({why})" if why else ""),
             evidence=evidence,
-            rollback="No target state is modified by this request.")
+            rollback="No target state is modified by this request.",
+            campaign_id=campaign_id)
         if request.status == "APPROVED":
             return Evaluation(PERMIT, request.classification,
                               f"approved by human for {request.target}", tier,

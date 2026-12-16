@@ -2,14 +2,15 @@
 from __future__ import annotations
 
 import csv
+import hashlib
 from pathlib import Path
 
 from PySide6.QtCore import Qt
-from PySide6.QtGui import QColor
+from PySide6.QtGui import QColor, QPixmap
 from PySide6.QtWidgets import (
     QAbstractItemView, QComboBox, QDialog, QDialogButtonBox, QDoubleSpinBox,
-    QGridLayout, QHBoxLayout, QLabel, QLineEdit, QPlainTextEdit, QPushButton,
-    QSplitter, QTableWidget, QTableWidgetItem, QVBoxLayout, QWidget,
+    QFileDialog, QGridLayout, QHBoxLayout, QLabel, QLineEdit, QPlainTextEdit,
+    QPushButton, QSplitter, QTableWidget, QTableWidgetItem, QVBoxLayout, QWidget,
 )
 
 from ..theme import SPACE, Theme
@@ -145,9 +146,20 @@ class AnalystWorkspace(Workspace):
         self.detail_title.setWordWrap(True)
         self.detail_meta = LogView(self.theme, max_blocks=200, wrap=True,
                                    timestamp=False, read_only=True)
+        # Evidence pictures: a finding is often proved by a screenshot, so the
+        # record itself carries the image instead of a path the operator retypes.
+        self.evidence_image = QLabel()
+        self.evidence_image.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self.evidence_image.setMinimumHeight(160)
+        self.evidence_image.setVisible(False)
+        self.attach_button = QPushButton("ATTACH EVIDENCE IMAGE")
+        self.attach_button.setProperty("role", "ghost")
+        self.attach_button.setEnabled(False)
         detail.add(self.detail_title)
+        detail.add(self.evidence_image)
         detail.add(MicroLabel("Evidence and remediation"))
         detail.add(self.detail_meta, 1)
+        detail.add(self.attach_button)
         splitter.addWidget(detail)
         splitter.setSizes([620, 420])
         root.addWidget(splitter, 1)
@@ -166,6 +178,7 @@ class AnalystWorkspace(Workspace):
         self.severity_filter.currentTextChanged.connect(self.refresh)
         self.add_button.clicked.connect(self._add_finding)
         self.export_button.clicked.connect(self._export)
+        self.attach_button.clicked.connect(self._attach_evidence_image)
         self.table.itemSelectionChanged.connect(self._show_selected)
         self.ctx.findings_changed.connect(self.refresh)
 
@@ -258,6 +271,66 @@ class AnalystWorkspace(Workspace):
             self.detail_meta.append_line("REMEDIATION", "accent", timestamp=False)
             self.detail_meta.append_line(str(finding["remediation"]), "text",
                                          timestamp=False)
+        self._show_evidence_image(finding.get("id", ""))
+        self.attach_button.setEnabled(bool(finding.get("id")))
+
+    # ---- evidence pictures ----
+    def _show_evidence_image(self, finding_id: str) -> None:
+        """Render the newest picture attached to this finding, scaled to the panel."""
+        row = None
+        if finding_id:
+            row = self.ctx.db.query_one(
+                "SELECT path FROM evidence WHERE finding_id=? AND path IS NOT NULL "
+                "ORDER BY id DESC LIMIT 1", (finding_id,))
+        path = Path(str(row["path"])) if row and row.get("path") else None
+        if path is None or not path.exists():
+            self.evidence_image.clear()
+            self.evidence_image.setVisible(False)
+            return
+        pixmap = QPixmap(str(path))
+        if pixmap.isNull():
+            self.evidence_image.setText(f"evidence image unreadable: {path.name}")
+            self.evidence_image.setStyleSheet(
+                f"color: {self.theme.palette.danger}; font-size:"
+                f" {self.theme.typography.micro_size}pt;")
+            self.evidence_image.setVisible(True)
+            return
+        width = max(240, self.evidence_image.width() - 8)
+        self.evidence_image.setPixmap(
+            pixmap.scaledToWidth(width, Qt.TransformationMode.SmoothTransformation))
+        self.evidence_image.setStyleSheet("")
+        self.evidence_image.setVisible(True)
+        self.evidence_image.setToolTip(str(path))
+
+    def _attach_evidence_image(self) -> None:
+        rows = self.table.selectionModel().selectedRows() if self.table.selectionModel() else []
+        if not rows or rows[0].row() >= len(self._rows):
+            self.notify("Select a finding first", "warn")
+            return
+        finding = self._rows[rows[0].row()]
+        chosen, _filter = QFileDialog.getOpenFileName(
+            self, "Attach evidence image", "",
+            "Images (*.png *.jpg *.jpeg *.webp *.bmp *.gif)")
+        if not chosen:
+            return
+        source = Path(chosen)
+        data = source.read_bytes()
+        # Copy into the project's evidence store so later edits elsewhere, or a
+        # deleted Downloads folder, cannot quietly destroy the proof.
+        from ..constants import data_dir
+        directory = Path(data_dir()) / "evidence" / (finding.get("project_id")
+                                                     or self.ctx.project_id)
+        directory.mkdir(parents=True, exist_ok=True)
+        destination = directory / f"{finding.get('id')}-{source.name}"
+        destination.write_bytes(data)
+        digest = hashlib.sha256(data).hexdigest()
+        self.ctx.db.add_evidence(str(destination), digest, finding_id=finding.get("id", ""),
+                                 description=f"Attached by operator from {source.name}")
+        self.ctx.db.audit("operator", "finding.evidence_attached", {
+            "finding_id": finding.get("id"), "file": destination.name, "sha256": digest})
+        self.notify(f"Evidence attached to {finding.get('title', 'finding')}", "ok")
+        self.ctx.play("submit")
+        self._show_evidence_image(finding.get("id", ""))
 
     # ---- actions ----
     def _add_finding(self) -> None:

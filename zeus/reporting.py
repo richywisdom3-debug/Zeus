@@ -588,11 +588,30 @@ def export_validation(db, project_id: str, campaign_id: str,
     directory.mkdir(parents=True, exist_ok=True)
     har_path = directory / f"{campaign_id}-traffic.har"
     lineage_path = directory / f"{campaign_id}-lineage.json"
+    findings_path = directory / f"{campaign_id}-findings.json"
     TrafficStore(db, project_id).export_har(
         har_path, project_id=project_id, campaign_id=campaign_id)
     lineage_path.write_text(json.dumps(DualGraph(db, project_id, campaign_id).lineage(campaign_id),
                                        indent=2, default=str), encoding="utf-8")
+    # Reports carry verified results only: a finding is included when it is
+    # backed by a recorded exchange from a step the engine actually completed.
+    verified = db.query(
+        "SELECT DISTINCT f.id, f.asset, f.title, f.severity, f.confidence, "
+        "f.description, f.evidence, f.verification, f.ts, t.id AS exchange_id, "
+        "t.url, t.status, i.id AS intent_id "
+        "FROM findings f "
+        "JOIN evidence_links l ON l.finding_id=f.id "
+        "JOIN traffic_exchanges t ON t.id=l.exchange_id "
+        "JOIN campaign_intents i ON i.id=t.intent_id "
+        "WHERE t.campaign_id=? AND t.project_id=? AND i.status='succeeded' "
+        "AND f.verification='verified' ORDER BY f.ts", (campaign_id, project_id))
+    findings_path.write_text(json.dumps({
+        "campaign_id": campaign_id, "project_id": project_id,
+        "verified_only": True, "count": len(verified), "findings": verified,
+    }, indent=2, default=str), encoding="utf-8")
     db.audit("operator", "validation.exported", {
         "project_id": project_id, "campaign_id": campaign_id,
-        "traffic": har_path.name, "lineage": lineage_path.name})
-    return {"traffic": str(har_path), "lineage": str(lineage_path)}
+        "traffic": har_path.name, "lineage": lineage_path.name,
+        "findings": findings_path.name, "verified_findings": len(verified)})
+    return {"traffic": str(har_path), "lineage": str(lineage_path),
+            "findings": str(findings_path)}

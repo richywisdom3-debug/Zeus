@@ -11,7 +11,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Iterable, Iterator
 
-SCHEMA_VERSION = 3
+SCHEMA_VERSION = 4
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS meta(key TEXT PRIMARY KEY, value TEXT NOT NULL);
@@ -59,7 +59,8 @@ CREATE TABLE IF NOT EXISTS approvals(
     status TEXT NOT NULL DEFAULT 'PENDING', decision TEXT DEFAULT '',
     reviewer TEXT DEFAULT '', decided TEXT DEFAULT '', comments TEXT DEFAULT '',
     expires TEXT DEFAULT '', auto INTEGER NOT NULL DEFAULT 0,
-    project_id TEXT DEFAULT '');
+    project_id TEXT DEFAULT '', campaign_id TEXT DEFAULT '',
+    execution_status TEXT DEFAULT '', execution_detail TEXT DEFAULT '');
 
 CREATE TABLE IF NOT EXISTS approval_events(
     id INTEGER PRIMARY KEY AUTOINCREMENT, approval_id TEXT NOT NULL, ts TEXT NOT NULL,
@@ -317,6 +318,9 @@ class Database:
             if current < 3:
                 self._migrate_v3()
                 current = 3
+            if current < 4:
+                self._migrate_v4()
+                current = 4
             if needs_stamp or current < SCHEMA_VERSION:
                 # Record the version only after every migration has succeeded.
                 self.conn.execute(
@@ -359,6 +363,26 @@ class Database:
                 (new_id("goal"), row["id"], row["project_id"], row["name"] or "Goal",
                  row["goal"] or "", row["criteria_json"] or "{}", "open",
                  row["created"], utcnow()))
+
+    def _migrate_v4(self) -> None:
+        """Link approvals to the campaign they authorise and to its execution.
+
+        The gate can only hand work to the engine if the request says which
+        campaign raised it, and the operator can only see what happened if the
+        outcome is stored next to the decision. Additive and repeatable.
+        """
+        existing = {r["name"] for r in self.conn.execute("PRAGMA table_info(approvals)")}
+        for name, ddl in {
+            "campaign_id": "ALTER TABLE approvals ADD COLUMN campaign_id TEXT DEFAULT ''",
+            "execution_status":
+                "ALTER TABLE approvals ADD COLUMN execution_status TEXT DEFAULT ''",
+            "execution_detail":
+                "ALTER TABLE approvals ADD COLUMN execution_detail TEXT DEFAULT ''",
+        }.items():
+            if name not in existing:
+                self.conn.execute(ddl)
+        self.conn.execute("CREATE INDEX IF NOT EXISTS idx_approvals_campaign "
+                          "ON approvals(campaign_id)")
 
     @contextmanager
     def transaction(self) -> Iterator[sqlite3.Connection]:
@@ -517,14 +541,14 @@ class Database:
     def add_finding(self, asset: str, title: str, severity: str = "info",
                     confidence: float = 0.0, description: str = "", evidence: str = "",
                     remediation: str = "", project_id: str = "",
-                    operation_id: str = "") -> str:
+                    operation_id: str = "", verification: str = "unverified") -> str:
         fid = new_id("fnd")
         with self.lock:
             self.conn.execute(
                 "INSERT INTO findings(id,operation_id,project_id,asset,title,severity,confidence,"
                 "description,evidence,remediation,verification,ts) VALUES(?,?,?,?,?,?,?,?,?,?,?,?)",
                 (fid, operation_id, project_id, asset, title, severity, float(confidence),
-                 description, evidence, remediation, "unverified", utcnow()))
+                 description, evidence, remediation, verification, utcnow()))
             self.conn.commit()
         self.audit("operator", "finding.created", {"id": fid, "asset": asset, "title": title})
         try:
@@ -554,14 +578,16 @@ class Database:
             self.conn.execute(
                 "INSERT INTO approvals(id,ts,requester,category,action,target,scope,tier,"
                 "classification,reason,evidence,rollback,status,decision,reviewer,decided,"
-                "comments,expires,auto,project_id) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                "comments,expires,auto,project_id,campaign_id,execution_status,"
+                "execution_detail) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
                 (req["id"], req["ts"], req["requester"], req["category"], req["action"],
                  req.get("target", ""), req.get("scope", ""), req["tier"],
                  req["classification"], req.get("reason", ""), req.get("evidence", ""),
                  req.get("rollback", ""), req.get("status", "PENDING"),
                  req.get("decision", ""), req.get("reviewer", ""), req.get("decided", ""),
                  req.get("comments", ""), req.get("expires", ""), int(req.get("auto", 0)),
-                 req.get("project_id", "")))
+                 req.get("project_id", ""), req.get("campaign_id", ""),
+                 req.get("execution_status", ""), req.get("execution_detail", "")))
             self.conn.commit()
 
     def add_approval_event(self, approval_id: str, decision: str, reviewer: str,
@@ -574,7 +600,8 @@ class Database:
             self.conn.commit()
 
     def update_approval(self, approval_id: str, **fields: Any) -> None:
-        allowed = {"status", "decision", "reviewer", "decided", "comments"}
+        allowed = {"status", "decision", "reviewer", "decided", "comments",
+                   "campaign_id", "execution_status", "execution_detail"}
         values = {k: v for k, v in fields.items() if k in allowed}
         if not values:
             return
