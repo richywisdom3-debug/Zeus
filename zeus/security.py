@@ -140,22 +140,100 @@ class ApprovalEngine:
             return host.endswith(pattern[1:]) and host != pattern[2:]
         return host == pattern or host.endswith("." + pattern)
 
+    @staticmethod
+    def _normalise_rules(allow, deny) -> tuple:
+        """Pre-normalise a project's rules once, into buckets the hot path can
+        test without allocating per pattern."""
+        allow_exact: set[str] = set()
+        allow_suffix: list[str] = []
+        deny_exact: set[str] = set()
+        deny_suffix: list[str] = []
+        allow_slow: list[str] = []
+        deny_slow: list[str] = []
+        for pattern in allow or []:
+            text = (pattern or "").strip().lower()
+            if not text:
+                continue
+            if text.startswith("*."):
+                allow_suffix.append(text[1:])
+            elif "/" in text or "*" in text:
+                allow_slow.append(text)
+            else:
+                allow_exact.add(text)
+                allow_suffix.append("." + text)
+        for pattern in deny or []:
+            text = (pattern or "").strip().lower()
+            if not text:
+                continue
+            if "/" in text or "*" in text:
+                if text.startswith("*."):
+                    deny_suffix.append(text[1:])
+                else:
+                    deny_slow.append(text)
+            else:
+                deny_exact.add(text)
+                deny_suffix.append("." + text)
+        deny_suffix.sort(key=len, reverse=True)
+        return (tuple(allow_exact), tuple(allow_suffix), tuple(allow_slow),
+                tuple(deny_exact), tuple(deny_suffix), tuple(deny_slow))
+
+    def _rules(self, project_id: str) -> tuple:
+        """Normalised rules for a project, cached on the database.
+
+        The cache key is the rule text itself, so an edited allowlist changes the
+        key and a stale entry can never be served.
+        """
+        return self._rules_static(self.db, project_id)
+
+    @staticmethod
+    def _rules_static(db, project_id: str) -> tuple:
+        project = db.project(project_id)
+        raw = (tuple(project.get("allow") or ()), tuple(project.get("deny") or ()))
+        cache = getattr(db, "_scope_rules_cache", None)
+        if cache is None:
+            cache = db._scope_rules_cache = {}
+            hits = db._scope_rules_lock = threading.Lock()
+        hit = cache.get(project_id)
+        if hit is not None and hit[0] == raw:
+            return hit[1]
+        rules = ApprovalEngine._normalise_rules(raw[0], raw[1])
+        with db._scope_rules_lock:
+            if len(cache) > 64:
+                cache.clear()
+            cache[project_id] = (raw, rules)
+        return rules
+
+    @staticmethod
+    def _decide(rules: tuple, host: str, ips: list[str]) -> str:
+        """One verdict for one host. The denylist always wins."""
+        allow_exact, allow_suffix, allow_slow, deny_exact, deny_suffix, deny_slow = rules
+        if host in deny_exact or (deny_suffix and host.endswith(deny_suffix)):
+            return "DENYLISTED"
+        for pattern in deny_slow:
+            if ApprovalEngine._match_pattern(pattern, host, ips):
+                return "DENYLISTED"
+        if not (allow_exact or allow_suffix or allow_slow):
+            return "UNCONFIGURED"
+        if host in allow_exact or (allow_suffix and host.endswith(allow_suffix)):
+            return "ALLOWLISTED"
+        for pattern in allow_slow:
+            if ApprovalEngine._match_pattern(pattern, host, ips):
+                return "ALLOWLISTED"
+        return "UNLISTED"
+
     def classify(self, project_id: str, target: str,
                  ips: list[str] | None = None) -> tuple[str, str]:
         try:
-            project = self.db.project(project_id)
             host = normalise_host(target)
             ips = [str(i) for i in (ips or []) if i]
-            for pattern in project.get("deny", []):
-                if self._match_pattern(pattern, host, ips):
-                    return "DENYLISTED", f"denylist rule {pattern!r} matched {host}"
-            allow = project.get("allow", [])
-            if not allow:
-                return "UNCONFIGURED", "no allowlist is configured for this project"
-            for pattern in allow:
-                if self._match_pattern(pattern, host, ips):
-                    return "ALLOWLISTED", f"allowlist rule {pattern!r} matched {host}"
-            return "UNLISTED", f"{host} is not on the project allowlist"
+            verdict = self._decide(self._rules(project_id), host, ips)
+            if verdict == "DENYLISTED":
+                return verdict, f"denylist rule matched {host}"
+            if verdict == "UNCONFIGURED":
+                return verdict, "no allowlist is configured for this project"
+            if verdict == "ALLOWLISTED":
+                return verdict, f"allowlist rule matched {host}"
+            return verdict, f"{host} is not on the project allowlist"
         except Exception as exc:
             return "UNCONFIGURED", f"scope check failed closed: {exc}"
 
@@ -230,18 +308,12 @@ class ApprovalEngine:
         if db is None:
             return False
         try:
-            project = db.project(project_id)
+            rules = ApprovalEngine._rules_static(db, project_id)
         except Exception:
             return False
         host = normalise_host(target)
         ips = [str(i) for i in (ips or []) if i]
-        for pattern in project.get("deny", []):
-            if ApprovalEngine._match_pattern(pattern, host, ips):
-                return False
-        allow = project.get("allow", [])
-        if not allow:
-            return False
-        return any(ApprovalEngine._match_pattern(pattern, host, ips) for pattern in allow)
+        return ApprovalEngine._decide(rules, host, ips) == "ALLOWLISTED"
 
     # ---- requests ----
     def submit(self, *, project_id: str, requester: str, category: str, action: str,
