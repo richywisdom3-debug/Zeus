@@ -261,16 +261,36 @@ def test_off_scope_goal_never_reaches_the_network(workspace):
     service = manager(workspace, send)
     campaign = service.create("scoped", "http://lab.example.test/ok")
     service.add_goal(campaign["id"], "outside", "http://outside.example.test/nope")
+
+    # The engine now blocks on the human decision for the out-of-scope host; a
+    # refusal must fail that goal rather than execute it or hang until the budget.
+    import threading
+    def refuse():
+        deadline = time.monotonic() + 10
+        while time.monotonic() < deadline:
+            pending = [r for r in workspace["approvals"].pending()
+                       if "outside.example.test" in r.target]
+            if pending:
+                workspace["approvals"].reject(pending[0].id, "human-reviewer",
+                                              "out of scope for this engagement")
+                return
+            time.sleep(0.02)
+
+    refuser = threading.Thread(target=refuse, daemon=True)
+    refuser.start()
     final = service.run(campaign["id"])
+    refuser.join(timeout=5)
 
     assert "http://outside.example.test/nope" not in calls
     off_scope = [i for i in final["intents"] if "outside.example.test" in i["target"]][0]
     assert off_scope["status"] == "failed"
-    assert off_scope["attempts"] >= 2
     assert "scope denied" in (off_scope["error"] or "")
     assert final["status"] == "failed"
-    # Fail closed into the human queue rather than silently executing.
-    assert workspace["approvals"].pending()
+    # Fail closed into the human queue: the engine asked before running, and the
+    # refusal (not a silent execution) is what stopped it.
+    refusals = [r for r in workspace["approvals"].history(limit=20)
+                if "outside.example.test" in r.target]
+    assert refusals and refusals[0].status == "REJECTED"
 
 
 def test_denylisted_target_cannot_create_a_campaign(workspace):

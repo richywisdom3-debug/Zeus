@@ -140,6 +140,8 @@ def build_context(app: QApplication) -> tuple[AppContext, OperationController]:
     # The gate must reach the engine: a decision taken in APPROVALS resumes the
     # campaign it authorised even when no worker thread was waiting for it.
     ctx.validation.install()
+    # ...and the Findings Ledger must learn about verified results as they land.
+    ctx.validation.on_finding_recorded(lambda _finding_id: ctx.findings_changed.emit())
     controller = OperationController(db, engine, approvals, scope=ctx.scope)
     return ctx, controller
 

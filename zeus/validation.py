@@ -31,11 +31,20 @@ class ValidationService:
         if self.approvals is not None:
             self.approvals.set_on_resolved(self.on_approval_resolved)
 
+    def on_finding_recorded(self, callback) -> None:
+        """Register a listener told whenever the engine verifies a new finding."""
+        hooks = self.manager.finding_hooks
+        if callback not in hooks:
+            hooks.append(callback)
+
     def for_project(self, project_id):
         if not project_id or project_id == self.project_id:
             return self
-        return ValidationService(self.db, self.scope, project_id, engine=self.engine,
-                                 approvals=self.approvals)
+        service = ValidationService(self.db, self.scope, project_id, engine=self.engine,
+                                    approvals=self.approvals)
+        for callback in list(self.manager.finding_hooks):
+            service.on_finding_recorded(callback)
+        return service
 
     # ---- approval -> engine handoff -------------------------------------
     def on_approval_resolved(self, request) -> dict:

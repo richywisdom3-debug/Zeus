@@ -115,6 +115,9 @@ class CampaignManager:
         # scope and permissions immediately before execution, so an approved
         # campaign is still refused if the grant or allowlist changed meanwhile.
         self.engine = engine
+        # Callbacks fired when a verified finding is recorded, so the Findings
+        # Ledger refreshes itself instead of waiting for the operator to look.
+        self.finding_hooks: list = []
         self.body_limit = min(65536, max(1024, int(body_limit)))
         # A claim is a lease: another worker may only recover it once it is stale.
         self.lease_seconds = max(1, int(lease_seconds))
@@ -167,10 +170,17 @@ class CampaignManager:
                                                metadata={"url": target, "action": "observe_http"})
         graph.link_exploration(goal_node["id"], intent_node["id"], "spawns")
         if gated:
+            # ``campaign.execute`` is the capability an approval carries. The
+            # proposal is still announced under its historical name so audit
+            # consumers and policies written against ``campaign.validate`` keep
+            # working; it never grants anything on its own.
             decision = self.scope.authorise(
                 self.project_id, target, "campaign.execute", "T0",
                 requester=actor, category="campaign",
                 reason="Run the proposed passive campaign", campaign_id=cid)
+            self.db.audit(actor, "campaign.validate", {
+                "campaign_id": cid, "target": target, "requested": "campaign.execute",
+                "approval_id": decision.detail.get("approval_id") or ""})
             if decision.decision == BLOCK:
                 self._set_status(cid, "stopped", decision.reason)
                 raise PermissionError(decision.reason)
@@ -289,23 +299,32 @@ class CampaignManager:
             # never abort an execution that is otherwise healthy.
             pass
 
-    def _ensure_approval(self, cid: str, target: str) -> dict | None:
+    def _ensure_approval(self, cid: str, host: str) -> dict | None:
         """Reuse the campaign's own decision, or raise one exactly once.
 
-        Called from the worker, so a campaign that was created earlier, or whose
+        Called before a worker waits, so a campaign created earlier, or whose
         worker died before the human answered, resumes against the same request
-        instead of raising a second one.
+        instead of raising a second one. A request that was decided *against*
+        is never re-raised: the campaign stops, because a human already said no.
         """
         row = self.approval_for_campaign(cid)
         if row is not None:
             status = str(row.get("status") or "")
             if status in ("PENDING", "APPROVED"):
                 return {"id": row["id"], "status": status,
-                        "target": row.get("target") or target,
+                        "target": host,
                         "reviewer": row.get("reviewer") or "",
                         "comments": row.get("comments") or ""}
+            if status in ("REJECTED", "CANCELLED", "EXPIRED", "BLOCKED"):
+                # A reversed grant must stop the work, not quietly raise a new
+                # request it never asked for. This is the "orphaned campaign"
+                # path: parked at waiting_approval after its grant was withdrawn.
+                self._finish_intents(cid, "stopped")
+                self._set_status(cid, "stopped",
+                                 f"approval {status.lower()} for this campaign; not re-raised")
+                return None
         decision = self.scope.authorise(
-            self.project_id, target, "campaign.execute", "T0",
+            self.project_id, host, "campaign.execute", "T0",
             requester="agent:campaign", category="campaign",
             reason="Run approved passive campaign", campaign_id=cid)
         approval_id = decision.detail.get("approval_id") or ""
@@ -315,10 +334,58 @@ class CampaignManager:
             return None
         if decision.decision == PERMIT and not approval_id:
             # Allowlisted target: no human gate is involved, nothing to record.
-            return {"id": "", "status": "APPROVED", "target": target,
+            return {"id": "", "status": "APPROVED", "target": host,
                     "reviewer": "policy", "comments": decision.reason}
-        return {"id": approval_id, "status": "PENDING", "target": target,
+        return {"id": approval_id, "status": "PENDING", "target": host,
                 "reviewer": "", "comments": ""}
+
+    def _grant_for(self, cid: str, host: str, *, campaign_granted: bool) -> dict:
+        """The grant covering one host: the campaign's, or that host's own.
+
+        A human who approves the campaign's target has approved following it
+        within the session. Same-host links inherit that grant; any other host
+        needs its own decision, raised at most once per host per campaign.
+        """
+        if campaign_granted:
+            row = self.approval_for_campaign(cid)
+            return {"id": row["id"] if row else "", "status": "APPROVED",
+                    "target": host, "reviewer": "", "comments": ""}
+        row = self._approval_for_host(cid, host)
+        if row is not None:
+            status = str(row.get("status") or "")
+            if status in ("PENDING", "APPROVED", "REJECTED", "CANCELLED", "EXPIRED"):
+                return {"id": row["id"], "status": status, "target": host,
+                        "reviewer": row.get("reviewer") or "",
+                        "comments": row.get("comments") or ""}
+        decision = self.scope.authorise(
+            self.project_id, host, "observe_http", "T0", requester="agent:campaign",
+            category="campaign", reason="Bounded HTTP observation", campaign_id=cid)
+        approval_id = decision.detail.get("approval_id") or ""
+        if decision.decision == BLOCK:
+            return {"id": approval_id, "status": "BLOCKED", "target": host,
+                    "reviewer": "", "comments": decision.reason}
+        if (decision.decision == PROMPT and not approval_id
+                and not self.scope.approvals.within_allowlist(
+                    self.project_id, host, None, self.db)):
+            # A host that is out of scope and has no decision at all is a denial,
+            # not a cancel: the goal could not run, so it failed.
+            return {"id": "", "status": "REJECTED", "target": host,
+                    "reviewer": "", "comments": decision.reason}
+        if decision.decision == PERMIT and not approval_id:
+            return {"id": "", "status": "APPROVED", "target": host,
+                    "reviewer": "policy", "comments": decision.reason}
+        return {"id": approval_id, "status": "PENDING", "target": host,
+                "reviewer": "", "comments": ""}
+
+    def _approval_for_host(self, cid: str, host: str):
+        """The newest approval this campaign raised for this host, if any."""
+        rows = self.db.query(
+            "SELECT * FROM approvals WHERE campaign_id=? AND project_id=? "
+            "ORDER BY ts DESC, rowid DESC", (cid, self.project_id))
+        for row in rows:
+            if normalise_host(row.get("target") or "") == host:
+                return row
+        return None
 
     def _verify_grant(self, approval: dict, target: str) -> tuple[bool, str]:
         """Re-check a human grant against the engine's scope at execution time."""
@@ -480,9 +547,10 @@ class CampaignManager:
         budget = campaign["budget"]
         deadline = time.monotonic() + int(budget.get("seconds", 60))
         target = campaign.get("target") or campaign["params"].get("initial_target", "")
+        host = normalise_host(target)
         # This is the handoff: the campaign's own approval is reused when it
         # exists, so a decision taken in the gate always reaches the engine.
-        approval = self._ensure_approval(cid, target)
+        approval = self._ensure_approval(cid, host)
         if approval is None:
             return
         granted_target = ""
@@ -541,25 +609,58 @@ class CampaignManager:
             if intent is None:
                 self._set_status(cid, "completed")
                 return
-            # Every other URL is adjudicated on its own merits: the campaign grant
-            # is only ever valid for the one target a human approved.
-            if intent["target"] != granted_target:
-                decision = self.scope.authorise(self.project_id, intent["target"], intent["action"],
-                                                "T0", requester=worker, category="campaign",
-                                                reason="Bounded HTTP observation")
-                if decision.decision != PERMIT:
-                    self._fail_intent(intent, worker, "scope denied: " + decision.reason)
-                    refreshed = self.db.query_one("SELECT status FROM campaign_intents WHERE id=?",
-                                                  (intent["id"],))
-                    if refreshed and refreshed["status"] == "failed":
-                        # A denied action is terminal for the campaign; never fall
-                        # through to the "nothing pending -> completed" path.
-                        self._set_status(cid, "failed", intent["error"] or "scope denied")
+            # A follow-up host is adjudicated once per campaign: the first time
+            # it needs a human, it raises exactly one request and the worker
+            # waits for that answer instead of re-raising on every revision.
+            intent_host = normalise_host(intent["target"])
+            grant = self._grant_for(cid, intent_host,
+                                    campaign_granted=intent["target"] == granted_target)
+            if grant["status"] in ("REJECTED", "CANCELLED", "EXPIRED", "BLOCKED"):
+                self._fail_intent(intent, worker, "scope denied: "
+                                  f"approval {grant['status'].lower()} for {intent_host}",
+                                  retryable=False)
+                self._finish_intents(cid, "stopped")
+                self._set_status(cid, "failed",
+                                 f"{intent_host} was not approved; campaign stopped")
+                return
+            if grant["status"] == "PENDING":
+                self._set_status(cid, "waiting_approval")
+                approval_id = grant["id"]
+                while grant["status"] == "PENDING" and not stop.is_set():
+                    if time.monotonic() >= deadline:
+                        self.scope.approvals.cancel(approval_id, "agent:campaign:budget")
+                        self._finish_intents(cid, "stopped")
+                        self._set_status(cid, "stopped", "campaign budget exhausted")
                         return
-                    continue
+                    # Never spin: this loop must yield like the campaign loop does.
+                    time.sleep(0.05)
+                    current = self.scope.approvals.get(approval_id)
+                    if current is None:
+                        grant = {"id": approval_id, "status": "CANCELLED",
+                                 "target": intent_host}
+                    elif current.status != "PENDING":
+                        grant = {"id": current.id, "status": current.status,
+                                 "target": current.target or intent_host,
+                                 "reviewer": current.reviewer,
+                                 "comments": current.comments}
+                if stop.is_set():
+                    self.scope.approvals.cancel(approval_id, "agent:campaign:cancelled")
+                    self._finish_intents(cid, "stopped")
+                    self._set_status(cid, "stopped")
+                    return
+                if grant["status"] != "APPROVED":
+                    self._fail_intent(intent, worker, "scope denied: "
+                                      f"{intent_host} {grant['status'].lower()}",
+                                      retryable=False)
+                    self._finish_intents(cid, "stopped")
+                    self._set_status(cid, "failed",
+                                     grant.get("comments") or
+                                     f"{intent_host} was not approved")
+                    return
+                self._set_status(cid, "running")
             used += 1
             try:
-                result = self._execute(intent, worker, approval)
+                result = self._execute(intent, worker, grant)
                 next_steps = self.planner.follow_up(result["url"], result["content_type"],
                                                     result["body"], seen,
                                                     int(budget.get("max_steps", 4)) - used)
@@ -643,7 +744,19 @@ class CampaignManager:
         finding_id = self._capture_findings(intent, exchange, result)
         if finding_id:
             result["finding_id"] = finding_id
+            # The ledger must not stay stale while the engine is producing it.
+            self._announce_finding(finding_id)
         return result
+
+    def _announce_finding(self, finding_id: str) -> None:
+        """Tell the interface a new verified finding exists."""
+        self.db.audit("agent:campaign", "finding.available", {"id": finding_id})
+        for callback in list(getattr(self, "finding_hooks", ()) or ()):
+            try:
+                callback(finding_id)
+            except Exception:
+                # A UI callback must never abort an execution.
+                pass
 
     def _guard_intent(self, intent, approval=None) -> None:
         """Refuse the observation unless scope or a live grant still allows it.
@@ -710,8 +823,10 @@ class CampaignManager:
         return finding_id
 
 
-    def _fail_intent(self, intent, worker, error):
-        retry = intent["attempts"] < intent["max_attempts"]
+    def _fail_intent(self, intent, worker, error, *, retryable: bool = True):
+        # A denied action is terminal: retrying it would only ask the same human
+        # the same question, so a scope refusal is recorded as failed outright.
+        retry = retryable and intent["attempts"] < intent["max_attempts"]
         self.db.execute("UPDATE campaign_intents SET status=?,error=?,claimed_by='',finished=?,"
                         "updated=? WHERE id=?", ("pending" if retry else "failed", error[:1000],
                         utcnow(), utcnow(), intent["id"]))
