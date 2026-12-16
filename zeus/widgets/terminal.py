@@ -22,6 +22,16 @@ LEVELS = {
 }
 
 TAG_RE = re.compile(r"^(\[[^\]]{1,24}\])")
+BOLD_RE = re.compile(r"\*\*([^*]+?)\*\*")
+
+
+def _rich(text: str) -> str:
+    """Escape text for appendHtml while keeping line breaks and **bold**."""
+    safe = html.escape(str(text or ""))
+    safe = safe.replace("\r\n", "\n").replace("\r", "\n")
+    safe = safe.replace("\n", "<br>")
+    safe = BOLD_RE.sub(r"<b>\1</b>", safe)
+    return safe.replace("  ", "&nbsp;&nbsp;")
 
 
 class LogView(QPlainTextEdit):
@@ -80,7 +90,7 @@ class LogView(QPlainTextEdit):
             timestamp = self._timestamp
         stay = self._at_bottom()
         colour = getattr(self._theme.palette, LEVELS.get(level, "text"))
-        safe = html.escape(text).replace("  ", "&nbsp;&nbsp;")
+        safe = _rich(text)
         prefix = ""
         if timestamp:
             stamp = time.strftime("%H:%M:%S")
@@ -88,11 +98,51 @@ class LogView(QPlainTextEdit):
                       f"{stamp}&nbsp;&nbsp;</span>")
         tag = TAG_RE.match(text)
         if tag and level == "info":
-            rest = html.escape(text[tag.end():]).replace("  ", "&nbsp;&nbsp;")
+            rest = _rich(text[tag.end():])
             safe = (f'<span style="color:{self._theme.palette.primary};">'
                     f"{html.escape(tag.group(1))}</span>{rest}")
         self.appendHtml(f'<span style="color:{colour};">{prefix}{safe}</span>')
         if stay:
+            bar = self.verticalScrollBar()
+            bar.setValue(bar.maximum())
+        else:
+            self._missed += 1
+            self.overflow.emit(self._missed)
+
+    # ---- streamed replies ----
+    def begin_stream(self) -> None:
+        """Open a new reply line that stream_chunk() fills in place."""
+        self._stream_stay = self._at_bottom()
+        self._stream_active = True
+        self.appendPlainText("")
+        cursor = self.textCursor()
+        cursor.movePosition(QTextCursor.MoveOperation.End)
+        self._stream_pos = cursor.position()
+
+    def stream_chunk(self, piece: str) -> None:
+        if not getattr(self, "_stream_active", False) or not piece:
+            return
+        cursor = self.textCursor()
+        cursor.movePosition(QTextCursor.MoveOperation.End)
+        cursor.insertText(piece)
+        if getattr(self, "_stream_stay", True):
+            bar = self.verticalScrollBar()
+            bar.setValue(bar.maximum())
+
+    def finish_stream(self, text: str, level: str = "text") -> None:
+        """Rewrite the streamed line with the final, formatted answer."""
+        if not getattr(self, "_stream_active", False):
+            self.append_line(text, level)
+            return
+        self._stream_active = False
+        colour = getattr(self._theme.palette, LEVELS.get(level, "text"))
+        cursor = self.textCursor()
+        cursor.movePosition(QTextCursor.MoveOperation.End)
+        cursor.setPosition(getattr(self, "_stream_pos", 0),
+                           QTextCursor.MoveMode.KeepAnchor)
+        cursor.removeSelectedText()
+        cursor.insertHtml(f'<span style="color:{colour};">{_rich(text)}</span>')
+        if getattr(self, "_stream_stay", True):
             bar = self.verticalScrollBar()
             bar.setValue(bar.maximum())
         else:

@@ -832,6 +832,30 @@ def _cryptography_handlers(ctx: Any, manager: "AgentManager") -> dict[str, Calla
 
 # --------------------------------------------------------------------------- handlers: recon
 
+def _scope_admit(ctx: Any, target: str, action: str, tier: str = "T1") -> None:
+    """Apply the installed execution scope before a recon action touches a target."""
+    scope = getattr(ctx, "scope", None)
+    if scope is None:
+        return
+    from .security import normalise_host
+
+    host = normalise_host(target) or str(target or "").strip()
+    ips: list[str] = []
+    try:
+        ipaddress.ip_address(host)
+        ips = [host]
+    except ValueError:
+        try:
+            infos = socket.getaddrinfo(host, None, proto=socket.IPPROTO_TCP)
+        except (OSError, UnicodeError):
+            infos = []
+        ips = sorted({str(info[4][0]) for info in infos})
+    project_id = str(getattr(ctx, "project_id", "") or "")
+    scope.require(project_id, host, action, tier,
+                  reason="Reconnaissance sends packets and must stay inside the authorised scope.",
+                  category="recon", ips=ips)
+
+
 def _reconnaissance_handlers(ctx: Any, manager: "AgentManager") -> dict[str, Callable]:
     def status(params: dict[str, Any]) -> dict[str, Any]:
         engine = getattr(ctx, "engine", None)
@@ -845,6 +869,7 @@ def _reconnaissance_handlers(ctx: Any, manager: "AgentManager") -> dict[str, Cal
         engine = _ctx_service(ctx, "engine")
         if not hasattr(engine, "scan"):
             raise AgentActionError("engine.scan is unavailable")
+        _scope_admit(ctx, target, f"TCP connect scan of {target}", "T1")
         return _plain(engine.scan(target, timeout=timeout))
 
     def ports(params: dict[str, Any]) -> dict[str, Any]:
@@ -854,6 +879,7 @@ def _reconnaissance_handlers(ctx: Any, manager: "AgentManager") -> dict[str, Cal
         engine = _ctx_service(ctx, "engine")
         if not hasattr(engine, "scan_ports"):
             raise AgentActionError("engine.scan_ports is unavailable")
+        _scope_admit(ctx, host, f"TCP connect port scan of {host}", "T1")
         open_ports = engine.scan_ports(host, parsed, timeout=timeout)
         return {"host": host, "open_ports": _plain(open_ports),
                 "count": len(open_ports) if hasattr(open_ports, "__len__") else 0}

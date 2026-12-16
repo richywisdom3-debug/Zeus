@@ -15,6 +15,7 @@ import logging
 import os
 import queue
 import secrets
+import shutil
 import socket
 import sys
 import threading
@@ -368,6 +369,12 @@ class EngineService:
                         ["openssl", "s_client", "-connect", f"{target.host}:{port}",
                          "-servername", target.host, "-brief"], 30, port, service,
                         "T1595.002", "enumerate", "Check certificate and protocol facts.", 0.5))
+        # Planner tasks carry only argv/kind metadata. Attach the shared target
+        # so EngineService.execute can re-check scope at execution time instead
+        # of deriving an empty host and refusing every planned task.
+        for task in tasks:
+            task.host = target.host
+            task.target = target
         tasks.sort(key=lambda t: t.weight, reverse=True)
         return tasks
 
@@ -415,17 +422,34 @@ class EngineService:
             return self._isolator
 
     def tool_roots(self) -> list[Path]:
-        """Directories a helper process may be launched from."""
+        """Directories a helper process may be launched from.
+
+        Besides ZEUS's own payload directories, include the resolved install
+        directory of every external tool the engine declares (``TOOL_DEPS`` and
+        ``TOOL_PACKAGES``). Without this, the runtime isolator refuses nmap,
+        sqlmap, hydra and every other system tool even though the engine
+        explicitly relies on them.
+        """
+        candidates = [getattr(self.engine, "TOOLS", None),
+                      getattr(self.engine, "BASE_DIR", None),
+                      self.engine_dir / "engine", self.engine_dir / "payloads"]
+        tools = set(getattr(self.engine, "TOOL_DEPS", ()) or ())
+        tools.update((getattr(self.engine, "TOOL_PACKAGES", {}) or {}).keys())
+        for tool in sorted(tools):
+            resolved = shutil.which(str(tool))
+            if resolved:
+                candidates.append(Path(resolved).resolve().parent)
         roots = []
-        for candidate in (getattr(self.engine, "TOOLS", None),
-                          getattr(self.engine, "BASE_DIR", None),
-                          self.engine_dir / "engine", self.engine_dir / "payloads"):
-            if candidate:
-                try:
-                    roots.append(Path(candidate).resolve())
-                except OSError:
-                    continue
-        return [root for root in roots if root.exists()]
+        for candidate in candidates:
+            if not candidate:
+                continue
+            try:
+                root = Path(candidate).resolve()
+            except OSError:
+                continue
+            if root.exists() and root not in roots:
+                roots.append(root)
+        return roots
 
     def _audit_runtime(self, event: str, detail: dict) -> None:
         """Every isolated run is recorded, whether it ran or was refused."""

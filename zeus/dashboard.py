@@ -35,6 +35,7 @@ def _compact_time(stamp: str) -> str:
 
 class Dashboard(QWidget):
     open_workspace = Signal(str)
+    ai_token = Signal(int, str)
 
     def __init__(self, ctx, controller, parent: QWidget | None = None):
         super().__init__(parent)
@@ -44,6 +45,8 @@ class Dashboard(QWidget):
         self._approvals: dict[str, ApprovalBar] = {}
         self._busy = False
         self._last_sample = None
+        self._ai_request_seq = 0
+        self._ai_streaming = False
         self._build()
         self._connect()
         self._sample()
@@ -388,6 +391,7 @@ class Dashboard(QWidget):
         self.ai_send.clicked.connect(self._send_ai)
         self.ai_clear.clicked.connect(self.chat_view.clear_log)
         self.ai_refresh.clicked.connect(self._list_models)
+        self.ai_token.connect(self._on_ai_token)
         self.ai_input.submitted.connect(self._send_ai)
         self._plan_only_toggled(self.plan_only.isChecked())
 
@@ -948,22 +952,52 @@ class Dashboard(QWidget):
                 return
 
         def work():
+            if stream_enabled:
+                return self.ctx.ai.chat(
+                    messages, model, cancel=cancel,
+                    on_token=lambda piece: self.ai_token.emit(
+                        request_id, piece))
             return self.ctx.ai.chat(messages, model, cancel=cancel)
 
         def done(answer: str) -> None:
-            self.chat_view.append_line(answer.strip() or "(empty response)", "text",
-                                       timestamp=False)
+            if request_id != self._ai_request_seq:
+                return
+            self._ai_streaming = False
+            reply = answer.strip() or "(empty response)"
+            if stream_enabled:
+                self.chat_view.finish_stream(reply, "text")
+            else:
+                self.chat_view.append_line(reply, "text", timestamp=False)
             self.ctx.play("complete")
 
         def failed(message: str) -> None:
+            if request_id != self._ai_request_seq:
+                return
+            self._ai_streaming = False
             fallback = local_response(text, context)
-            self.chat_view.append_line(
-                f"[offline fallback · {message}]\n{fallback}", "warn",
-                timestamp=False)
+            notice = f"[model unavailable · {message}]\n{fallback}"
+            if stream_enabled:
+                self.chat_view.finish_stream(notice, "warn")
+            else:
+                self.chat_view.append_line(notice, "warn", timestamp=False)
             self.ctx.notify("Model unavailable; answered offline", "warn")
 
-        self.chat_view.append_line("…", "dim", timestamp=False)
+        self._ai_request_seq += 1
+        request_id = self._ai_request_seq
+        try:
+            stream_enabled = bool(self.ctx.config.get("ai.stream", True))
+        except Exception:
+            stream_enabled = True
+        self._ai_streaming = stream_enabled
+        if stream_enabled:
+            self.chat_view.begin_stream()
+        else:
+            self.chat_view.append_line("…", "dim", timestamp=False)
         run_async(self, work, done, failed, name="zeus-ai")
+
+    def _on_ai_token(self, request_id: int, piece: str) -> None:
+        if request_id == self._ai_request_seq and self._ai_streaming:
+            self.chat_view.stream_chunk(piece)
 
     def _assistant_context(self) -> str:
         from .ai_client import build_context

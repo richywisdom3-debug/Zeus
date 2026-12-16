@@ -19,10 +19,11 @@ from .cache import TTLCache, key_for
 
 DEFAULT_PROVIDER = "bitllm"
 DEFAULT_BITLLM_URL = os.getenv("BITLLM_BASE_URL", "http://127.0.0.1:7778/v1")
-DEFAULT_BITLLM_MODEL = "deepseek-v4.1-flash-1214-uncensored"
+DEFAULT_BITLLM_MODEL = "junmo-k/GLM-5.3-Flash-FP4-Local-Piecrust-Abliterated-MLX"
 DEFAULT_FREEPI_URL = os.getenv("FREEPI_BASE_URL", "https://inference.freepi.ai/v1")
 DEFAULT_FREEPI_MODEL = "deepseek-v4.1-flash-1214-uncensored"
 UNCENSORED_MODELS = [
+    "junmo-k/GLM-5.3-Flash-FP4-Local-Piecrust-Abliterated-MLX",
     "deepseek-v4.1-flash-1214-uncensored",
     "lyber/deepseek-v4.1-flash-1214-uncensored",
     "lyber/kimi-k3.1-pro-uncensored",
@@ -144,8 +145,8 @@ class AIClient:
         return ""
 
     def default_model(self) -> str:
-        role = self.config.get("ai.roles.general", "")
-        if role:
+        role = str(self.config.get("ai.roles.general", "") or "").strip()
+        if role and is_uncensored_model(role):
             return role
         if self.provider == "bitllm":
             configured = (self.config.get("ai.bitllm_model", "") or
@@ -156,15 +157,45 @@ class AIClient:
                           os.getenv("FREEPI_MODEL", "") or DEFAULT_FREEPI_MODEL)
             return configured if is_uncensored_model(configured) else DEFAULT_FREEPI_MODEL
         if self.provider == "openai":
-            return self.config.get("ai.external_model", "") or ""
-        return self.config.get("ai.ollama_model", "") or ""
+            configured = self.config.get("ai.external_model", "") or ""
+            return configured if is_uncensored_model(configured) else ""
+        configured = self.config.get("ai.ollama_model", "") or ""
+        return configured if is_uncensored_model(configured) else ""
 
     # ---- discovery ----
+    def _bitllm_live_models(self, timeout: int = 4) -> list[str]:
+        """Return the uncensored model ids the local BitLLM node has live."""
+        request = urllib.request.Request(
+            f"{self.bitllm_url}/models", method="GET",
+            headers={"Authorization": f"Bearer {self.api_key}"})
+        with urllib.request.urlopen(request, timeout=timeout) as response:
+            payload = json.loads(response.read().decode("utf-8"))
+        names: list[str] = []
+        for entry in payload.get("data", []):
+            name = entry.get("id", "")
+            if name and name not in names and is_uncensored_model(name):
+                names.append(name)
+        return names
+
     def list_models(self, timeout: int = 8) -> list[ModelInfo]:
         provider = self.provider
         if provider == "disabled":
             raise AIError("AI provider is disabled in settings")
-        if provider in ("bitllm", "freepi"):
+        if provider == "bitllm":
+            # Ask the local BitLLM node for what is live right now and keep
+            # only uncensored variants. If the node is offline, fall back to
+            # the offline-safe uncensored catalogue so the list is never empty.
+            try:
+                live = self._bitllm_live_models(timeout)
+            except (urllib.error.URLError, OSError, ValueError):
+                live = []
+            if live:
+                return sorted(
+                    (ModelInfo(name=name, provider="bitllm") for name in live),
+                    key=lambda m: (m.provider, m.name))
+            return [ModelInfo(name=name, provider="bitllm")
+                    for name in provider_models("bitllm")]
+        if provider == "freepi":
             return [ModelInfo(name=name, provider=provider)
                     for name in provider_models(provider)]
         models: list[ModelInfo] = []
@@ -204,7 +235,8 @@ class AIClient:
                 except (urllib.error.URLError, OSError, ValueError) as exc:
                     errors.append(f"external: {exc}")
         if not models:
-            raise AIError("; ".join(errors) or "no model provider reachable")
+            raise AIError("; ".join(errors) or
+                          f"{provider}: no uncensored models available")
         return sorted(models, key=lambda m: (m.provider, m.name))
 
     # ---- inference ----
@@ -227,6 +259,10 @@ class AIClient:
             raise AIError("no model selected")
         if self.provider == "disabled":
             raise AIError("AI provider is disabled in settings")
+        if not is_uncensored_model(model):
+            raise AIError(
+                f"uncensored models only: {model!r} is not an uncensored "
+                f"model for {self.provider}")
         messages = self._with_directive(messages)
         # Deterministic, non-streamed requests are safe to reuse: the same
         # prompt to the same model returns the same answer, so a repeat costs
@@ -236,8 +272,51 @@ class AIClient:
                                 round(float(temperature), 3), messages)
             return self.cache.get_or_compute(
                 cache_key,
-                lambda: self._complete(messages, model, temperature))
-        return self._complete(messages, model, temperature, on_token, cancel)
+                lambda: self._chat_with_fallback(
+                    messages, model, None, None, temperature))
+        return self._chat_with_fallback(messages, model, on_token, cancel,
+                                        temperature)
+
+    def _chat_with_fallback(self, messages: list[dict], model: str,
+                            on_token: Callable[[str], None] | None,
+                            cancel: threading.Event | None,
+                            temperature: float) -> str:
+        """Complete with ``model``; if a BitLLM peer fails before emitting
+        anything, retry on another live uncensored model."""
+        emitted = False
+
+        def emit(piece: str) -> None:
+            nonlocal emitted
+            if piece:
+                emitted = True
+            if on_token is not None:
+                on_token(piece)
+
+        callback = emit if on_token is not None else None
+        try:
+            return self._complete(messages, model, temperature, callback, cancel)
+        except AIError:
+            if (self.provider != "bitllm" or emitted or
+                    (cancel is not None and cancel.is_set())):
+                raise
+            try:
+                alternatives = [name for name in self._bitllm_live_models(timeout=4)
+                                if name != model]
+            except (urllib.error.URLError, OSError, ValueError):
+                alternatives = []
+            if (DEFAULT_BITLLM_MODEL in alternatives and
+                    DEFAULT_BITLLM_MODEL != model):
+                alternatives.remove(DEFAULT_BITLLM_MODEL)
+                alternatives.insert(0, DEFAULT_BITLLM_MODEL)
+            for alt in alternatives:
+                if cancel is not None and cancel.is_set():
+                    break
+                try:
+                    return self._complete(messages, alt, temperature,
+                                          callback, cancel)
+                except AIError:
+                    continue
+            raise
 
     def _complete(self, messages: list[dict], model: str, temperature: float,
                   on_token: Callable[[str], None] | None = None,
@@ -302,9 +381,12 @@ class AIClient:
         request = urllib.request.Request(
             f"{url}/chat/completions", data=body, method="POST",
             headers=headers)
+        # BitLLM is P2P: a queued peer can take a while, and non-streaming
+        # callers wait for the full completion, so allow a long read window.
+        timeout = 180 if provider == "bitllm" else 45
         chunks: list[str] = []
         try:
-            with urllib.request.urlopen(request, timeout=45) as response:
+            with urllib.request.urlopen(request, timeout=timeout) as response:
                 if not on_token:
                     payload = json.loads(response.read().decode("utf-8"))
                     return payload["choices"][0]["message"]["content"]

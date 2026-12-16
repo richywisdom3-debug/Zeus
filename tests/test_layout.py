@@ -42,10 +42,11 @@ def test_chamfer_path_stays_inside_the_rect(theme):
 
 def test_navigation_tables_cover_every_workspace():
     keys = [entry[0] for entry in PRIMARY + SECONDARY]
-    assert keys[0] == "ops"
+    assert keys[0] == "chat"
     assert "ops" in keys
     assert len(set(keys)) == len(keys)
-    assert {"system", "opsec", "approvals", "knowledge", "terminal"} <= set(keys)
+    assert {"chat", "system", "opsec", "approvals", "knowledge",
+            "terminal"} <= set(keys)
 
 
 def test_panel_and_stat_widgets_render(qapp, theme):

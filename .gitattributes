@@ -1,3 +1,8 @@
 # The supplied engine is stored verbatim: line endings included.
 ZEUS_v9.3.py -text
 *.jpg binary
+
+# Linux launchers and packaging scripts must stay LF even on Windows checkouts.
+*.sh text eol=lf
+zeus-cli text eol=lf
+*.desktop text eol=lf

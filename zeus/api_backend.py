@@ -21,6 +21,8 @@ Registered surface (all methods return plain dictionaries, never objects):
 ``agent.specialized``        specialized agents: list, describe, route, history
 ``agent.invoke``             run a specialized agent action (gated actions need approval)
 ``secrets.catalogue``        secret *names* and masks only
+``vpn.status``               tunnel status, route check and capability probe
+``vpn.control``              start or stop a generic OpenVPN / WireGuard tunnel
 ```
 
 Secret *values* are never returned: ``secrets.catalogue`` redacts, and reading a
@@ -33,7 +35,7 @@ from __future__ import annotations
 from typing import Any, Callable
 
 from .api_boundary import (
-    ApiClient, ApiServer, CapabilityDenied, InvalidArguments, Permission,
+    ApiClient, ApiError, ApiServer, CapabilityDenied, InvalidArguments, Permission,
     is_agent,
 )
 
@@ -60,6 +62,10 @@ PERMISSIONS = (
                ("list", "describe", "route", "history")),
     Permission("agent.invoke", "Invoke a specialized agent", ("invoke",),
                rate_limit=(120, 60.0)),
+    Permission("vpn.status", "VPN tunnel and route inspection",
+               ("status", "route", "capabilities")),
+    Permission("vpn.control", "Start or stop OpenVPN/WireGuard tunnels",
+               ("up", "down"), rate_limit=(20, 60.0), dangerous=True),
     Permission("secrets.catalogue", "Secret names and masks only", ("list",)),
 )
 
@@ -166,6 +172,13 @@ def build_backend(ctx: Any, *,
         target = _require({"target": target}, "target", str)
         if len(target) > 512:
             raise InvalidArguments("target is too long")
+        scope = getattr(ctx, "scope", None)
+        if scope is not None:
+            project_id = str(getattr(ctx, "project_id", "") or "")
+            scope.require(
+                project_id, target, f"TCP connect scan of {target}", "T1",
+                reason="Network scan sends packets and must stay inside the authorised scope.",
+                category="recon", ips=_resolve(target))
         result = ctx.engine.scan(target, timeout=float(timeout))
         return result.as_dict() if hasattr(result, "as_dict") else dict(result)
 
@@ -348,6 +361,69 @@ def build_backend(ctx: Any, *,
                                     approved=approved, raise_errors=True)
         manager.mark_run(envelope)
         return envelope
+
+    # ---- VPN (generic OpenVPN / WireGuard) ----------------------------
+    def _vpn_manager():
+        manager = getattr(ctx, "vpn", None)
+        if manager is None:
+            from .vpn import VpnManager
+            manager = VpnManager()
+            try:
+                ctx.vpn = manager
+            except Exception:
+                return manager
+        return manager
+
+    @server.expose("vpn.status", "status")
+    def vpn_status() -> dict[str, Any]:
+        return _vpn_manager().status()
+
+    @server.expose("vpn.status", "route")
+    def vpn_route(target: str) -> dict[str, Any]:
+        target = _require({"target": target}, "target", str)
+        if len(target) > 512 or not target.strip():
+            raise InvalidArguments("target must be a non-empty host or address")
+        from .vpn import VpnError
+        try:
+            return _vpn_manager().route(target)
+        except VpnError as exc:
+            raise InvalidArguments(str(exc)) from None
+
+    @server.expose("vpn.status", "capabilities")
+    def vpn_capabilities() -> dict[str, Any]:
+        return _vpn_manager().capabilities()
+
+    @server.expose("vpn.control", "up")
+    def vpn_up(config: str, auth_file: str = "", kind: str = "auto",
+               timeout: float = 25.0) -> dict[str, Any]:
+        config = _require({"config": config}, "config", str)
+        if len(config) > 1024 or not config.strip():
+            raise InvalidArguments("config must be a non-empty path")
+        if not isinstance(auth_file, str) or len(auth_file) > 1024:
+            raise InvalidArguments("auth_file must be a path string")
+        if not isinstance(kind, str) or kind not in {"auto", "openvpn", "wireguard"}:
+            raise InvalidArguments("kind must be auto, openvpn or wireguard")
+        if isinstance(timeout, bool) or not isinstance(timeout, (int, float)):
+            raise InvalidArguments("timeout must be a number")
+        from .vpn import VpnError
+        try:
+            return _vpn_manager().up(config, auth_file=auth_file or None,
+                                     kind=kind, timeout=float(timeout))
+        except VpnError as exc:
+            raise ApiError(f"vpn.up failed: {exc}") from exc
+
+    @server.expose("vpn.control", "down")
+    def vpn_down(config: str = "", interface: str = "") -> dict[str, Any]:
+        if not isinstance(config, str) or len(config) > 1024:
+            raise InvalidArguments("config must be a path string")
+        if not isinstance(interface, str) or len(interface) > 64:
+            raise InvalidArguments("interface must be a string")
+        from .vpn import VpnError
+        try:
+            return _vpn_manager().down(config=config or None,
+                                       interface=interface)
+        except VpnError as exc:
+            raise ApiError(f"vpn.down failed: {exc}") from exc
 
     # ---- secrets (never values) ---------------------------------------
     @server.expose("secrets.catalogue", "list")

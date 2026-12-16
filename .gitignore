@@ -9,3 +9,26 @@ full_test_out.txt
 smoke_out.txt
 zdeg_out.txt
 zdeg_strict.txt
+
+# Local runtime state written by the standalone engine (never commit secrets/data)
+ai_config.json
+proxy.json
+zeus_memory.db
+zeus_system.log
+artifacts/
+classified_reports/
+evolution_journal/
+payloads/
+vault/
+vpn/
+wireguard/
+wordlists/
+
+# Local editor/agent backups
+*.bak
+*.header-backup
+*.testbackup
+
+# Virtual environments
+.venv/
+venv/

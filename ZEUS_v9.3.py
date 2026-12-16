@@ -61,6 +61,7 @@ import re
 import secrets
 import shlex
 import shutil
+import signal
 import socket
 import sqlite3
 import ssl
@@ -127,6 +128,7 @@ ARTIFACTS = ROOT / "artifacts"
 JOURNAL = ROOT / "evolution_journal"
 VAULT_DIR = ROOT / "vault"
 WG_DIR = ROOT / "wireguard"
+VPN_DIR = ROOT / "vpn"
 DB = ROOT / "zeus_memory.db"
 VAULT_FILE = VAULT_DIR / "creds.enc"
 KEY_FILE = VAULT_DIR / "master.key"
@@ -161,6 +163,7 @@ def pick_wordlist() -> Path:
 def configure_paths(root: Path) -> None:
     """Rebind every path global. Call before any Store/Opsec construction."""
     global ROOT, REPORTS, PAYLOADS, WORDLISTS, ARTIFACTS, JOURNAL, VAULT_DIR, WG_DIR
+    global VPN_DIR
     global DB, VAULT_FILE, KEY_FILE, PROXY_CFG, WG_CONF, SYSTEM_LOG, AI_CFG
     global DEFAULT_USERS, DEFAULT_PASSES, DEFAULT_WORDLIST
     ROOT = root.resolve()
@@ -171,6 +174,7 @@ def configure_paths(root: Path) -> None:
     JOURNAL = ROOT / "evolution_journal"
     VAULT_DIR = ROOT / "vault"
     WG_DIR = ROOT / "wireguard"
+    VPN_DIR = ROOT / "vpn"
     DB = ROOT / "zeus_memory.db"
     VAULT_FILE = VAULT_DIR / "creds.enc"
     KEY_FILE = VAULT_DIR / "master.key"
@@ -178,7 +182,7 @@ def configure_paths(root: Path) -> None:
     AI_CFG = ROOT / "ai_config.json"
     WG_CONF = WG_DIR / "zeus.conf"
     SYSTEM_LOG = ROOT / "zeus_system.log"
-    for d in (REPORTS, PAYLOADS, WORDLISTS, ARTIFACTS, JOURNAL, VAULT_DIR, WG_DIR):
+    for d in (REPORTS, PAYLOADS, WORDLISTS, ARTIFACTS, JOURNAL, VAULT_DIR, WG_DIR, VPN_DIR):
         d.mkdir(parents=True, exist_ok=True)
     try:
         os.chmod(VAULT_DIR, 0o700)
@@ -305,7 +309,8 @@ DEFAULT_PASSES = WORDLISTS / "passes.txt"
 
 TOOL_DEPS = ["nmap", "hydra", "sqlmap", "whois", "dig", "smbclient", "redis-cli",
              "msfvenom", "curl", "nc", "enum4linux", "openssl", "nikto", "whatweb",
-             "gobuster", "ldapsearch", "proxychains4", "tor", "wg", "wg-quick", "socat"]
+             "gobuster", "ldapsearch", "proxychains4", "tor", "openvpn", "ip",
+             "wg", "wg-quick", "socat"]
 
 # Kali/Debian package that provides each tool (for --toolcheck and --install-deps).
 TOOL_PACKAGES = {
@@ -315,6 +320,7 @@ TOOL_PACKAGES = {
     "nc": "netcat-traditional", "enum4linux": "enum4linux", "openssl": "openssl",
     "nikto": "nikto", "whatweb": "whatweb", "gobuster": "gobuster",
     "ldapsearch": "ldap-utils", "proxychains4": "proxychains4", "tor": "tor",
+    "openvpn": "openvpn", "ip": "iproute2",
     "wg": "wireguard-tools", "wg-quick": "wireguard-tools", "socat": "socat",
 }
 KALI_EXTRA_PACKAGES = ["openssh-client", "python3", "python3-tk", "python3-cryptography",
@@ -861,6 +867,417 @@ class WireGuard:
 
 
 # ============================================================================
+# GENERIC TUNNELS (OpenVPN .ovpn / WireGuard .conf)
+# ============================================================================
+class VPNTunnel:
+    """Start/stop/inspect a supplied OpenVPN or WireGuard profile.
+
+    Hack The Box uses a standard OpenVPN profile, so any authorised .ovpn
+    (with optional --vpn-auth user/pass file) works without provider-specific
+    code. Tunnels need root/CAP_NET_ADMIN and /dev/net/tun; passwordless
+    sudo -n is used when not running as root.
+    """
+
+    TUN_PREFIXES = ("tun", "tap", "wg")
+    IFACE_RE = re.compile(r"\bdev\s+(\S+)")
+    SRC_RE = re.compile(r"\bsrc\s+(\S+)")
+    VIA_RE = re.compile(r"\bvia\s+(\S+)")
+    OVPN_IFACE_RE = re.compile(r"TUN/TAP device (\S+) opened")
+
+    def _root(self) -> Path:
+        return VPN_DIR
+
+    def _state_path(self) -> Path:
+        return self._root() / "state.json"
+
+    def _read_state(self) -> dict:
+        try:
+            data = json.loads(self._state_path().read_text(encoding="utf-8"))
+            return data if isinstance(data, dict) else {}
+        except (OSError, ValueError):
+            return {}
+
+    def _write_state(self, state: dict) -> None:
+        self._root().mkdir(parents=True, exist_ok=True)
+        tmp = self._state_path().with_suffix(".tmp")
+        atomic_write(tmp, json.dumps(state, indent=2), mode=0o600)
+        tmp.replace(self._state_path())
+
+    def _clear_state(self) -> None:
+        try:
+            self._state_path().unlink()
+        except OSError:
+            return
+
+    def _log_event(self, event: str, detail: dict) -> None:
+        try:
+            self._root().mkdir(parents=True, exist_ok=True)
+            with open(self._root() / "vpn.log", "a", encoding="utf-8") as fh:
+                fh.write(json.dumps({"ts": now_iso(), "event": event,
+                                     "detail": detail}, default=str) + "\n")
+        except OSError:
+            return
+
+    def tools(self) -> dict:
+        return {"openvpn": shutil.which("openvpn") or "",
+                "wg": shutil.which("wg") or "",
+                "wg_quick": shutil.which("wg-quick") or "",
+                "ip": shutil.which("ip") or "",
+                "tun": Path("/dev/net/tun").exists()}
+
+    def capabilities(self) -> dict:
+        tools = self.tools()
+        privileged = is_root()
+        privilege = "root" if privileged else "unprivileged"
+        if not privileged and os.name == "posix" and have("sudo"):
+            probe = subprocess.run(["sudo", "-n", "true"], stdout=subprocess.DEVNULL,
+                                   stderr=subprocess.DEVNULL, timeout=5)
+            if probe.returncode == 0:
+                privileged, privilege = True, "sudo -n"
+        return {"ok": True, "os": os.name, "tools": tools,
+                "privileged": privileged, "privilege": privilege,
+                "can_create_tunnel": bool(os.name == "posix" and tools["tun"] and
+                                          (tools["openvpn"] or tools["wg_quick"]) and
+                                          privileged)}
+
+    def _privilege_prefix(self) -> tuple[list[str], str]:
+        if os.name != "posix":
+            raise RuntimeError("VPN tunnels require Linux/Kali (openvpn/wg-quick + /dev/net/tun)")
+        if is_root():
+            return [], "root"
+        if have("sudo"):
+            probe = subprocess.run(["sudo", "-n", "true"], stdout=subprocess.DEVNULL,
+                                   stderr=subprocess.DEVNULL, timeout=5)
+            if probe.returncode == 0:
+                return ["sudo", "-n"], "sudo -n"
+        raise RuntimeError("creating a tunnel needs root or CAP_NET_ADMIN; run with sudo")
+
+    @staticmethod
+    def _pid_alive(pid: int) -> bool:
+        if pid <= 0:
+            return False
+        try:
+            os.kill(pid, 0)
+            return True
+        except OSError:
+            return False
+
+    def _run(self, argv: list[str], timeout: float = 15.0,
+             cwd: Path | None = None) -> dict:
+        try:
+            proc = subprocess.run(argv, cwd=str(cwd) if cwd else None,
+                                  capture_output=True, text=True, timeout=timeout)
+        except FileNotFoundError:
+            return {"ok": False, "stdout": "", "stderr": f"{argv[0]}: not installed"}
+        except subprocess.TimeoutExpired as exc:
+            return {"ok": False, "stdout": exc.stdout or "",
+                    "stderr": exc.stderr or f"{argv[0]} timed out"}
+        except OSError as exc:
+            return {"ok": False, "stdout": "", "stderr": str(exc)}
+        return {"ok": proc.returncode == 0, "stdout": proc.stdout or "",
+                "stderr": proc.stderr or ""}
+
+    def interfaces(self) -> list[dict]:
+        ip = shutil.which("ip")
+        if not ip:
+            return []
+        out = self._run([ip, "-4", "-o", "addr", "show"], timeout=5)
+        items = []
+        if not out["ok"]:
+            return items
+        for line in out["stdout"].splitlines():
+            parts = line.split()
+            if len(parts) < 4:
+                continue
+            name = parts[1].rstrip(":")
+            address = ""
+            for idx, token in enumerate(parts):
+                if token == "inet" and idx + 1 < len(parts):
+                    address = parts[idx + 1].split("/")[0]
+                    break
+            items.append({"interface": name, "address": address,
+                          "kind": "tunnel" if name.startswith(self.TUN_PREFIXES)
+                          else "physical"})
+        return items
+
+    def _resolve(self, target: str) -> str:
+        host = target.strip().strip("[]").split("/")[0].split(":")[0]
+        if not host:
+            raise RuntimeError("a target host or address is required")
+        try:
+            ipaddress.ip_address(host)
+            return host
+        except ValueError:
+            pass
+        try:
+            infos = socket.getaddrinfo(host, None, socket.AF_INET, socket.SOCK_DGRAM)
+        except OSError as exc:
+            raise RuntimeError(f"cannot resolve {host!r}: {exc}") from exc
+        if not infos:
+            raise RuntimeError(f"no IPv4 address for {host!r}")
+        return infos[0][4][0]
+
+    def route(self, target: str) -> dict:
+        try:
+            address = self._resolve(target)
+        except RuntimeError as exc:
+            return {"ok": False, "target": target, "error": str(exc)}
+        ip = shutil.which("ip")
+        if not ip:
+            return {"ok": False, "target": target, "address": address,
+                    "error": "`ip` (iproute2) is not installed"}
+        res = self._run([ip, "-4", "route", "get", address], timeout=5)
+        raw = (res["stdout"] or res["stderr"]).strip()
+        if not res["ok"]:
+            return {"ok": False, "target": target, "address": address,
+                    "error": raw or "route lookup failed"}
+        dev = self.IFACE_RE.search(raw)
+        src = self.SRC_RE.search(raw)
+        via = self.VIA_RE.search(raw)
+        iface = dev.group(1) if dev else ""
+        result = {"ok": bool(iface), "target": target, "address": address,
+                  "interface": iface, "source": src.group(1) if src else "",
+                  "gateway": via.group(1) if via else "",
+                  "tunneled": bool(iface and iface.startswith(self.TUN_PREFIXES)),
+                  "raw": raw}
+        self._log_event("route", {"target": target, "interface": iface})
+        return result
+
+    def status(self) -> dict:
+        state = self._read_state()
+        interfaces = self.interfaces()
+        tunnel_ifaces = [x for x in interfaces if x["kind"] == "tunnel"]
+        if state.get("kind") == "wireguard":
+            iface = state.get("interface", "")
+            running = bool(iface and iface in {x["interface"] for x in interfaces})
+        else:
+            running = bool(int(state.get("pid") or 0) and
+                           self._pid_alive(int(state.get("pid") or 0)))
+        logfile = Path(state.get("log", "")) if state.get("log") else None
+        tail = []
+        if logfile and logfile.exists():
+            try:
+                tail = logfile.read_text(encoding="utf-8", errors="replace").splitlines()[-25:]
+            except OSError:
+                tail = []
+        result = {"ok": True, "running": running,
+                  "kind": state.get("kind", "") if running else "",
+                  "interface": state.get("interface", "") if running else "",
+                  "pid": int(state.get("pid") or 0) if running else 0,
+                  "config": state.get("config", "") if running else "",
+                  "started_at": state.get("started_at", "") if running else "",
+                  "interfaces": interfaces, "tunnels": tunnel_ifaces,
+                  "tools": self.tools(), "log_tail": tail}
+        if not running and state:
+            result["stale"] = {"config": state.get("config", ""),
+                               "last_interface": state.get("interface", "")}
+        self._log_event("status", {"running": running})
+        return result
+
+    @staticmethod
+    def _detect_kind(config: Path) -> str:
+        try:
+            text = config.read_text(encoding="utf-8", errors="replace")
+        except OSError:
+            return "openvpn"
+        return "wireguard" if re.search(r"^\s*\[Interface\]\s*$", text, re.M) \
+            else "openvpn"
+
+    def up(self, config: str | Path, auth_file: str | Path | None = None,
+           kind: str = "auto", timeout: float = 25.0) -> dict:
+        cfg = Path(config).expanduser()
+        if not cfg.is_file():
+            return {"ok": False, "error": f"VPN config not found: {cfg}"}
+        kind = (kind or "auto").lower()
+        if kind == "auto":
+            kind = self._detect_kind(cfg)
+        if kind not in {"openvpn", "wireguard"}:
+            return {"ok": False, "error": "kind must be auto, openvpn or wireguard"}
+        auth = Path(auth_file).expanduser() if auth_file else None
+        if auth is not None and not auth.is_file():
+            return {"ok": False, "error": f"authentication file not found: {auth}"}
+        current = self._read_state()
+        if current:
+            cur_iface = current.get("interface", "")
+            wg_up = (current.get("kind") == "wireguard" and cur_iface and
+                     cur_iface in {x["interface"] for x in self.interfaces()})
+            if self._pid_alive(int(current.get("pid") or 0)) or wg_up:
+                return {"ok": True, "already_running": True, **self.status()}
+        if kind == "wireguard":
+            return self._up_wireguard(cfg, timeout)
+        return self._up_openvpn(cfg, auth, timeout)
+
+    def _up_openvpn(self, cfg: Path, auth: Path | None, timeout: float) -> dict:
+        tools = self.tools()
+        if os.name != "posix":
+            return {"ok": False, "error": "OpenVPN tunnel management requires Linux/Kali"}
+        if not tools["openvpn"]:
+            return {"ok": False, "error": "openvpn is not installed"}
+        if not tools["tun"]:
+            return {"ok": False, "error": "/dev/net/tun is unavailable"}
+        try:
+            prefix, privilege = self._privilege_prefix()
+        except RuntimeError as exc:
+            return {"ok": False, "error": str(exc)}
+        self._root().mkdir(parents=True, exist_ok=True)
+        logfile = self._root() / "openvpn.log"
+        pidfile = self._root() / "openvpn.pid"
+        if pidfile.exists():
+            try:
+                pidfile.unlink()
+            except OSError as exc:
+                return {"ok": False, "error": f"cannot remove stale pidfile: {exc}"}
+        offset = logfile.stat().st_size if logfile.exists() else 0
+        argv = [*prefix, tools["openvpn"], "--config", str(cfg.resolve())]
+        if auth is not None:
+            argv.extend(["--auth-user-pass", str(auth.resolve())])
+        argv.extend(["--writepid", str(pidfile), "--log-append", str(logfile),
+                     "--daemon", "zeus-vpn"])
+        started = self._run(argv, timeout=20, cwd=cfg.parent)
+        if not started["ok"]:
+            detail = (started["stderr"] or started["stdout"]).strip()
+            self._log_event("up", {"kind": "openvpn", "ok": False, "error": detail})
+            return {"ok": False, "error": f"openvpn failed to start: {detail}"}
+        deadline = time.monotonic() + timeout
+        pid, iface, error = 0, "", ""
+        while time.monotonic() < deadline:
+            if pidfile.exists():
+                try:
+                    pid = int(pidfile.read_text(encoding="utf-8").strip())
+                except (OSError, ValueError):
+                    pid = 0
+            try:
+                raw = logfile.read_bytes()
+            except OSError:
+                raw = b""
+            text = raw[offset:].decode("utf-8", "replace")
+            match = self.OVPN_IFACE_RE.search(text)
+            if match:
+                iface = match.group(1)
+            if "Initialization Sequence Completed" in text:
+                break
+            if "AUTH_FAILED" in text:
+                error = "authentication failed (check username/password)"
+                break
+            if re.search(r"Exiting due to fatal error|Options error", text):
+                error = "openvpn reported a fatal error"
+                break
+            if pid and not self._pid_alive(pid):
+                time.sleep(0.2)
+                try:
+                    raw = logfile.read_bytes()
+                except OSError:
+                    raw = b""
+                if "Initialization Sequence Completed" not in raw[offset:].decode("utf-8", "replace"):
+                    error = "openvpn exited before establishing the tunnel"
+                    break
+            time.sleep(0.1)
+        else:
+            error = f"timed out after {timeout:.1f}s waiting for the tunnel"
+        if error:
+            if pid and self._pid_alive(pid):
+                try:
+                    os.kill(pid, signal.SIGTERM)
+                except OSError:
+                    return {"ok": False, "error": error}
+            tail = []
+            try:
+                tail = logfile.read_text(encoding="utf-8", errors="replace").splitlines()[-5:]
+            except OSError:
+                tail = []
+            self._log_event("up", {"kind": "openvpn", "ok": False, "error": error})
+            return {"ok": False, "error": error, "log_tail": tail}
+        state = {"kind": "openvpn", "config": str(cfg.resolve()), "interface": iface,
+                 "pid": pid, "log": str(logfile), "started_at": now_iso(),
+                 "privilege": privilege,
+                 "auth_file": str(auth.resolve()) if auth else ""}
+        self._write_state(state)
+        self._log_event("up", {"kind": "openvpn", "interface": iface, "ok": True})
+        return {"ok": True, "already_running": False, **self.status()}
+
+    def _up_wireguard(self, cfg: Path, timeout: float) -> dict:
+        tools = self.tools()
+        if os.name != "posix":
+            return {"ok": False, "error": "WireGuard tunnel management requires Linux/Kali"}
+        if not tools["wg_quick"]:
+            return {"ok": False, "error": "wg-quick is not installed (wireguard-tools)"}
+        if not tools["tun"]:
+            return {"ok": False, "error": "/dev/net/tun is unavailable"}
+        try:
+            prefix, privilege = self._privilege_prefix()
+        except RuntimeError as exc:
+            return {"ok": False, "error": str(exc)}
+        iface = cfg.stem.split(".")[0]
+        res = self._run([*prefix, tools["wg_quick"], "up", str(cfg.resolve())],
+                        timeout=timeout)
+        if not res["ok"]:
+            detail = (res["stderr"] or res["stdout"]).strip()
+            self._log_event("up", {"kind": "wireguard", "ok": False, "error": detail})
+            return {"ok": False, "error": f"wg-quick up failed: {detail}"}
+        self._write_state({"kind": "wireguard", "config": str(cfg.resolve()),
+                           "interface": iface, "pid": 0, "log": "",
+                           "started_at": now_iso(), "privilege": privilege})
+        self._log_event("up", {"kind": "wireguard", "interface": iface, "ok": True})
+        status = self.status()
+        status["running"] = True
+        return {"ok": True, "already_running": False, **status}
+
+    def down(self) -> dict:
+        state = self._read_state()
+        if not state:
+            return {"ok": True, "running": False, "stopped": False,
+                    "message": "no tunnel is recorded as running"}
+        if state.get("kind") == "wireguard":
+            return self._down_wireguard(state)
+        pid = int(state.get("pid") or 0)
+        iface = state.get("interface", "")
+        alive = self._pid_alive(pid)
+        if alive:
+            try:
+                os.kill(pid, signal.SIGTERM)
+            except OSError:
+                alive = False
+            for _ in range(50):
+                if not self._pid_alive(pid):
+                    break
+                time.sleep(0.1)
+            if self._pid_alive(pid):
+                try:
+                    os.kill(pid, signal.SIGKILL)
+                except OSError:
+                    pass
+        try:
+            (self._root() / "openvpn.pid").unlink()
+        except OSError:
+            pass
+        self._clear_state()
+        gone = not iface or iface not in {x["interface"] for x in self.interfaces()}
+        self._log_event("down", {"kind": "openvpn", "pid": pid, "stopped": alive})
+        return {"ok": True, "stopped": alive, "interface_gone": gone,
+                "running": False, **self.status()}
+
+    def _down_wireguard(self, state: dict) -> dict:
+        tools = self.tools()
+        if not tools["wg_quick"]:
+            return {"ok": False, "error": "wg-quick is not installed"}
+        try:
+            prefix, _ = self._privilege_prefix()
+        except RuntimeError as exc:
+            return {"ok": False, "error": str(exc)}
+        cfg = state.get("config", "")
+        iface = state.get("interface", "")
+        argv = ([*prefix, tools["wg_quick"], "down", cfg] if cfg and Path(cfg).is_file()
+                else [*prefix, tools["wg_quick"], "down", iface])
+        res = self._run(argv, timeout=20)
+        self._clear_state()
+        self._log_event("down", {"kind": "wireguard", "stopped": res["ok"]})
+        if not res["ok"]:
+            detail = (res["stderr"] or res["stdout"]).strip()
+            return {"ok": False, "error": detail, "running": False, **self.status()}
+        return {"ok": True, "stopped": True, "running": False, **self.status()}
+
+
+# ============================================================================
 # IDENTITY
 # ============================================================================
 class IdentityScrub:
@@ -1175,6 +1592,18 @@ class Opsec:
                 log.error("pool init: %s", e)
         self.health = HealthMonitor(self.pool, self.bus) if self.pool else None
         self.wg = WireGuard()
+        self.vpn = VPNTunnel()
+
+    def vpn_config(self) -> Path | None:
+        env = os.getenv("ZEUS_VPN_CONFIG", "").strip()
+        if env:
+            return Path(env).expanduser()
+        for name in ("zeus.ovpn", "htb.ovpn", "zeus.conf"):
+            candidate = VPN_DIR / name
+            if candidate.exists():
+                return candidate
+        matches = sorted(list(VPN_DIR.glob("*.ovpn")) + list(VPN_DIR.glob("*.conf")))
+        return matches[0] if matches else None
 
     def check(self) -> tuple[bool, str]:
         if self.mode == "tor":
@@ -3910,6 +4339,12 @@ def selftest() -> int:
                        for c in OfflineMind().decide("hack 10.0.0.5"))))
         checks.append(("remote wrap", RemoteKali("kali@10.0.0.1").wrap(["nmap", "-sV", "x"])[0]
                        == "ssh"))
+        vt = VPNTunnel()
+        checks.append(("vpn capabilities", isinstance(vt.capabilities().get("tools"), dict)))
+        vcfg = ROOT / "sample.ovpn"
+        vcfg.write_text("client\nremote 10.10.14.1 1194\n", encoding="utf-8")
+        checks.append(("vpn kind detect", vt._detect_kind(vcfg) == "openvpn"))
+        vcfg.unlink(missing_ok=True)
 
         st.db.close()
         for suffix in ("", "-wal", "-shm"):
@@ -4130,7 +4565,9 @@ class ZeusApp(tk.Tk):
         for label, fn in [("LEAK CHECK", self.leak_check), ("NEW IDENTITY", self.new_identity),
                           ("ROTATE MAC", self.rotate_mac), ("CERT PROBE", self.cert_probe),
                           ("WG STATUS", self.wg_status), ("WG UP", self.wg_up),
-                          ("WG DOWN", self.wg_down), ("POOL", self.pool_summary)]:
+                          ("WG DOWN", self.wg_down), ("VPN STATUS", self.vpn_status),
+                          ("VPN UP", self.vpn_up), ("VPN DOWN", self.vpn_down),
+                          ("POOL", self.pool_summary)]:
             ttk.Button(row2, text=label, command=fn).pack(side="left", padx=2)
         self.opsec_view = scrolledtext.ScrolledText(of, bg="#0f1317", fg="#7fd6ff", wrap="word")
         self.opsec_view.pack(fill="both", expand=True, pady=6)
@@ -4536,6 +4973,32 @@ class ZeusApp(tk.Tk):
         ok, msg = self.opsec.wg.down()
         self._append(self.opsec_view, f"[wg down] {'ok' if msg else msg}\n")
 
+    def vpn_status(self) -> None:
+        try:
+            res = self.opsec.vpn.status()
+            self._append(self.opsec_view, "[vpn]\n" + json.dumps(res, indent=2) + "\n")
+        except Exception as e:
+            self._append(self.opsec_view, f"[vpn] {e}\n")
+
+    def vpn_up(self) -> None:
+        cfg = self.opsec.vpn_config()
+        if cfg is None:
+            self._append(self.opsec_view,
+                         "[vpn] place an .ovpn/.conf in vpn/ or set ZEUS_VPN_CONFIG\n")
+            return
+
+        def job():
+            auth = os.getenv("ZEUS_VPN_AUTH", "").strip() or None
+            res = self.opsec.vpn.up(cfg, auth)
+            self._append(self.opsec_view, "[vpn up]\n" + json.dumps(res, indent=2) + "\n")
+        threading.Thread(target=job, daemon=True).start()
+
+    def vpn_down(self) -> None:
+        def job():
+            res = self.opsec.vpn.down()
+            self._append(self.opsec_view, "[vpn down]\n" + json.dumps(res, indent=2) + "\n")
+        threading.Thread(target=job, daemon=True).start()
+
     def pool_summary(self) -> None:
         if not self.opsec.pool:
             self._append(self.opsec_view, "[pool] vault locked or crypto unavailable\n")
@@ -4755,6 +5218,13 @@ def main() -> int:
     p.add_argument("--rotate-mac", action="store_true")
     p.add_argument("--listener-test", action="store_true")
     p.add_argument("--wg", choices=["up", "down", "status", "addr"])
+    p.add_argument("--vpn", choices=["up", "down", "status", "route", "capabilities"])
+    p.add_argument("--vpn-config", default="",
+                   help="OpenVPN .ovpn or WireGuard .conf (or pass as target with --vpn up)")
+    p.add_argument("--vpn-auth", default="",
+                   help="username/password file for OpenVPN --auth-user-pass")
+    p.add_argument("--vpn-kind", choices=["auto", "openvpn", "wireguard"], default="auto")
+    p.add_argument("--vpn-target", default="", help="host/IP for --vpn route")
     p.add_argument("--ui", action="store_true")
     args = p.parse_args()
 
@@ -4834,6 +5304,29 @@ def main() -> int:
     if args.leak_check:
         print(json.dumps(LeakGuard(Opsec(args.opsec, args.region)).check(), indent=2))
         return 0
+
+    if args.vpn:
+        vt = VPNTunnel()
+        if args.vpn == "up":
+            cfg_path = args.vpn_config or (args.target[0] if args.target else "")
+            if not cfg_path:
+                print(json.dumps({"ok": False, "error": "supply --vpn-config PATH or a positional profile"}))
+                return 2
+            res = vt.up(cfg_path, args.vpn_auth or None, args.vpn_kind)
+        elif args.vpn == "status":
+            res = vt.status()
+        elif args.vpn == "capabilities":
+            res = vt.capabilities()
+        elif args.vpn == "route":
+            target = args.vpn_target or (args.target[0] if args.target else "")
+            if not target:
+                print(json.dumps({"ok": False, "error": "supply --vpn-target HOST or a positional target"}))
+                return 2
+            res = vt.route(target)
+        else:
+            res = vt.down()
+        print(json.dumps(res, indent=2, default=str))
+        return 0 if res.get("ok") else 1
 
     if args.new_identity or args.rotate_mac or args.pool or args.wg:
         op = Opsec(args.opsec, args.region)

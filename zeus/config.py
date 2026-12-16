@@ -62,7 +62,7 @@ DEFAULT_CONFIG: dict[str, Any] = {
     "ai": {
         "provider": "bitllm",
         "bitllm_url": os.getenv("BITLLM_BASE_URL", "http://127.0.0.1:7778/v1"),
-        "bitllm_model": "deepseek-v4.1-flash-1214-uncensored",
+        "bitllm_model": "junmo-k/GLM-5.3-Flash-FP4-Local-Piecrust-Abliterated-MLX",
         "freepi_url": os.getenv("FREEPI_BASE_URL", "https://inference.freepi.ai/v1"),
         "freepi_model": "deepseek-v4.1-flash-1214-uncensored",
         "ollama_url": "http://127.0.0.1:11434",

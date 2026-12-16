@@ -4,17 +4,17 @@
       "name": "port_scan",
       "unit": "s",
       "ports": 800,
-      "baseline": 1.765180499998678,
-      "optimized": 0.6007243000058224,
-      "speedup": 2.938420336885938
+      "baseline": 1.8028741999878548,
+      "optimized": 1.0523899999971036,
+      "speedup": 1.7131236518712802
     },
     {
       "name": "normalize",
       "unit": "s",
       "calls": 200,
-      "baseline": 0.04574320000392618,
-      "optimized": 0.00073079999856418,
-      "speedup": 62.59332251477685
+      "baseline": 0.2277880999899935,
+      "optimized": 0.004428099986398593,
+      "speedup": 51.44149876689106
     },
     {
       "name": "assistant_context",
@@ -22,16 +22,16 @@
       "baseline": 9855,
       "optimized": 7426,
       "reduction": 0.2464738711314054,
-      "baseline_build_s": 6.160000339150429e-05,
-      "optimized_build_s": 0.012437299999874085
+      "baseline_build_s": 0.0002662000188138336,
+      "optimized_build_s": 0.06941080000251532
     },
     {
       "name": "task_scheduler",
       "unit": "s",
       "tasks": 24,
-      "baseline": 1.2087545999966096,
-      "optimized": 0.2329096000030404,
-      "speedup": 5.189801536651261,
+      "baseline": 1.2112786000070628,
+      "optimized": 0.25355349999153987,
+      "speedup": 4.777211121311591,
       "stats": {
         "queued": 0,
         "running": 0,
@@ -91,5 +91,5 @@
       }
     }
   ],
-  "timestamp": "2026-12-12T10:54:07"
+  "timestamp": "2026-12-15T22:48:10"
 }

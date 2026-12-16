@@ -7,9 +7,10 @@ from types import SimpleNamespace
 import pytest
 
 from zeus.ai_client import (
-    AIError, AIClient, DEFAULT_BITLLM_MODEL, DEFAULT_PROVIDER, PROVIDERS,
-    SYSTEM_PROMPT, UNCENSORED_MODELS, ZEUS_UNCENSORED_DIRECTIVE,
-    is_uncensored_model, local_response, provider_models,
+    AIError, AIClient, DEFAULT_BITLLM_MODEL, DEFAULT_FREEPI_MODEL,
+    DEFAULT_PROVIDER, PROVIDERS, SYSTEM_PROMPT, UNCENSORED_MODELS,
+    ZEUS_UNCENSORED_DIRECTIVE, is_uncensored_model, local_response,
+    provider_models,
 )
 
 
@@ -57,8 +58,9 @@ def test_bitllm_is_default_and_catalogue_is_uncensored_only(workspace, monkeypat
     assert not is_uncensored_model("gpt-4o")
     assert not is_uncensored_model("llama3:8b")
     bitllm_models = provider_models("bitllm")
-    assert bitllm_models == [m for m in UNCENSORED_MODELS if "uncensored" in m]
-    assert provider_models("freepi") == [DEFAULT_BITLLM_MODEL]
+    assert bitllm_models == [m for m in UNCENSORED_MODELS if is_uncensored_model(m)]
+    assert bitllm_models[0] == DEFAULT_BITLLM_MODEL
+    assert provider_models("freepi") == [DEFAULT_FREEPI_MODEL]
     assert provider_models("ollama") == []
 
     monkeypatch.delenv("BITLLM_API_KEY", raising=False)
@@ -66,6 +68,9 @@ def test_bitllm_is_default_and_catalogue_is_uncensored_only(workspace, monkeypat
     client = AIClient(config)
     assert client.provider == "bitllm"
     assert client.default_model() == DEFAULT_BITLLM_MODEL
+    # Offline node: list_models must fall back to the static uncensored catalogue.
+    monkeypatch.setattr(AIClient, "_bitllm_live_models",
+                        lambda self, timeout=4: [])
     catalogue = client.list_models()
     assert [model.name for model in catalogue] == bitllm_models
     assert all(model.provider == "bitllm" for model in catalogue)
@@ -215,7 +220,7 @@ def test_settings_defaults_to_bitllm_uncensored_only(workspace, qapp, theme):
     freepi_items = [dialog.freepi_model.itemText(i)
                     for i in range(dialog.freepi_model.count())]
     assert all(is_uncensored_model(item) for item in freepi_items)
-    assert dialog.freepi_model.currentText() == DEFAULT_BITLLM_MODEL
+    assert dialog.freepi_model.currentText() == DEFAULT_FREEPI_MODEL
 
     index = dialog.provider.findData("freepi")
     assert index >= 0

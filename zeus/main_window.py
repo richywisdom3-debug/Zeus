@@ -16,7 +16,7 @@ from .telemetry import human_bytes
 from .theme import NAV_HEIGHT, SPACE, Theme
 from .widgets.dialogs import ask, show_details
 from .widgets.header import AppHeader
-from .widgets.nav import NavRail, PRIMARY, SECONDARY
+from .widgets.nav import DEFAULT_KEY, NavRail, PRIMARY, SECONDARY
 from .widgets.projects import ProjectDialog
 from .widgets.settings import SettingsDialog
 from .widgets.statusbar import StatusBar
@@ -45,8 +45,8 @@ class MainWindow(QMainWindow):
         self._last_metrics: dict = {}
 
         self.setWindowTitle("ZEUS — Autonomous Offensive Orchestrator")
-        self.setMinimumSize(1180, 760)
-        self.resize(1560, 940)
+        self.setMinimumSize(960, 620)
+        self._fit_to_screen()
 
         central = QWidget(self)
         central.setObjectName("Root")
@@ -58,17 +58,15 @@ class MainWindow(QMainWindow):
         self.header = AppHeader(self.theme, central)
         layout.addWidget(self.header)
 
-        rail_host = QWidget(central)
-        rail_host.setFixedHeight(NAV_HEIGHT)
-        rail_layout = QHBoxLayout(rail_host)
-        rail_layout.setContentsMargins(SPACE["md"], 0, SPACE["md"], 0)
-        rail_layout.setSpacing(0)
-        self.nav = NavRail(self.theme, rail_host)
-        rail_layout.addWidget(self.nav)
-        layout.addWidget(rail_host)
-
-        self.stack = QStackedWidget(central)
-        layout.addWidget(self.stack, 1)
+        body = QWidget(central)
+        body_layout = QHBoxLayout(body)
+        body_layout.setContentsMargins(0, 0, 0, 0)
+        body_layout.setSpacing(0)
+        self.nav = NavRail(self.theme, body)
+        body_layout.addWidget(self.nav)
+        self.stack = QStackedWidget(body)
+        body_layout.addWidget(self.stack, 1)
+        layout.addWidget(body, 1)
 
         self.status = StatusBar(self.theme, central)
         layout.addWidget(self.status)
@@ -101,10 +99,24 @@ class MainWindow(QMainWindow):
         self._sample_timer.start(SAMPLE_MS)
 
         self._shortcuts()
-        self.show_workspace("ops")
+        self.show_workspace(DEFAULT_KEY)
         self._smoke_ready = True
         self._on_project_changed(self.ctx.project())
         self._sample()
+
+    # ------------------------------------------------------------------ geometry
+    def _fit_to_screen(self) -> None:
+        """Open as large as the screen actually allows, never larger."""
+        screen = QApplication.primaryScreen()
+        if screen is None:
+            self.resize(1280, 800)
+            return
+        available = screen.availableGeometry()
+        width = max(960, min(1680, available.width()))
+        height = max(620, min(1050, available.height()))
+        self.resize(width, height)
+        self.move(available.center().x() - width // 2,
+                  available.center().y() - height // 2)
 
     # ------------------------------------------------------------------ setup
     def _bind_controller(self) -> None:

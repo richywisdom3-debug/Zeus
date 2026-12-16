@@ -25,6 +25,10 @@ VERBS = {
     "payloads <lhost> <lport>": "preview the payload catalogue (no files written)",
     "stage <lhost> <lport>": "tier-3 write of staged payloads to the data directory",
     "leak": "tier-1 egress and DNS leak test",
+    "vpn status": "tunnel status, interfaces and recent OpenVPN log",
+    "vpn route <host>": "show which interface a target address routes through",
+    "vpn up <config> [auth]": "tier-4 start OpenVPN .ovpn or WireGuard .conf",
+    "vpn down": "tier-4 stop the recorded tunnel",
     "clear": "clear this console",
 }
 
@@ -227,7 +231,103 @@ class TerminalWorkspace(Workspace):
                   work=self.ctx.engine.leak_check,
                   on_done=self._leak_done, on_error=self._fail)
             return
+        if verb == "vpn":
+            self._vpn_dispatch(args)
+            return
         self.log.append_line(f"unknown verb {verb!r} — type `help`", "warn")
+
+    def _vpn_dispatch(self, args: list[str]) -> None:
+        from ..widgets.tasks import run_async
+
+        manager = getattr(self.ctx, "vpn", None)
+        if manager is None:
+            self._fail("VPN manager is unavailable")
+            return
+        sub = (args[0].lower() if args else "status")
+        if sub == "status":
+            self._busy = True
+            run_async(self, manager.status, self._vpn_status_done,
+                      self._fail, name="zeus-vpn-status")
+            return
+        if sub in ("capabilities", "caps", "cap"):
+            self._busy = True
+            run_async(self, manager.capabilities, self._vpn_status_done,
+                      self._fail, name="zeus-vpn-caps")
+            return
+        if sub == "route":
+            if len(args) < 2:
+                self._usage("vpn route <host>")
+                return
+            self._busy = True
+            run_async(self, lambda: manager.route(args[1]),
+                      self._vpn_status_done, self._fail, name="zeus-vpn-route")
+            return
+        if sub == "up":
+            if len(args) < 2:
+                self._usage("vpn up <config> [auth_file]")
+                return
+            config = args[1]
+            auth = args[2] if len(args) > 2 else None
+            self._busy = True
+            gated(self.ctx, self,
+                  action=f"Start VPN tunnel from {config}",
+                  tier="T4", target=config, category="network",
+                  reason="Starting a tunnel changes host routes and exposes a "
+                         "new network interface for this engagement.",
+                  evidence=f"config={config} auth={'yes' if auth else 'no'}",
+                  work=lambda: manager.up(config, auth_file=auth),
+                  on_done=self._vpn_done, on_error=self._fail)
+            return
+        if sub == "down":
+            self._busy = True
+            gated(self.ctx, self,
+                  action="Stop the active VPN tunnel", tier="T4",
+                  target="local:vpn", category="network",
+                  reason="Stopping a tunnel removes host routes and can drop "
+                         "active target connectivity.",
+                  evidence=f"config={self.ctx.project().get('name', '')}",
+                  work=manager.down,
+                  on_done=self._vpn_done, on_error=self._fail)
+            return
+        self._usage("vpn status | vpn route <host> | vpn up <config> [auth] | vpn down")
+
+    def _vpn_status_done(self, result: dict) -> None:
+        self._busy = False
+        if not isinstance(result, dict):
+            self.log.append_line(str(result), "dim", timestamp=False)
+            return
+        if result.get("ok") is False:
+            self.log.append_line(f"error: {result.get('error', 'VPN request failed')}",
+                                 "danger", timestamp=False)
+            return
+        for key in ("running", "kind", "interface", "pid", "config", "privileged",
+                    "privilege", "can_create_tunnel", "target", "address",
+                    "tunneled", "source", "gateway", "raw", "error"):
+            if key not in result:
+                continue
+            value = result[key]
+            if value in ("", None):
+                continue
+            tone = "ok" if key == "running" and value else (
+                "warn" if key == "error" else "dim")
+            self.log.append_line(f"  {key:<18}{value}", tone, timestamp=False)
+        for iface in result.get("tunnels", []) or []:
+            self.log.append_line(
+                f"  tunnel             {iface.get('interface', '')} "
+                f"{iface.get('address', '')}", "ok", timestamp=False)
+        tools = result.get("tools")
+        if isinstance(tools, dict):
+            self.log.append_line(
+                "  tools              " + ", ".join(
+                    f"{name}={'yes' if value is True or (isinstance(value, str) and value) else 'no'}"
+                    for name, value in tools.items()), "dim", timestamp=False)
+        for line in (result.get("log_tail") or [])[-5:]:
+            self.log.append_line(f"  log                {line}", "dim", timestamp=False)
+
+    def _vpn_done(self, result: dict) -> None:
+        self._vpn_status_done(result)
+        if isinstance(result, dict) and result.get("ok"):
+            self.notify("VPN tunnel updated", "ok")
 
     # ---- verb implementations ----
     def _scoped(self, *, action: str, tier: str, target: str, reason: str,

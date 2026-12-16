@@ -56,7 +56,7 @@ Version: $VERSION
 Section: net
 Priority: optional
 Architecture: $ARCH
-Depends: python3 (>= 3.11), python3-pyside6.qtcore, python3-pyside6.qtgui, python3-pyside6.qtwidgets, python3-psutil, python3-reportlab, python3-cryptography
+Depends: python3 (>= 3.11), python3-pyside6.qtcore, python3-pyside6.qtgui, python3-pyside6.qtwidgets, python3-psutil, python3-reportlab, python3-cryptography, openvpn, wireguard-tools, iproute2
 Recommends: python3-pyqtgraph
 Maintainer: ZEUS <zeus@localhost>
 Installed-Size: $INSTALLED_SIZE

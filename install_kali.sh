@@ -14,7 +14,7 @@ if [ "${1:-}" != "--no-deps" ] && command -v apt-get >/dev/null 2>&1; then
   "$SUDO" apt-get install -y --no-install-recommends \
     nmap hydra sqlmap whois dnsutils smbclient redis-tools metasploit-framework \
     curl netcat-traditional enum4linux nikto whatweb gobuster ldap-utils \
-    proxychains4 tor wireguard-tools socat openssh-client \
+    proxychains4 tor openvpn wireguard-tools iproute2 socat openssh-client \
     python3 python3-tk python3-cryptography seclists wordlists
 fi
 

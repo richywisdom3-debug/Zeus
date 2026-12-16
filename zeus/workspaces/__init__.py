@@ -6,6 +6,7 @@ from PySide6.QtWidgets import QWidget
 from .analyst import AnalystWorkspace
 from .approvals import ApprovalsWorkspace
 from .assess import AssessWorkspace
+from .assistant import AssistantWorkspace
 from .base import Page, Workspace
 from .crypto_ws import CryptographyWorkspace
 from .defense import DefenseWorkspace
@@ -24,6 +25,7 @@ from .terminal_ws import TerminalWorkspace
 # nav key -> workspace class. The OPS key is served by the dashboard, which is
 # built directly by MainWindow because it merges live telemetry and engine state.
 WORKSPACES: dict[str, type[Workspace]] = {
+    "chat": AssistantWorkspace,
     "analyst": AnalystWorkspace,
     "payloads": PayloadsWorkspace,
     "evolution": EvolutionWorkspace,

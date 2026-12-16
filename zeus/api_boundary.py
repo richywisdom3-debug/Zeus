@@ -80,7 +80,7 @@ DEFAULT_ROLES = {
         "engine.scan", "engine.scope", "crypto.analyse", "crypto.pqc",
         "gating.pending", "gating.history", "gating.review", "report.build",
         "system.status", "self_protection.audit", "agent.status",
-        "agent.specialized", "agent.invoke",
+        "agent.specialized", "agent.invoke", "vpn.status", "vpn.control",
         # Names and masks only; no capability exposes a secret value.
         "secrets.catalogue",
     }),

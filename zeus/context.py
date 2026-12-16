@@ -46,6 +46,7 @@ class AppContext(QObject):
         self._bootstrap_intelligence()
         self.specialized = self._bootstrap_specialized()
         self.specialized_agents = self.specialized
+        self.vpn = self._bootstrap_vpn()
         self.scope = self._bootstrap_scope()
         self.api = self._bootstrap_api()
 
@@ -120,6 +121,15 @@ class AppContext(QObject):
         except Exception as exc:  # pragma: no cover - surfaced in the UI
             self.specialized_error = f"{type(exc).__name__}: {exc}"
             return None
+
+    def _bootstrap_vpn(self):
+        """Generic OpenVPN/WireGuard tunnel manager (no provider-specific code)."""
+        from .vpn import VpnManager
+
+        root = Path(self.config.root) / "vpn"
+        audit = lambda event, detail: self.db.audit(  # noqa: E731
+            self.operator(), event, detail)
+        return VpnManager(root, audit=audit)
 
     def _bootstrap_scope(self):
         """Fail-closed execution guard, installed on the engine service.

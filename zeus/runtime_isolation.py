@@ -36,6 +36,7 @@ import threading
 import time
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
+from functools import lru_cache
 from pathlib import Path
 from typing import Any, Callable, Iterable, Sequence
 
@@ -129,6 +130,55 @@ class IsolatedRun:
         return text
 
 
+@lru_cache(maxsize=1)
+def _bwrap_executable() -> str | None:
+    """Probe that bubblewrap can actually create a namespace on this host."""
+    if not POSIX:
+        return None
+    executable = shutil.which("bwrap")
+    if not executable:
+        return None
+    try:
+        probe = subprocess.run(
+            [executable, "--ro-bind", "/", "/", "--dev", "/dev",
+             "--proc", "/proc", "--unshare-pid", "--die-with-parent", "true"],
+            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=3)
+    except (OSError, subprocess.SubprocessError):
+        return None
+    return executable if probe.returncode == 0 else None
+
+
+@lru_cache(maxsize=1)
+def _unshare_prefix() -> tuple[str, ...] | None:
+    """Return a working ``unshare`` prefix for a private network namespace.
+
+    Availability is probed rather than assumed: unprivileged users often cannot
+    call plain ``unshare -n`` while ``unshare -Urn`` succeeds. The result is
+    cached because the probe launches a short-lived process.
+    """
+    if not POSIX:
+        return None
+    executable = shutil.which("unshare")
+    if not executable:
+        return None
+    # Prefer a user+network namespace: it works both as root and after the
+    # optional privilege drop to nobody, whereas plain ``unshare -n`` needs
+    # CAP_SYS_ADMIN in the current user namespace.
+    candidates: list[tuple[str, ...]] = [
+        (executable, "-Urn", "--"), (executable, "-rn", "--"),
+        (executable, "-n", "--")]
+    for prefix in candidates:
+        try:
+            probe = subprocess.run(
+                [*prefix, "true"], stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL, timeout=3)
+        except (OSError, subprocess.SubprocessError):
+            continue
+        if probe.returncode == 0:
+            return prefix
+    return None
+
+
 def platform_capabilities() -> dict[str, Any]:
     """What this host can enforce, so the UI never overstates isolation."""
     available: dict[str, Any] = {"posix_rlimits": False, "privilege_drop": False,
@@ -143,8 +193,8 @@ def platform_capabilities() -> dict[str, Any]:
         except Exception:  # pragma: no cover - unusual POSIX
             pass
         available["privilege_drop"] = hasattr(os, "geteuid") and os.geteuid() == 0
-        available["network_isolation"] = shutil.which("unshare") is not None
-        available["filesystem_jail"] = shutil.which("bwrap") is not None
+        available["network_isolation"] = _unshare_prefix() is not None
+        available["filesystem_jail"] = _bwrap_executable() is not None
     if WINDOWS:
         available["job_objects"] = job_objects_working()
     return available
@@ -294,19 +344,72 @@ class RuntimeIsolator:
         except OSError as exc:
             self._discard(workdir)
             raise PolicyDenied(f"cannot seed the workdir: {exc}") from exc
-        preexec = self._preexec(limits, applied, unavailable) if POSIX else None
+        # Private network namespace: actually wrap the child when requested,
+        # instead of merely advertising that unshare exists.
+        launch_argv = list(argv)
+        bwrap = _bwrap_executable()
+        if bwrap:
+            launch_argv = [
+                bwrap, "--ro-bind", "/", "/", "--dev", "/dev", "--proc", "/proc",
+                "--tmpfs", "/tmp", "--bind", str(workdir), str(workdir),
+                "--chdir", str(workdir), "--unshare-pid", "--die-with-parent",
+                "--", *launch_argv]
+            applied.append("bubblewrap filesystem jail (read-only root, private "
+                           "tmpfs, pid namespace)")
+        if limits.deny_network:
+            prefix = _unshare_prefix()
+            if prefix:
+                launch_argv = [*prefix, *launch_argv]
+            else:
+                unavailable.append("network isolation")
+        # Root + drop_privileges: hand the seeded workdir to the unprivileged
+        # uid before the child starts, otherwise it cannot write inside it.
+        if POSIX and limits.drop_privileges and hasattr(os, "geteuid") and \
+                os.geteuid() == 0:
+            try:
+                for path in [workdir, *workdir.iterdir()]:
+                    os.chown(path, 65534, 65534)
+            except OSError:
+                pass
+        status_r = status_w = None
+        if POSIX:
+            status_r, status_w = os.pipe()
+        preexec = self._preexec(limits, status_w) if POSIX else None
         try:
             process = subprocess.Popen(
-                list(argv), cwd=str(workdir), env=env, shell=False,
+                launch_argv, cwd=str(workdir), env=env, shell=False,
                 stdin=subprocess.PIPE if input_bytes else subprocess.DEVNULL,
                 stdout=subprocess.PIPE, stderr=subprocess.PIPE,
                 preexec_fn=preexec, start_new_session=POSIX,
+                pass_fds=(status_w,) if status_w is not None else (),
                 creationflags=(subprocess.CREATE_NEW_PROCESS_GROUP if WINDOWS else 0))
         except OSError as exc:
+            if status_w is not None:
+                os.close(status_w)
+            if status_r is not None:
+                os.close(status_r)
             self._discard(workdir)
             self._record("runtime.failed", actor, list(argv), purpose,
                          {"error": str(exc)})
             raise IsolationError(f"cannot start {argv[0]!r}: {exc}") from exc
+        if status_r is not None and status_w is not None:
+            os.close(status_w)
+            chunks: list[bytes] = []
+            try:
+                while True:
+                    chunk = os.read(status_r, 4096)
+                    if not chunk:
+                        break
+                    chunks.append(chunk)
+            except OSError:
+                pass
+            finally:
+                os.close(status_r)
+            for line in b"".join(chunks).decode("utf-8", "replace").splitlines():
+                if line.startswith("applied:"):
+                    applied.append(line[len("applied:"):])
+                elif line.startswith("unavailable:"):
+                    unavailable.append(line[len("unavailable:"):])
         handle = None
         with self._lock:
             self._active.add(process)
@@ -316,14 +419,9 @@ class RuntimeIsolator:
                 applied.append("job object (kill-on-close, memory and process caps)")
             else:  # pragma: no cover - hard-sandboxed CI
                 unavailable.append("job object")
-        if limits.deny_network:
-            if POSIX and shutil.which("unshare"):
-                applied.append("network namespace available (per-command opt-in)")
-            else:
-                unavailable.append("network isolation")
-        if POSIX and shutil.which("bwrap"):
-            applied.append("bwrap filesystem jail available")
-        else:
+        if limits.deny_network and _unshare_prefix():
+            applied.append("network namespace (unshare)")
+        if not bwrap:
             unavailable.append("filesystem jail")
         readers = [threading.Thread(target=self._pump,
                                     args=(process.stdout, "stdout",
@@ -441,19 +539,28 @@ class RuntimeIsolator:
         except subprocess.TimeoutExpired:  # pragma: no cover
             process.kill()
 
-    def _preexec(self, limits: Limits, applied: list[str],
-                 unavailable: list[str]):
+    def _preexec(self, limits: Limits, status_fd: int | None = None):
+        def report(kind: str, text: str) -> None:
+            if status_fd is None:
+                return
+            try:
+                os.write(status_fd, f"{kind}:{text}\n".encode("utf-8"))
+            except OSError:
+                pass
+
         def apply() -> None:  # pragma: no cover - runs in the child
             try:
                 import resource
             except Exception:
-                unavailable.append("posix rlimits")
+                report("unavailable", "posix rlimits")
                 return
+            failed: list[str] = []
+
             def setr(which, value) -> None:
                 try:
                     resource.setrlimit(which, (value, value))
                 except (ValueError, OSError):
-                    unavailable.append(f"rlimit {which}")
+                    failed.append(f"rlimit {which}")
 
             setr(resource.RLIMIT_CPU, limits.cpu_seconds)
             setr(resource.RLIMIT_AS, limits.memory_mb * 1024 * 1024)
@@ -462,13 +569,25 @@ class RuntimeIsolator:
             setr(resource.RLIMIT_CORE, 0)
             # The session/setsid is created by Popen(start_new_session=True); the
             # child must not call setsid again or the group kill loses the tree.
-            applied.append("posix rlimits (cpu, address space, file size, nproc, core)")
+            if not failed:
+                report("applied",
+                       "posix rlimits (cpu, address space, file size, nproc, core)")
+            for item in failed:
+                report("unavailable", item)
             if limits.drop_privileges and os.geteuid() == 0:
                 nobody = 65534
-                os.setgroups([])
-                os.setgid(nobody)
-                os.setuid(nobody)
-                applied.append("unprivileged uid 65534")
+                try:
+                    os.setgroups([])
+                    os.setgid(nobody)
+                    os.setuid(nobody)
+                    report("applied", "unprivileged uid 65534")
+                except OSError:
+                    report("unavailable", "privilege drop")
+            if status_fd is not None:
+                try:
+                    os.close(status_fd)
+                except OSError:
+                    pass
         return apply
 
     def _attach_job(self, process: subprocess.Popen, limits: Limits):
