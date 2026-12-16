@@ -23,6 +23,7 @@ done
 
 SUDO=""
 if [ "$(id -u)" -ne 0 ]; then SUDO="sudo"; fi
+PYTHON_OR_PYTHON3="${ZEUS_PYTHON:-python3}"
 
 if [ "$DEPS" -eq 1 ] && command -v apt-get >/dev/null 2>&1; then
   "$SUDO" apt-get update
@@ -82,6 +83,15 @@ fi
 
 if command -v update-desktop-database >/dev/null 2>&1; then
   update-desktop-database "$DESK" >/dev/null 2>&1 || true
+fi
+
+# Arm the approved command shell for THIS machine only (a data setting in
+# ~/.local/share/zeus/config.json, never a code default). Every command still
+# needs one human approval; use --no-operator-shell to leave it off.
+if [ "${1:-}" != "--no-operator-shell" ]; then
+  PYTHONPATH="$HERE" "$PYTHON_OR_PYTHON3" -m zeus --enable-operator-shell >/dev/null 2>&1 \
+    && echo "[zeus] operator shell: ENABLED for this machine (one approval per command)" \
+    || echo "[zeus] operator shell: left off (enable later: zeus --enable-operator-shell)"
 fi
 
 echo "[zeus] launchers:  $BIN/zeus (cockpit)   $BIN/zeus-cli (engine)"

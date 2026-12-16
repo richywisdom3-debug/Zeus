@@ -64,6 +64,10 @@ def _parse(argv: list[str]) -> tuple[argparse.Namespace, list[str]]:
                         help="explicitly permit non-loopback plaintext HTTP")
     parser.add_argument("--settings", action="store_true",
                         help="open the settings dialog after startup")
+    parser.add_argument("--enable-operator-shell", action="store_true",
+                        help="switch the approved local command shell ON for this machine and exit")
+    parser.add_argument("--disable-operator-shell", action="store_true",
+                        help="switch the approved local command shell OFF for this machine and exit")
     args, rest = parser.parse_known_args(argv)
     return args, rest
 
@@ -181,6 +185,17 @@ def main(argv: list[str] | None = None) -> int:
                             f"{type(exc).__name__}: {exc}\n\n"
                             f"Logs: {data_dir() / 'zeus-app.log'}")
         return 1
+
+    # One-machine switch for the approved command shell (Tier B). It is a data
+    # setting, never a code default: every other machine stays closed.
+    if args.enable_operator_shell or args.disable_operator_shell:
+        from .operator_shell import CONFIG_KEY
+        state = bool(args.enable_operator_shell)
+        ctx.config.set(CONFIG_KEY, state)
+        print(f"operator shell {'ENABLED' if state else 'DISABLED'} "
+              f"({CONFIG_KEY}={state}) for {data_dir()}", flush=True)
+        shutdown(ctx)
+        return 0
 
     if args.serve:
         return _serve(ctx, args)
