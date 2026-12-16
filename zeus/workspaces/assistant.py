@@ -444,7 +444,7 @@ class AssistantWorkspace(QWidget):
             self._busy = False
             self.send_button.setEnabled(True)
             return
-        self.view.append_line(f"OPENED Â· {result.get('label', app)} "
+        self.view.append_line(f"OPENED · {result.get('label', app)} "
                               f"(pid {result.get('pid', '?')})", "accent", timestamp=False)
         self.ctx.play("submit")
         self._busy = False
@@ -573,7 +573,7 @@ class AssistantWorkspace(QWidget):
             self._last_target = proposal["target"]
             added = self._ensure_scope(proposal["target"])
             if added:
-                self.view.append_line(f"Scope updated Â· {added} allowlisted for this "
+                self.view.append_line(f"Scope updated · {added} allowlisted for this "
                                       f"engagement (you approved it above).", "dim",
                                       timestamp=False)
             message = controller.plan(self.ctx.project_id, proposal["target"])
@@ -616,7 +616,7 @@ class AssistantWorkspace(QWidget):
             # one thing the operator needs to supply.
             self.view.append_line(
                 "Which host? Give me the address (https://host/ or host:port) and I "
-                "will plan it, allowlist it and run it â€” no forms to fill in.",
+                "will plan it, allowlist it and run it — no forms to fill in.",
                 "warn", timestamp=False)
             self._busy = False
             self.send_button.setEnabled(True)
@@ -626,7 +626,7 @@ class AssistantWorkspace(QWidget):
         if routed:
             agent = str(routed.get("agent") or routed.get("key") or routed.get("name") or "?")
             why = str(routed.get("reason") or routed.get("matched") or routed.get("task") or "")
-            self.view.append_line(f"ROUTED Â· {agent}" + (f" Â· {why}" if why else ""),
+            self.view.append_line(f"ROUTED · {agent}" + (f" · {why}" if why else ""),
                                   "dim", timestamp=False)
 
         context = self._assistant_context()

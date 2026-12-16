@@ -192,6 +192,11 @@ class Config:
         valid_classes = {"UNLISTED", "ALLOWLISTED"}
         classes = [c for c in classes if c in valid_classes] if isinstance(classes, list) else ["UNLISTED"]
         sec["auto_approve_classifications"] = classes or ["UNLISTED"]
+        # Fail closed: a truthy non-boolean (e.g. the string "false") must not
+        # switch the approved command shell on. Only a literal boolean is kept.
+        if "operator_shell" in sec and not isinstance(sec["operator_shell"], bool):
+            issues.append("invalid operator_shell flag; reset to False")
+            sec["operator_shell"] = False
 
         ui = self.data.setdefault("ui", {})
         if not _HEX.match(str(ui.get("accent", ""))):
@@ -213,17 +218,15 @@ class Config:
 
         app = self.data.setdefault("app", {})
         app["reduced_motion"] = bool(app.get("reduced_motion", False))
-        try:
-            app["version"] = "9.3.0"
-        except Exception:
-            pass
+        app["version"] = DEFAULT_CONFIG["app"]["version"]
 
         ai = self.data.setdefault("ai", {})
         if ai.get("provider") not in {"bitllm", "freepi", "ollama", "openai", "disabled"}:
             issues.append("invalid AI provider; reset to bitllm")
             ai["provider"] = "bitllm"
         if not str(ai.get("bitllm_model", "") or "").strip():
-            ai["bitllm_model"] = "deepseek-v4.1-flash-1214-uncensored"
+            from .ai_client import DEFAULT_BITLLM_MODEL
+            ai["bitllm_model"] = DEFAULT_BITLLM_MODEL
         if ai.get("personality") not in {"ZEUS", "JARVIS", "NEUTRAL"}:
             ai["personality"] = "ZEUS"
         timeout = self.data.setdefault("network", {}).get("request_timeout", 20)

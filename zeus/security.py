@@ -42,9 +42,18 @@ def _is_agent(actor: str) -> bool:
 
 
 def normalise_host(value: str) -> str:
-    value = (value or "").strip().lower()
-    if "://" in value:
-        value = value.split("://", 1)[1]
+    raw = (value or "").strip()
+    if "://" in raw:
+        # Parse full URLs properly: userinfo (``allowed@evil``) must never be
+        # mistaken for the host that will actually be contacted.
+        from urllib.parse import urlsplit
+        try:
+            parsed = urlsplit(raw)
+            host = parsed.hostname or ""
+        except ValueError:
+            return ""
+        return host.strip().lower().rstrip(".")
+    value = raw.lower()
     value = value.split("/", 1)[0]
     if value.startswith("["):
         value = value[1:value.find("]")] if "]" in value else value[1:]

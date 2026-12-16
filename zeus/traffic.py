@@ -28,9 +28,43 @@ from datetime import datetime, timedelta, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any, Iterable
-from urllib.parse import urlsplit
+from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
 
 DEFAULT_REDACT = ("authorization", "cookie", "set-cookie")
+_SENSITIVE_QUERY = re.compile(
+    r"(token|secret|passw|pwd|api[_-]?key|apikey|auth|cookie|session|sig|signature|^key$)",
+    re.I)
+
+
+def _safe_stored_url(url: str) -> str:
+    """Strip URL userinfo and redact sensitive query values before storage."""
+    raw = str(url or "")
+    if "://" not in raw:
+        return raw
+    try:
+        parsed = urlsplit(raw)
+    except ValueError:
+        return raw
+    netloc = parsed.netloc
+    changed = False
+    if "@" in netloc:
+        netloc = netloc.rsplit("@", 1)[1]
+        changed = True
+    query = parsed.query
+    if query:
+        pairs = parse_qsl(query, keep_blank_values=True)
+        redacted = []
+        for key, value in pairs:
+            if _SENSITIVE_QUERY.search(key):
+                redacted.append((key, "[REDACTED]"))
+                changed = True
+            else:
+                redacted.append((key, value))
+        if changed:
+            query = urlencode(redacted)
+    if not changed:
+        return raw
+    return urlunsplit((parsed.scheme, netloc, parsed.path, query, parsed.fragment))
 SNIPPET_LIMIT = 200
 
 _ISO = "%Y-%m-%dT%H:%M:%S"
@@ -317,7 +351,8 @@ class TrafficStore:
             started = _iso(started_dt)
         if not finished:
             finished = _iso()
-        parsed = urlsplit(url if "://" in url else f"http://{url}")
+        safe_url = _safe_stored_url(url)
+        parsed = urlsplit(safe_url if "://" in safe_url else f"http://{safe_url}")
         scheme = (parsed.scheme or "http").lower()
         host = (parsed.hostname or "").lower()
         try:
@@ -331,7 +366,7 @@ class TrafficStore:
         method = str(method or "GET").upper()
         table = {
             "id": exchange_id, "project_id": pid, "campaign_id": campaign_id or "",
-            "intent_id": intent_id or "", "method": method, "url": url,
+            "intent_id": intent_id or "", "method": method, "url": safe_url,
             "scheme": scheme, "host": host, "port": port, "path": path,
             "status": int(status or 0),
             "request_headers": json.dumps(req_headers, sort_keys=True),
@@ -354,7 +389,7 @@ class TrafficStore:
         row = self.get(exchange_id)
         if audit:
             self.db.audit("traffic", "traffic.captured", {
-                "id": exchange_id, "method": method, "url": url, "status": int(status or 0),
+                "id": exchange_id, "method": method, "url": safe_url, "status": int(status or 0),
                 "project_id": pid, "campaign_id": campaign_id or "",
                 "intent_id": intent_id or "", "source": source,
                 "redacted": bool(red1 or red2), "error": error or "",
@@ -429,8 +464,13 @@ class TrafficStore:
 
     def delete(self, exchange_id: str) -> bool:
         with self.db.transaction() as conn:
-            cur = conn.execute("DELETE FROM traffic_exchanges WHERE id=?", (exchange_id,))
-            conn.execute("DELETE FROM evidence_links WHERE exchange_id=?", (exchange_id,))
+            if self.project_id:
+                cur = conn.execute("DELETE FROM traffic_exchanges WHERE id=? AND project_id=?",
+                                   (exchange_id, self.project_id))
+            else:
+                cur = conn.execute("DELETE FROM traffic_exchanges WHERE id=?", (exchange_id,))
+            if cur.rowcount:
+                conn.execute("DELETE FROM evidence_links WHERE exchange_id=?", (exchange_id,))
         return bool(cur.rowcount)
 
     # ---- evidence links ----
@@ -444,7 +484,15 @@ class TrafficStore:
             raise KeyError(f"finding not found: {finding_id}")
         if not exchange:
             raise KeyError(f"exchange not found: {exchange_id}")
-        pid = project_id or finding.get("project_id") or exchange.get("project_id") or ""
+        f_pid = str(finding.get("project_id") or "")
+        e_pid = str(exchange.get("project_id") or "")
+        if f_pid and e_pid and f_pid != e_pid:
+            raise ValueError("finding and exchange belong to different projects")
+        pid = project_id or self.project_id or f_pid or e_pid
+        if self.project_id and pid != self.project_id:
+            raise ValueError("evidence link crosses project boundary")
+        if (f_pid and pid and f_pid != pid) or (e_pid and pid and e_pid != pid):
+            raise ValueError("evidence link crosses project boundary")
         if excerpt is None:
             excerpt = ""
         if not excerpt:
@@ -491,20 +539,29 @@ class TrafficStore:
         return bool(cur.rowcount)
 
     def evidence_for_finding(self, finding_id: str, limit: int = 200) -> list[dict]:
-        rows = self.db.query(
-            "SELECT l.id AS link_id, l.project_id, l.finding_id, l.exchange_id, "
-            "l.excerpt, l.relation, l.created AS linked, t.* "
-            "FROM evidence_links l JOIN traffic_exchanges t ON t.id=l.exchange_id "
-            "WHERE l.finding_id=? ORDER BY l.created LIMIT ?",
-            (finding_id, int(limit)))
+        sql = ("SELECT l.id AS link_id, l.project_id, l.finding_id, l.exchange_id, "
+               "l.excerpt, l.relation, l.created AS linked, t.* "
+               "FROM evidence_links l JOIN traffic_exchanges t ON t.id=l.exchange_id "
+               "WHERE l.finding_id=?")
+        params: list[Any] = [finding_id]
+        if self.project_id:
+            sql += " AND l.project_id=?"
+            params.append(self.project_id)
+        sql += " ORDER BY l.created LIMIT ?"
+        params.append(int(limit))
+        rows = self.db.query(sql, params)
         return [self._row(r) for r in rows]
 
     def findings_for_exchange(self, exchange_id: str) -> list[dict]:
-        return self.db.query(
-            "SELECT l.finding_id, l.excerpt, l.relation, l.created AS linked, "
-            "f.title, f.severity, f.asset, f.project_id AS finding_project_id "
-            "FROM evidence_links l JOIN findings f ON f.id=l.finding_id "
-            "WHERE l.exchange_id=? ORDER BY l.created", (exchange_id,))
+        sql = ("SELECT l.finding_id, l.excerpt, l.relation, l.created AS linked, "
+               "f.title, f.severity, f.asset, f.project_id AS finding_project_id "
+               "FROM evidence_links l JOIN findings f ON f.id=l.finding_id "
+               "WHERE l.exchange_id=?")
+        params: list[Any] = [exchange_id]
+        if self.project_id:
+            sql += " AND l.project_id=?"
+            params.append(self.project_id)
+        return self.db.query(sql + " ORDER BY l.created", params)
 
     # ---- export ----
     def export(self, *, project_id: str | None = None, campaign_id: str | None = None,
@@ -723,7 +780,10 @@ class TrafficRecorder:
             return
         host = target
         if "://" in target:
-            host = urlsplit(target).hostname or ""
+            try:
+                host = urlsplit(target).hostname or ""
+            except ValueError:
+                host = ""
         elif target.startswith("[") and "]" in target:
             host = target[1:target.find("]")]
         elif target.count(":") == 1 and target.rsplit(":", 1)[1].isdigit():
@@ -731,6 +791,9 @@ class TrafficRecorder:
         host = (host or "").strip("[]")
         if not host:
             raise TrafficScopeError(target, "missing target host")
+        if self.scope is None and self.approvals is None:
+            # Fail closed: never allow traffic just because no scope policy was wired.
+            raise TrafficScopeError(host, "scope policy is not configured for this recorder")
         if self.scope is not None:
             try:
                 self.scope.guard(self.project_id, host)

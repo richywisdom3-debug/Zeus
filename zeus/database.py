@@ -308,16 +308,17 @@ class Database:
             self.conn.executescript(SCHEMA)
             row = self.conn.execute("SELECT value FROM meta WHERE key='schema_version'").fetchone()
             current = int(row["value"]) if row else 0
+            needs_stamp = current < SCHEMA_VERSION
             if current < 1:
-                self.conn.execute(
-                    "INSERT OR REPLACE INTO meta(key,value) VALUES('schema_version',?)",
-                    (str(SCHEMA_VERSION),))
+                current = 1
             if current < 2:
                 self._migrate_v2()
+                current = 2
             if current < 3:
                 self._migrate_v3()
                 current = 3
-            if current < SCHEMA_VERSION:
+            if needs_stamp or current < SCHEMA_VERSION:
+                # Record the version only after every migration has succeeded.
                 self.conn.execute(
                     "INSERT OR REPLACE INTO meta(key,value) VALUES('schema_version',?)",
                     (str(SCHEMA_VERSION),))
@@ -474,6 +475,11 @@ class Database:
                 " VALUES(?,?,?,?,?,?,?,?)",
                 (project_id, value.strip(), kind, label, lat, lon, "registered", utcnow()))
             self.conn.commit()
+            if cur.rowcount == 0:
+                row = self.conn.execute(
+                    "SELECT id FROM assets WHERE project_id=? AND value=? ORDER BY id LIMIT 1",
+                    (project_id, value.strip())).fetchone()
+                return int(row["id"]) if row else 0
             return int(cur.lastrowid or 0)
 
     def assets(self, project_id: str | None = None) -> list[dict]:

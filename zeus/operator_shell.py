@@ -60,7 +60,8 @@ class OperatorShell:
         if self.config is None:
             return False
         try:
-            return bool(self.config.get(CONFIG_KEY, False))
+            # Strict identity check: only a real boolean True enables the shell.
+            return self.config.get(CONFIG_KEY, False) is True
         except Exception:
             return False
 
@@ -96,7 +97,13 @@ class OperatorShell:
     # ---- execution ----
     def run(self, command: str, cwd: str = "", timeout: float | None = None) -> dict[str, Any]:
         argv = self.argv(command)
-        limit = float(timeout or self.timeout)
+        default_limit = self.timeout if self.timeout > 0 else 60.0
+        try:
+            limit = default_limit if timeout is None else float(timeout)
+        except (TypeError, ValueError):
+            limit = default_limit
+        if not (limit > 0) or limit != limit or limit == float("inf"):
+            limit = default_limit
         started = time.perf_counter()
         try:
             completed = subprocess.run(argv, cwd=cwd or None, capture_output=True,

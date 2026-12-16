@@ -259,6 +259,19 @@ class _Handler(BaseHTTPRequestHandler):
     # ---- boundary dispatch -------------------------------------------
     def _call(self, identity, capability, method, params):
         role = identity["role"]
+        bound_project = str(identity.get("project_id") or "")
+        project_caps = {"traffic.evidence", "traffic.control", "campaign.intents",
+                        "campaign.read", "coverage.graph"}
+        if bound_project:
+            requested = params.get("project_id")
+            if requested not in (None, "", bound_project):
+                self.api.audit(self.path, capability, role, "denied")
+                self._error(403, "PERMISSION_DENIED",
+                            "token is bound to a different project")
+                return
+            if capability in project_caps:
+                params = dict(params)
+                params["project_id"] = bound_project
         try:
             result = self.api.boundary.call("network-api", capability, method, params, role=role)
         except ApiError as error:

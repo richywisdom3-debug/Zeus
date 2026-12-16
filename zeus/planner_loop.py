@@ -103,6 +103,7 @@ class CampaignManager:
 
     _runners = {}
     _runners_lock = threading.RLock()
+    _controls: dict[str, dict[str, Any]] = {}
 
     def __init__(self, db, scope, project_id, *, planner=None, sender=None, body_limit=65536,
                  lease_seconds=120):
@@ -113,8 +114,17 @@ class CampaignManager:
         # A claim is a lease: another worker may only recover it once it is stale.
         self.lease_seconds = max(1, int(lease_seconds))
         self.traffic = TrafficStore(db, project_id, body_limit=self.body_limit)
-        self._pause = threading.Event()
-        self._stop = threading.Event()
+
+    @classmethod
+    def _control(cls, cid: str) -> dict[str, Any]:
+        """Process-wide per-campaign control flags shared across manager instances."""
+        with cls._runners_lock:
+            ctrl = cls._controls.get(cid)
+            if ctrl is None:
+                ctrl = {"pause": threading.Event(), "stop": threading.Event(),
+                        "thread": None}
+                cls._controls[cid] = ctrl
+            return ctrl
 
     def create(self, goal, target, *, name="Validation campaign", max_steps=4,
                budget_seconds=60, max_attempts=2, actor="operator"):
@@ -165,6 +175,8 @@ class CampaignManager:
         if campaign["status"] not in ("pending", "completed"):
             raise ValueError("goals can only be added before start or after completion")
         dependencies = list(depends_on or [])
+        if len(set(dependencies)) != len(dependencies):
+            raise ValueError("duplicate dependency")
         if dependencies:
             marks = ",".join("?" for _ in dependencies)
             rows = self.db.query(f"SELECT id FROM campaign_intents WHERE campaign_id=? "
@@ -221,17 +233,22 @@ class CampaignManager:
             self._event(conn, cid, status, {"error": error[:1000]}, "worker")
 
     def start(self, campaign_id, *, wait=False):
-        campaign = self.get(campaign_id)
-        if campaign["status"] not in ("pending", "paused"):
-            raise ValueError(f"campaign is {campaign['status']}")
-        self._pause.clear()
-        self._stop.clear()
-        self._set_status(campaign_id, "running")
-        worker = threading.Thread(target=self._run_guarded, args=(campaign_id,),
-                                  name=f"zeus-campaign-{campaign_id}", daemon=True)
+        ctrl = self._control(campaign_id)
         with self._runners_lock:
+            campaign = self.get(campaign_id)
+            if campaign["status"] not in ("pending", "paused"):
+                raise ValueError(f"campaign is {campaign['status']}")
+            live = ctrl.get("thread")
+            if live is not None and live.is_alive():
+                raise ValueError("campaign worker is already running")
+            ctrl["pause"].clear()
+            ctrl["stop"].clear()
+            self._set_status(campaign_id, "running")
+            worker = threading.Thread(target=self._run_guarded, args=(campaign_id,),
+                                      name=f"zeus-campaign-{campaign_id}", daemon=True)
+            ctrl["thread"] = worker
             self._runners[campaign_id] = self
-        worker.start()
+            worker.start()
         if wait:
             worker.join()
         return self.get(campaign_id)
@@ -241,28 +258,31 @@ class CampaignManager:
         return self.get(campaign_id)
 
     def pause(self, campaign_id):
-        self.get(campaign_id)
-        self._pause.set()
-        self._set_status(campaign_id, "paused")
+        ctrl = self._control(campaign_id)
+        current = self.get(campaign_id)
+        ctrl["pause"].set()
+        if current["status"] in ("pending", "running", "waiting_approval"):
+            self._set_status(campaign_id, "paused")
 
     def resume(self, campaign_id):
         return self.start(campaign_id)
 
     def stop(self, campaign_id, *, wait=False):
         self.get(campaign_id)
-        self._stop.set()
+        ctrl = self._control(campaign_id)
+        ctrl["stop"].set()
         current = self.get(campaign_id)
-        if current["status"] in ("running", "waiting_approval", "paused"):
-            self._set_status(campaign_id, "stopping")
-        if wait:
-            with self._runners_lock:
-                runner = self._runners.get(campaign_id)
-            # No callable join handle was persisted: the worker observes this
-            # flag and finalises the durable state itself.
-            if runner is self:
-                deadline = time.monotonic() + 3
-                while time.monotonic() < deadline and self.get(campaign_id)["status"] == "stopping":
-                    time.sleep(0.01)
+        thread = ctrl.get("thread")
+        alive = thread is not None and thread.is_alive()
+        if current["status"] in ("running", "waiting_approval", "paused", "pending"):
+            if not alive:
+                # Paused/pending campaigns have no worker left to observe the flag.
+                self._finish_intents(campaign_id, "stopped")
+                self._set_status(campaign_id, "stopped")
+            else:
+                self._set_status(campaign_id, "stopping")
+        if wait and alive and thread is not threading.current_thread():
+            thread.join(timeout=3.0)
         return self.get(campaign_id)
 
     def _run_guarded(self, cid):
@@ -318,6 +338,8 @@ class CampaignManager:
                 raise
 
     def _run(self, cid):
+        ctrl = self._control(cid)
+        pause, stop = ctrl["pause"], ctrl["stop"]
         campaign = self.get(cid)
         budget = campaign["budget"]
         deadline = time.monotonic() + int(budget.get("seconds", 60))
@@ -329,7 +351,7 @@ class CampaignManager:
         if approved.decision == PROMPT:
             self._set_status(cid, "waiting_approval")
             approval_id = approved.detail.get("approval_id")
-            while approved.decision == PROMPT and not self._stop.is_set():
+            while approved.decision == PROMPT and not stop.is_set():
                 if time.monotonic() >= deadline:
                     self.scope.approvals.cancel(approval_id, "agent:campaign:budget")
                     self._set_status(cid, "stopped", "campaign budget exhausted")
@@ -343,9 +365,9 @@ class CampaignManager:
                     return
                 if current.status != "PENDING":
                     approved = current
-            if self._stop.is_set():
+            if stop.is_set():
                 self.scope.approvals.cancel(approval_id, "agent:campaign:cancelled")
-        if self._stop.is_set():
+        if stop.is_set():
             self._finish_intents(cid, "stopped")
             self._set_status(cid, "stopped")
             return
@@ -367,11 +389,11 @@ class CampaignManager:
         seen = {i["target"] for i in campaign["intents"]}
         used = 0
         while used < int(budget.get("max_steps", 4)):
-            if self._stop.is_set() or time.monotonic() >= deadline:
+            if stop.is_set() or time.monotonic() >= deadline:
                 self._finish_intents(cid, "stopped")
                 self._set_status(cid, "stopped", "cancelled or budget exhausted")
                 return
-            if self._pause.is_set():
+            if pause.is_set():
                 self._set_status(cid, "paused")
                 return
             intent = self._claim(cid, worker)
@@ -429,8 +451,14 @@ class CampaignManager:
     @staticmethod
     def _send(url, timeout, body_limit):
         request = urllib.request.Request(url, headers={"User-Agent": "ZEUS/10 passive-validation"})
+
+        class _NoRedirect(urllib.request.HTTPRedirectHandler):
+            def redirect_request(self, req, fp, code, msg, headers, newurl):
+                return None
+
+        opener = urllib.request.build_opener(_NoRedirect)
         try:
-            with urllib.request.urlopen(request, timeout=timeout) as response:
+            with opener.open(request, timeout=timeout) as response:
                 return {"url": response.geturl(), "status": int(response.status),
                         "headers": dict(response.headers.items()),
                         "body_bytes": response.read(body_limit + 1)}
@@ -493,7 +521,8 @@ class CampaignManager:
     @classmethod
     def shutdown_all(cls):
         with cls._runners_lock:
-            runners = list(cls._runners.values())
+            controls = list(cls._controls.values())
             cls._runners.clear()
-        for runner in runners:
-            runner._stop.set()
+            cls._controls.clear()
+        for ctrl in controls:
+            ctrl["stop"].set()

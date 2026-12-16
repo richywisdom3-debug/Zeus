@@ -441,6 +441,8 @@ class AssetGraph:
             if not a or not b:
                 raise KeyError("asset endpoint not found")
             pid = a["project_id"]
+            if b["project_id"] != pid or (self.project_id and pid != self.project_id):
+                raise ValueError("asset link crosses project boundary")
             edge_id = _stable("ae", source, target, kind)
             conn.execute(
                 "INSERT OR IGNORE INTO asset_edges(id,project_id,source,target,kind,"
@@ -455,6 +457,11 @@ class AssetGraph:
 
     def remove(self, asset_id: str) -> None:
         with self.db.transaction() as conn:
+            row = conn.execute("SELECT project_id FROM asset_nodes WHERE id=?", (asset_id,)).fetchone()
+            if row is None:
+                return
+            if self.project_id and row["project_id"] != self.project_id:
+                raise ValueError("asset belongs to another project")
             conn.execute("DELETE FROM asset_edges WHERE source=? OR target=?", (asset_id, asset_id))
             conn.execute("DELETE FROM asset_anchors WHERE asset_node_id=?", (asset_id,))
             conn.execute("DELETE FROM asset_nodes WHERE id=?", (asset_id,))
@@ -561,6 +568,10 @@ class ExplorationGraph:
             b = conn.execute("SELECT * FROM exploration_nodes WHERE id=?", (target,)).fetchone()
             if not a or not b:
                 raise KeyError("exploration endpoint not found")
+            if (a["project_id"] != b["project_id"]
+                    or a["campaign_id"] != b["campaign_id"]
+                    or (self.project_id and a["project_id"] != self.project_id)):
+                raise ValueError("exploration link crosses project or campaign boundary")
             edge_id = _stable("xe", source, target, kind)
             conn.execute(
                 "INSERT OR IGNORE INTO exploration_edges(id,project_id,campaign_id,source,"
@@ -986,7 +997,7 @@ def auto_hook_scan(db, project_id: str, target: Any, result: Any, *,
     nodes = _asset_for_target(graph, target, pid)
     host = (getattr(target, "host", None) if not isinstance(target, dict)
             else target.get("host")) or getattr(target, "host", None) or str(target or "")
-    host = str(host).strip("[]").split("/", 1)[0]
+    host = _host_only(host)
     findings = getattr(result, "findings", None)
     ports = getattr(result, "ports", None)
     if isinstance(result, dict):

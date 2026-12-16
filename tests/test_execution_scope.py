@@ -7,6 +7,7 @@ approval before any work runs. In-scope targets keep their existing fast path.
 from __future__ import annotations
 
 import threading
+import time
 
 import pytest
 
@@ -168,11 +169,13 @@ def test_gate_waits_for_the_human_decision(scope, workspace):
     approvals = workspace["approvals"]
 
     def reviewer():
-        for _ in range(200):
+        deadline = time.monotonic() + 5
+        while time.monotonic() < deadline:
             pending = approvals.pending()
             if pending:
                 approvals.approve(pending[0].id, "reviewer", "ok")
                 return
+            time.sleep(0.005)
 
     thread = threading.Thread(target=reviewer, daemon=True)
     thread.start()

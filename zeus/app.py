@@ -162,6 +162,22 @@ def main(argv: list[str] | None = None) -> int:
     if args.data_dir:
         os.environ["ZEUS_DATA_DIR"] = str(Path(args.data_dir).expanduser().resolve())
 
+    # One-machine switch for the approved command shell (Tier B). Handle it
+    # before creating QApplication/services: it only edits a data setting and
+    # must work headless (installer/SSH) without a display or database lock.
+    if args.enable_operator_shell and args.disable_operator_shell:
+        print("choose either --enable-operator-shell or --disable-operator-shell",
+              file=sys.stderr)
+        return 2
+    if args.enable_operator_shell or args.disable_operator_shell:
+        from .operator_shell import CONFIG_KEY
+        config = Config(data_dir())
+        state = bool(args.enable_operator_shell)
+        config.set(CONFIG_KEY, state)
+        print(f"operator shell {'ENABLED' if state else 'DISABLED'} "
+              f"({CONFIG_KEY}={state}) for {data_dir()}", flush=True)
+        return 0
+
     QApplication.setAttribute(Qt.ApplicationAttribute.AA_ShareOpenGLContexts, True)
     if args.serve:
         # No window is constructed. The offscreen platform also avoids an X11
@@ -186,17 +202,8 @@ def main(argv: list[str] | None = None) -> int:
                             f"Logs: {data_dir() / 'zeus-app.log'}")
         return 1
 
-    # One-machine switch for the approved command shell (Tier B). It is a data
-    # setting, never a code default: every other machine stays closed.
-    if args.enable_operator_shell or args.disable_operator_shell:
-        from .operator_shell import CONFIG_KEY
-        state = bool(args.enable_operator_shell)
-        ctx.config.set(CONFIG_KEY, state)
-        print(f"operator shell {'ENABLED' if state else 'DISABLED'} "
-              f"({CONFIG_KEY}={state}) for {data_dir()}", flush=True)
-        shutdown(ctx)
-        return 0
-
+    # One-machine switch for the approved command shell (Tier B) was handled
+    # before QApplication above; a data setting, never a code default.
     if args.serve:
         return _serve(ctx, args)
 
