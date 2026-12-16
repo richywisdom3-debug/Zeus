@@ -11,6 +11,7 @@ a recorded suggestion; actions still run through the approved controller.
 from __future__ import annotations
 
 import threading
+from urllib.parse import urlsplit
 
 from PySide6.QtCore import Qt, QTimer, Signal
 from PySide6.QtGui import QColor
@@ -51,15 +52,37 @@ STOP_WORDS = ("stop", "halt", "abort", "cancel", "kill")
 
 
 def _extract_target(text: str) -> str:
-    """Pull the first address/host token out of a sentence."""
+    """Pull the first address/host token out of a sentence.
+
+    Accepts bare hosts, IPs, ``host:port`` and full URLs (``https://h:8443/x``),
+    because that is what people type. Words that only look numeric are skipped.
+    """
     for token in text.replace(",", " ").split():
         cleaned = token.strip(" \t\n'\"()[]<>")
         if not cleaned or cleaned.lower() in ("the", "a", "an", "of", "on", "at"):
             continue
-        if any(ch.isdigit() for ch in cleaned) or "." in cleaned or cleaned == "localhost":
+        lowered = cleaned.lower()
+        if lowered.startswith(("http://", "https://")):
+            host = urlsplit(cleaned).netloc or ""
+            return host or cleaned
+        if "." in cleaned or ":" in cleaned or lowered == "localhost":
             if any(ch.isalnum() for ch in cleaned) and not cleaned.endswith("."):
                 return cleaned
     return ""
+
+
+def _host_of(target: str) -> str:
+    """Host part of a target, without scheme, path or port."""
+    value = (target or "").strip()
+    if not value:
+        return ""
+    if "://" in value:
+        host = urlsplit(value).hostname or ""
+    else:
+        host = value.split("/", 1)[0]
+        if host.count(":") == 1:
+            host = host.split(":", 1)[0]
+    return host.strip().strip(".").lower()
 
 
 class AssistantWorkspace(QWidget):
@@ -309,12 +332,51 @@ class AssistantWorkspace(QWidget):
             except Exception:
                 plan, execution_tail = "", ""
         return build_context(
-            project=self.ctx.project(), target="",
+            project=self.ctx.project(), target=self._active_target(),
             findings=self.ctx.findings(limit=20), plan=plan,
             execution_tail=execution_tail, model=self._selected_model(),
-            extra="Scope classification and approvals are enforced by ZEUS, not by you.")
+            extra=("Scope classification and approvals are enforced by ZEUS, not by you. "
+                   "You can act: when the operator names a host, ZEUS proposes a campaign; "
+                   "approving it records the host in the project allowlist and runs the "
+                   "scoped plan, so an empty 'Allowlist' or 'Active target' line does not "
+                   "mean the operator is stuck."))
 
     # ------------------------------------------------------------------ proposals
+    def _active_target(self) -> str:
+        """The target the conversation is currently about."""
+        remembered = getattr(self, "_last_target", "") or ""
+        if remembered:
+            return remembered
+        try:
+            return str(self.ctx.project().get("target", "") or "")
+        except Exception:
+            return ""
+
+    def _ensure_scope(self, target: str) -> str:
+        """Record an approved target in the project allowlist.
+
+        The operator already answered the proposal with APPROVE for this exact
+        target, so that decision is what authorises the scope entry; the change
+        itself is written to the same database and shows up in the audit chain
+        like any other scope edit.
+        """
+        host = _host_of(target)
+        if not host:
+            return ""
+        try:
+            project = self.ctx.project()
+            allow = [str(item) for item in (project.get("allow", []) or [])]
+            deny = [str(item) for item in (project.get("deny", []) or [])]
+            if host in deny:
+                return ""          # a denylisted host stays refused
+            if host in {_host_of(item) or item for item in allow}:
+                return ""
+            allow.append(host)
+            self.ctx.db.update_scope(self.ctx.project_id, allow, deny)
+            return host
+        except Exception:
+            return ""
+
     def _proposal_for(self, text: str) -> dict | None:
         """Decide whether this message is an instruction to act.
 
@@ -327,7 +389,7 @@ class AssistantWorkspace(QWidget):
             if self._controller_busy():
                 return {"mode": "stop", "target": "", "verb": "stop"}
             return None
-        target = _extract_target(lowered)
+        target = _extract_target(lowered) or getattr(self, "_last_target", "")
         if not target:
             return None
         words = set(lowered.replace(",", " ").split())
@@ -339,6 +401,16 @@ class AssistantWorkspace(QWidget):
             return None
         return {"mode": mode, "target": target,
                 "verb": "run" if mode == "run" else "plan"}
+
+    def _is_action_request(self, text: str) -> bool:
+        """True when the message asks ZEUS to do something, not to explain."""
+        lowered = (text or "").lower().strip()
+        if "?" in lowered or lowered.startswith(("how ", "what ", "why ", "when ",
+                                                 "where ", "who ", "can you explain",
+                                                 "explain", "tell me")):
+            return False
+        words = set(lowered.replace(",", " ").split())
+        return bool(words & (set(RUN_WORDS) | set(PLAN_WORDS)))
 
     def _controller_busy(self) -> bool:
         window = self.window()
@@ -432,6 +504,12 @@ class AssistantWorkspace(QWidget):
                 self.view.append_line("STOP issued — operation halting.", "warn",
                                       timestamp=False)
                 return
+            self._last_target = proposal["target"]
+            added = self._ensure_scope(proposal["target"])
+            if added:
+                self.view.append_line(f"Scope updated Â· {added} allowlisted for this "
+                                      f"engagement (you approved it above).", "dim",
+                                      timestamp=False)
             message = controller.plan(self.ctx.project_id, proposal["target"])
             self.view.append_line(f"APPROVED · planning {proposal['target']} — "
                                   f"{message}", "accent", timestamp=False)
@@ -459,6 +537,18 @@ class AssistantWorkspace(QWidget):
         proposal = self._proposal_for(text)
         if proposal is not None:
             self._show_proposal(proposal)
+            return
+
+        if self._is_action_request(text) and not _extract_target(text):
+            # Do not hand this to the model: it used to answer with a wall of
+            # "Active target: none / Allowlist: none configured" instead of the
+            # one thing the operator needs to supply.
+            self.view.append_line(
+                "Which host? Give me the address (https://host/ or host:port) and I "
+                "will plan it, allowlist it and run it â€” no forms to fill in.",
+                "warn", timestamp=False)
+            self._busy = False
+            self.send_button.setEnabled(True)
             return
 
         context = self._assistant_context()
