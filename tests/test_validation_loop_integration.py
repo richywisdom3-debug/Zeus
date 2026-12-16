@@ -173,3 +173,29 @@ def test_the_validation_view_reads_through_the_api_boundary():
     offline = SimpleNamespace(ctx=SimpleNamespace(api=None), validation=_Service())
     assert ValidationWorkspace._boundary(offline, "traffic.evidence", "list",
                                          offline.validation.traffic_list) == ["from-service"]
+
+
+def test_chat_routes_agent_requests_through_the_boundary():
+    """The assistant sees the same agent registry as the UI and the API."""
+    from types import SimpleNamespace
+
+    from zeus.workspaces.assistant import AssistantWorkspace
+
+    calls = []
+
+    class _Client:
+        def call(self, capability, method, **arguments):
+            calls.append((capability, method, arguments))
+            return {"agent": "reconnaissance"}
+
+    stub = SimpleNamespace(ctx=SimpleNamespace(api=_Client()))
+    assert AssistantWorkspace._agent_route(stub, "ask recon to map the login page") == {
+        "agent": "reconnaissance"}
+    assert calls == [("agent.specialized", "route",
+                      {"task": "ask recon to map the login page"})]
+
+    # a message with no agent word is not routed
+    assert AssistantWorkspace._agent_route(stub, "hello there") is None
+    # and no boundary means no routing, never a crash
+    offline = SimpleNamespace(ctx=SimpleNamespace(api=None))
+    assert AssistantWorkspace._agent_route(offline, "recon please") is None

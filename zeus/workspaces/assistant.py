@@ -50,6 +50,13 @@ RUN_WORDS = ("run", "execute", "launch", "start", "attack", "go", "fire", "do it
 
 STOP_WORDS = ("stop", "halt", "abort", "cancel", "kill")
 
+# Words that mean the operator is talking to a specialised agent.
+_AGENT_WORDS = frozenset({
+    "agent", "agents", "recon", "reconnaissance", "scout", "vuln", "cve",
+    "exploit", "crypto", "cryptography", "code", "explorer", "forensics",
+    "cloud", "network", "web", "malware", "osint", "intel", "report",
+})
+
 
 def _extract_target(text: str) -> str:
     """Pull the first address/host token out of a sentence.
@@ -402,6 +409,24 @@ class AssistantWorkspace(QWidget):
         return {"mode": mode, "target": target,
                 "verb": "run" if mode == "run" else "plan"}
 
+    def _agent_route(self, text: str) -> dict | None:
+        """Ask the agent registry who owns this task (read-only, no execution).
+
+        Routing goes through the same API boundary the rest of the app uses, so
+        chat sees exactly the registry the UI and the network API see.
+        """
+        client = getattr(self.ctx, "api", None)
+        if client is None:
+            return None
+        words = set((text or "").lower().replace(",", " ").split())
+        if not (words & _AGENT_WORDS):
+            return None
+        try:
+            result = client.call("agent.specialized", "route", task=text)
+        except Exception:
+            return None
+        return result if isinstance(result, dict) else None
+
     def _is_action_request(self, text: str) -> bool:
         """True when the message asks ZEUS to do something, not to explain."""
         lowered = (text or "").lower().strip()
@@ -550,6 +575,13 @@ class AssistantWorkspace(QWidget):
             self._busy = False
             self.send_button.setEnabled(True)
             return
+
+        routed = self._agent_route(text)
+        if routed:
+            agent = str(routed.get("agent") or routed.get("key") or routed.get("name") or "?")
+            why = str(routed.get("reason") or routed.get("matched") or routed.get("task") or "")
+            self.view.append_line(f"ROUTED Â· {agent}" + (f" Â· {why}" if why else ""),
+                                  "dim", timestamp=False)
 
         context = self._assistant_context()
         from ..ai_client import SYSTEM_PROMPT, local_response
