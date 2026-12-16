@@ -1,0 +1,277 @@
+"""Authenticated loopback HTTP adapter for the in-process ApiServer boundary.
+
+The desktop application talks to :class:`zeus.api_boundary.ApiServer` directly.
+This module exposes the very same adjudicated capabilities over HTTP without
+duplicating any permission, approval, rate-limit or audit logic: every network
+request is converted into one ``ApiServer.call`` and the boundary decides.
+"""
+from __future__ import annotations
+
+import hashlib
+import hmac
+import ipaddress
+import json
+import secrets
+import threading
+from datetime import datetime, timezone
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+from .api_boundary import (ApiError, ApiServer, ApprovalRequired, CapabilityDenied,
+                           InvalidArguments, RateLimited, UnknownCapability)
+
+MAX_BODY = 65536
+
+
+class TokenStore:
+    """Only SHA-256 digests reach disk; bearer secrets are returned on issue."""
+
+    def __init__(self, db):
+        self.db = db
+
+    def issue(self, role="operator", project_id=""):
+        if role not in ("operator", "analyst"):
+            raise ValueError("unsupported network role")
+        token = secrets.token_urlsafe(32)
+        digest = hashlib.sha256(token.encode("ascii")).hexdigest()
+        now = datetime.now(timezone.utc).isoformat(timespec="seconds")
+        self.db.execute("INSERT INTO api_tokens(token_sha256,role,project_id,created) VALUES(?,?,?,?)",
+                        (digest, role, project_id, now))
+        return token
+
+    def authenticate(self, token):
+        if not isinstance(token, str) or not token:
+            return None
+        # Deliberately scan all small token rows: lookup success and digest
+        # comparison both use constant-time comparison, not == for the secret.
+        candidate = hashlib.sha256(token.encode("utf-8")).hexdigest()
+        for row in self.db.query("SELECT * FROM api_tokens WHERE revoked=0"):
+            if hmac.compare_digest(row["token_sha256"], candidate):
+                self.db.execute("UPDATE api_tokens SET last_used=? WHERE token_sha256=?",
+                                (datetime.now(timezone.utc).isoformat(timespec="seconds"),
+                                 row["token_sha256"]))
+                return {"role": row["role"], "project_id": row["project_id"]}
+        return None
+
+    def has_tokens(self):
+        return bool(self.db.query_one("SELECT 1 AS present FROM api_tokens WHERE revoked=0 LIMIT 1"))
+
+    def bootstrap(self):
+        return None if self.has_tokens() else self.issue("operator")
+
+
+class _HTTPServer(ThreadingHTTPServer):
+    daemon_threads = True
+    allow_reuse_address = True
+
+
+# Boundary exceptions are the only error taxonomy: transport maps, never invents.
+_ERROR_STATUS = (
+    (UnknownCapability, 404, "UNKNOWN_CAPABILITY"),
+    (InvalidArguments, 400, "INVALID_ARGUMENTS"),
+    (CapabilityDenied, 403, "PERMISSION_DENIED"),
+    (ApprovalRequired, 403, "APPROVAL_REQUIRED"),
+    (RateLimited, 429, "RATE_LIMITED"),
+    (ApiError, 400, "API_ERROR"),
+)
+
+
+def error_for(error: BaseException) -> tuple[int, str]:
+    for kind, status, code in _ERROR_STATUS:
+        if isinstance(error, kind):
+            return status, code
+    return 500, "INTERNAL"
+
+
+class NetworkApiServer:
+    """Loopback-only by default; remote plaintext requires two explicit flags."""
+
+    def __init__(self, boundary: ApiServer, tokens: TokenStore, *, host="127.0.0.1", port=0,
+                 allow_remote=False, body_limit=MAX_BODY, max_workers=8, db=None):
+        host = host or "127.0.0.1"
+        address = ipaddress.ip_address(host)
+        if not address.is_loopback and not allow_remote:
+            raise ValueError("remote plaintext API requires allow_remote=True")
+        self.host, self.port = host, int(port)
+        self.body_limit = min(MAX_BODY, max(1024, int(body_limit)))
+        self.boundary, self.tokens = boundary, tokens
+        # The boundary holds no database handle, so the audit trail is written
+        # through an explicit handle (the token store shares the same database).
+        self.db = db if db is not None else getattr(tokens, "db", None)
+        self._semaphore = threading.BoundedSemaphore(min(16, max(1, int(max_workers))))
+        self._server = None
+        self._thread = None
+
+    @property
+    def running(self):
+        thread = self._thread
+        return thread is not None and thread.is_alive()
+
+    @property
+    def url(self):
+        return f"http://{self.host}:{self.port}" if self.running else ""
+
+    def status(self):
+        return {"running": self.running, "host": self.host, "port": self.port,
+                "url": self.url, "body_limit": self.body_limit,
+                "boundary": type(self.boundary).__name__}
+
+    def start(self):
+        if self.running:
+            return self
+        owner = self
+
+        class Handler(_Handler):
+            api = owner
+
+        self._server = _HTTPServer((self.host, self.port), Handler)
+        self.port = int(self._server.server_address[1])
+        self._thread = threading.Thread(target=self._server.serve_forever,
+                                       kwargs={"poll_interval": 0.1},
+                                       name="zeus-network-api", daemon=True)
+        self._thread.start()
+        return self
+
+    def stop(self):
+        server, thread = self._server, self._thread
+        self._server, self._thread = None, None
+        if server:
+            server.shutdown()
+            server.server_close()
+        if thread and thread.is_alive():
+            thread.join(timeout=3.0)
+        return self
+
+    def audit(self, route, capability, role, outcome):
+        db = self.db
+        if db is None:
+            return
+        try:
+            db.audit("network-api", "network.http",
+                     {"route": route, "capability": capability, "role": role,
+                      "outcome": outcome})
+        except Exception:
+            return
+
+
+class _Handler(BaseHTTPRequestHandler):
+    protocol_version = "HTTP/1.1"
+    server_version = "ZEUS-API/10"
+    sys_version = ""
+    api: NetworkApiServer
+
+    def log_message(self, fmt, *args):  # noqa: A003 - quiet server logs
+        return
+
+    def setup(self):
+        super().setup()
+        self.connection.settimeout(10.0)
+
+    # ---- transport helpers -------------------------------------------
+    def _send(self, status, payload):
+        raw = json.dumps(payload, separators=(",", ":"), default=str).encode("utf-8")
+        self.send_response(status)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(raw)))
+        self.send_header("Cache-Control", "no-store")
+        self.send_header("X-Content-Type-Options", "nosniff")
+        self.send_header("Connection", "close")
+        self.end_headers()
+        self.wfile.write(raw)
+
+    def _error(self, status, code, message):
+        self._send(status, {"ok": False, "error": {"code": code, "message": message}})
+
+    def _identity(self):
+        header = self.headers.get("Authorization", "") or ""
+        if not header.startswith("Bearer "):
+            self.api.audit(self.path, "-", "-", "unauthenticated")
+            self._error(401, "UNAUTHENTICATED", "authentication required")
+            return None
+        identity = self.api.tokens.authenticate(header[7:].strip())
+        if identity is None:
+            # A rejected credential is a request too, and it is worth auditing.
+            self.api.audit(self.path, "-", "-", "unauthenticated")
+            self._error(401, "UNAUTHENTICATED", "authentication required")
+            return None
+        return identity
+
+    # ---- routing ------------------------------------------------------
+    def do_GET(self):  # noqa: N802
+        if self.path == "/health":
+            self._send(200, {"ok": True, "service": "zeus-api", "version": "10",
+                             "loopback": True})
+            return
+        if self.path in ("/api/v1/status", "/api/v1/system/status/sample"):
+            identity = self._identity()
+            if identity is None:
+                return
+            self._call(identity, "system.status.sample", "sample", {})
+            return
+        self._error(404, "NOT_FOUND", "route not found")
+
+    def do_POST(self):  # noqa: N802
+        if self.path not in ("/api/v1/call", "/api/v1/rpc"):
+            self._error(404, "NOT_FOUND", "route not found")
+            return
+        if not self.api._semaphore.acquire(blocking=False):
+            self._error(429, "BUSY", "request capacity reached")
+            return
+        try:
+            identity = self._identity()
+            if identity is None:
+                return
+            try:
+                length = int(self.headers.get("Content-Length", "0") or 0)
+            except ValueError:
+                self._error(400, "INVALID", "invalid Content-Length")
+                return
+            if length <= 0:
+                self._error(400, "INVALID", "JSON object required")
+                return
+            if length > self.api.body_limit:
+                self._error(413, "TOO_LARGE", "request body limit exceeded")
+                return
+            raw = self.rfile.read(length)
+            try:
+                body = json.loads(raw.decode("utf-8"))
+            except (UnicodeDecodeError, json.JSONDecodeError):
+                self._error(400, "INVALID", "invalid bounded JSON request")
+                return
+            if not isinstance(body, dict):
+                self._error(400, "INVALID", "JSON object required")
+                return
+            capability = body.get("capability")
+            method = body.get("method")
+            params = body.get("params") or {}
+            if not isinstance(capability, str) or not capability:
+                self._error(400, "INVALID", "capability is required")
+                return
+            if not isinstance(method, str) or not method:
+                self._error(400, "INVALID", "method is required")
+                return
+            if not isinstance(params, dict):
+                self._error(400, "INVALID", "params must be an object")
+                return
+            self._call(identity, capability, method, params)
+        finally:
+            self.api._semaphore.release()
+
+    # ---- boundary dispatch -------------------------------------------
+    def _call(self, identity, capability, method, params):
+        role = identity["role"]
+        try:
+            result = self.api.boundary.call("network-api", capability, method, params, role=role)
+        except ApiError as error:
+            status, code = error_for(error)
+            self.api.audit(self.path, capability, role, "denied")
+            self._error(status, code, str(error))
+            return
+        except Exception:
+            self.api.audit(self.path, capability, role, "internal_error")
+            self._error(500, "INTERNAL", "request failed")
+            return
+        self.api.audit(self.path, capability, role, "ok")
+        audit = getattr(result, "audit", None)
+        self._send(200, {"ok": True, "capability": result.capability, "method": result.method,
+                         "result": result.value,
+                         "outcome": getattr(audit, "outcome", "ok")})

@@ -1,8 +1,8 @@
-# ZEUS v9.3 — Engineering Verification Report
+# ZEUS v10 — Engineering Verification Report
 
 **Audit date:** 2026-12-16 (local) · **Repository:** `C:\Users\richy\Music\Zeus` ·
 **Branch:** `main` · **Remote:** `origin` (`https://github.com/richywisdom3-debug/Zeus.git`) ·
-**Version:** 9.3.0
+**Version:** 10.0 (v9.3 core + v10 validation upgrade — see Addendum A)
 
 **Environment actually used:** Windows 11 (`Windows-11-10.0.26300-SP0`), Intel64 Family 6
 (14 logical CPUs), 23.4 GB RAM, Python 3.14.5
@@ -19,7 +19,7 @@ session; see §8.
 
 | Check | Command | Observed result |
 |---|---|---|
-| Full test suite | `QT_QPA_PLATFORM=offscreen python -m pytest tests -p no:cacheprovider -o addopts="" -q` | **809 passed, 1 skipped in 282.85 s** (810 collected, 41 files) |
+| Full test suite | `QT_QPA_PLATFORM=offscreen python -m pytest tests -p no:cacheprovider -o addopts="" -q` | **866 passed, 1 skipped in 158.56 s** (867 collected, 46 files) — v10 addendum |
 | Targeted rerun | `pytest tests/test_vpn.py tests/test_layout.py tests/test_bitllm_ai.py tests/test_specialized_agents.py tests/test_zdeg.py -q` (after final test change, plus repeat of perf test twice) | **70 passed**; perf test passed twice (`median 0.029–0.032 ms`, `p95 1.20–1.32 ms`, `worst 2.41–3.80 ms` over 560 calls) |
 | Version | `python -m zeus --version` | `ZEUS 9.3.0` |
 | Workspace list | `python -m zeus --list-workspaces` | 18 keys: `analyst, approvals, assess, chat, crypto, defense, evolution, explorer, graph, intel, knowledge, ops, opsec, payloads, reports, system, tasks, terminal` |
@@ -91,7 +91,7 @@ The single skipped test is the conditional random-candidate skip at
 | Subsystem / requirement | Evidence | Status |
 |---|---|---|
 | Application CLI (`--version`, `--data-dir`, `--list-workspaces`, `--engine`) | command runs | PASS |
-| 18 workspaces construct + refresh + theme (offscreen) | `tools/smoke.py` 18/0; `test_gui_smoke`, `test_layout`, `test_intelligence_gui` | PASS |
+| 19 workspaces construct + refresh + theme (offscreen) | `tools/smoke.py` 19/0; `test_gui_smoke`, `test_layout`, `test_intelligence_gui` | PASS |
 | Interactive GUI session (desktop rendering, human clicks) | not run interactively this session | NOT VERIFIED |
 | Approval matrix and fail-closed scoping | 16 approval + 21 scope tests | PASS |
 | Hash-chained audit + tamper detection | `test_database`, `test_self_protection` | PASS |
@@ -349,8 +349,8 @@ not a precision timer.
 
 **ACCEPTED WITH LIMITATIONS** for this repository state on Windows 11 / Python 3.14.5:
 
-- 809 passed, 1 conditional skip (810 collected) across 41 test files;
-- interface smoke 18/18 workspaces, engine selftest 58/58, ZDEG release gate PASS;
+- 866 passed, 1 conditional skip (867 collected) across 46 test files (v10 addendum: 809 → 866);
+- interface smoke 19/19 workspaces, engine selftest 58/58, ZDEG release gate PASS;
 - fresh component, startup and latency benchmarks recorded, including honest separation of
   local sub-2 ms operations, network latency and remote model-inference latency;
 - no blocking defect found; the listed limitations are environmental (Kali/Linux live checks,
@@ -359,3 +359,67 @@ not a precision timer.
 
 A Kali release should still complete L1–L3 and an interactive acceptance pass (L4–L5) on the
 target host.
+
+---
+
+## Addendum A — v10 integrated validation upgrade (this session)
+
+**Scope:** four new capabilities plus AI degraded-mode availability, added to the existing stack.
+No rewrite: Python 3.14 / PySide6 / SQLite retained, `ZEUS_v9.3.py` untouched (58/58 selftest still
+passes, ZDEG pin unaffected).
+
+### A.1 Verified results
+
+| Check | Command | Result |
+| --- | --- | --- |
+| Test suite | `pytest tests -p no:cacheprovider -o addopts="" -q` | **866 passed, 1 skipped** (867 collected, 46 files), 158.56 s |
+| Interface smoke | `tools/smoke.py` | 19 workspaces, 0 failures |
+| Engine selftest | `ZEUS_v9.3.py --selftest` | 58/58 passed |
+| Release gate | `python -m zeus.zdeg` | PASS, 0 blocking findings |
+| Latency | `benchmarks/latency.py --no-model --json benchmarks/latency.json` | recorded, see A.3 |
+
+New/changed suites: `test_traffic_evidence.py` (10), `test_dual_graph.py` (9),
+`test_planner_loop.py` (14, expanded from 2), `test_api_server.py` (13),
+`test_ai_degraded_mode.py` (8), `test_validation_loop_integration.py` (3, expanded from 1).
+
+### A.2 Defects found and fixed during this work
+
+| # | Defect | Effect | Fix |
+| --- | --- | --- | --- |
+| 1 | `zeus/api_server.py` imported `ApiRequest`, `ApiResult`, `ErrorCode` from `api_boundary`, which do not exist | the module could not be imported at all; server mode was dead code | rewritten against the real contract (`ApiServer.call(actor, capability, method, arguments, role=...)`, `CallResult`, `ApiError` subclasses) |
+| 2 | network requests were audited through `self.api.boundary.db`, which never existed | every network request silently skipped the hash-chained audit trail | `NetworkApiServer` now takes/derives a `db` handle and audits; rejected credentials are audited too |
+| 3 | campaign approval wait polled `approvals.wait(id, 0)`, which *expires and rejects* the request it waits for | an out-of-scope campaign could never receive a human approval ("approval timed out" immediately) | non-destructive status poll |
+| 4 | a human approval set `decision="APPROVE"`, compared against `PERMIT` | even an approved campaign was stopped | explicit `APPROVED`/`PERMIT` grant handling |
+| 5 | per-intent re-authorisation re-submitted a fresh approval for the already-approved target | approved campaigns failed on the first intent | the human grant covers the exact approved target only; other URLs are still adjudicated |
+| 6 | `_claim` reset *every* `running` intent to `pending` | two concurrent workers could execute the same intent (double execution) | claims are leases; only empty/expired leases are recovered |
+| 7 | intent ordering was `ORDER BY created, id` with second-precision timestamps | run order was effectively random within a second | `ORDER BY created, rowid` |
+| 8 | denied intent left the campaign to fall through to "nothing pending → completed" | a refusal was reported as a successful campaign | denial is terminal (`failed`) |
+| 9 | intent success was never written to the campaign timeline | timeline had `claimed`/`running` but no `succeeded` | event emitted in the same transaction |
+| 10 | `TrafficRecorder.capture_exchange` recorded without a scope check | evidence for unauthorised hosts could be stored | scope gate enforced before record |
+| 11 | structured request bodies were stored as a Python `repr` | unparseable, lossy evidence | JSON-encoded |
+| 12 | `coverage()` materialised every asset with four `COUNT(DISTINCT ...)` joins | 7.9 ms median over 803 assets on the UI path | indexed aggregates + bounded asset page: 1.65 ms median |
+| 13 | AI client had no timeout/cool-down/status and only BitLLM-scoped failover | a dead endpoint could be retried indefinitely with no visible state | bounded failures, circuit-breaker cool-down, explicit `status()`, configurable failover, automatic recovery |
+
+### A.3 v10 hot-path latency (median / p95, `perf_counter_ns`, all samples retained)
+
+`asset_upsert_new` 0.9895 / 2.8165 ms · `asset_lookup_indexed` 0.0204 / 0.0352 ·
+`anchor_link` 0.0459 / 0.0831 · `anchor_reverse_lookup` 0.0430 / 0.0501 ·
+`coverage_query_indexed` 1.6518 / 2.9568 · `traffic_metadata_insert` 2.8767 / 47.9196 (**not sub-2 ms**,
+durable commit) · `traffic_metadata_fetch` 0.0219 / 0.0386 · `intent_enqueue` 1.1224 / 3.8924 ·
+`api_auth_and_dispatch` 0.0177 / 0.0188.
+
+All pre-existing local operations remain sub-2 ms median (unchanged harness).
+
+### A.4 Status of the four capabilities
+
+| Capability | Status | Evidence |
+| --- | --- | --- |
+| Recording HTTP/traffic evidence | PASS (HTTP capture, redaction, truncation, persistence, links, HAR); HTTPS interception PARTIAL | `test_traffic_evidence.py`; CA/host-cert unit coverage only, no automated CONNECT/MITM round trip |
+| Planner → intent → worker loop | PASS (deterministic planner, leases, budgets, pause/resume/stop, recovery, gating) | `test_planner_loop.py`, `test_validation_loop_integration.py` |
+| Asset + exploration graph, anchors, coverage | PASS | `test_dual_graph.py`; v10 migration is additive and leaves `GraphModel` working |
+| Network API server | PASS (auth, roles, rate limits, validation, size caps, audit, loopback default, headless start/stop, no secret leakage) | `test_api_server.py` |
+| AI runs when models are down | PASS (fail-fast, degraded status, failover, cool-down, recovery, thread-safe) | `test_ai_degraded_mode.py` |
+
+Remaining honest gaps: no live Linux/Kali isolation run, no real model-server inference measurement in
+this session, no AI-backed planner, no API TLS/SSE, and evidence **bodies** are not secret-scanned
+(headers are).

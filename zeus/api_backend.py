@@ -67,6 +67,12 @@ PERMISSIONS = (
     Permission("vpn.control", "Start or stop OpenVPN/WireGuard tunnels",
                ("up", "down"), rate_limit=(20, 60.0), dangerous=True),
     Permission("secrets.catalogue", "Secret names and masks only", ("list",)),
+    Permission("traffic.evidence", "Recorded traffic and evidence lineage", ("list",)),
+    Permission("traffic.control", "Start or stop the loopback recorder", ("control",),
+               requires_human=True, dangerous=True),
+    Permission("campaign.intents", "Durable campaign controls and timeline",
+               ("create", "control", "list", "timeline"), requires_human=True),
+    Permission("coverage.graph", "Asset coverage and reverse evidence anchors", ("coverage",)),
 )
 
 
@@ -432,6 +438,60 @@ def build_backend(ctx: Any, *,
             return []
         return [{"name": key, "masked": ctx.secrets.masked(key)}
                 for key in ctx.secrets.keys()]
+
+    # ---- v10 integrated validation ------------------------------------
+    def validation(arguments):
+        project_id = arguments.get("project_id", "") or getattr(ctx, "project_id", "")
+        service = ctx.validation.for_project(project_id)
+        if service.db.query_one("SELECT 1 AS present FROM projects WHERE id=?", (project_id,)) is None:
+            raise InvalidArguments("unknown project")
+        return service
+
+    @server.expose("traffic.evidence", "list")
+    def traffic_list(project_id: str = "", limit: int = 200) -> list[dict]:
+        _require({"limit": limit}, "limit", int)
+        return validation(locals()).traffic_list(min(500, max(1, limit)))
+
+    @server.expose("traffic.control", "control")
+    def traffic_control(action: str, project_id: str = "") -> dict:
+        if action not in ("start", "stop", "enable_https", "disable_https"):
+            raise InvalidArguments("unknown recorder action")
+        service = validation(locals())
+        if action == "start":
+            service.recorder.start()
+        elif action == "stop":
+            service.recorder.stop()
+        elif action == "enable_https":
+            service.recorder.enable_https()
+        else:
+            service.recorder.disable_https()
+        return service.recorder.status()
+
+    @server.expose("campaign.intents", "create")
+    def campaign_create(goal: str, target: str, project_id: str = "", name: str = "Validation campaign",
+                       max_steps: int = 4, budget_seconds: int = 60) -> dict:
+        for key, value in (("goal", goal), ("target", target), ("name", name)):
+            _require({key: value}, key, str)
+        for key, value in (("max_steps", max_steps), ("budget_seconds", budget_seconds)):
+            _require({key: value}, key, int)
+        return validation(locals()).campaign_create(locals())
+
+    @server.expose("campaign.intents", "control")
+    def campaign_control(campaign_id: str, action: str, project_id: str = "") -> dict:
+        campaign_id = _require({"campaign_id": campaign_id}, "campaign_id", str)
+        return validation(locals()).campaign_action(campaign_id, action)
+
+    @server.expose("campaign.intents", "list")
+    def campaign_list(project_id: str = "") -> list[dict]:
+        return validation(locals()).campaign_list()
+
+    @server.expose("campaign.intents", "timeline")
+    def campaign_timeline(campaign_id: str, project_id: str = "") -> list[dict]:
+        return validation(locals()).campaign_timeline(campaign_id)
+
+    @server.expose("coverage.graph", "coverage")
+    def coverage_graph(project_id: str = "") -> dict:
+        return validation(locals()).coverage()
 
     return ApiClient(server, actor or operator_identity(ctx), role="operator")
 

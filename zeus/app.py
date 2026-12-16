@@ -54,6 +54,11 @@ def _parse(argv: list[str]) -> tuple[argparse.Namespace, list[str]]:
     parser.add_argument("--engine", action="store_true",
                         help="forward every remaining argument to the engine CLI")
     parser.add_argument("--list-workspaces", action="store_true")
+    parser.add_argument("--serve", action="store_true", help="run the authenticated API without a window")
+    parser.add_argument("--host", default="127.0.0.1", help="API bind address (default loopback)")
+    parser.add_argument("--port", type=int, default=8765, help="API port")
+    parser.add_argument("--remote", action="store_true",
+                        help="explicitly permit non-loopback plaintext HTTP")
     parser.add_argument("--settings", action="store_true",
                         help="open the settings dialog after startup")
     args, rest = parser.parse_known_args(argv)
@@ -123,6 +128,8 @@ def build_context(app: QApplication) -> tuple[AppContext, OperationController]:
     ctx = AppContext(config=config, database=db, engine=engine, approvals=approvals,
                      telemetry=telemetry, audio=audio, secrets=secrets, ai=ai,
                      theme_manager=theme_manager)
+    from .validation import ValidationService
+    ctx.validation = ValidationService(db, ctx.scope, ctx.project_id)
     controller = OperationController(db, engine, approvals, scope=ctx.scope)
     return ctx, controller
 
@@ -149,6 +156,10 @@ def main(argv: list[str] | None = None) -> int:
         os.environ["ZEUS_DATA_DIR"] = str(Path(args.data_dir).expanduser().resolve())
 
     QApplication.setAttribute(Qt.ApplicationAttribute.AA_ShareOpenGLContexts, True)
+    if args.serve:
+        # No window is constructed. The offscreen platform also avoids an X11
+        # dependency for ThemeManager during headless service bootstrap.
+        os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
     app = QApplication(sys.argv[:1])
     app.setApplicationName("ZEUS")
     app.setApplicationDisplayName("ZEUS")
@@ -167,6 +178,9 @@ def main(argv: list[str] | None = None) -> int:
                             f"{type(exc).__name__}: {exc}\n\n"
                             f"Logs: {data_dir() / 'zeus-app.log'}")
         return 1
+
+    if args.serve:
+        return _serve(ctx, args)
 
     window = MainWindow(ctx, controller)
     window.show()
@@ -198,6 +212,32 @@ def main(argv: list[str] | None = None) -> int:
         shutdown(ctx)
 
 
+def _serve(ctx, args) -> int:
+    """Run only the HTTP adapter; no MainWindow or display surface is created."""
+    import signal
+    from .api_server import NetworkApiServer, TokenStore
+    store = TokenStore(ctx.db)
+    token = store.bootstrap()
+    server = NetworkApiServer(__import__("zeus.api_backend", fromlist=["build_backend"]).build_backend(ctx).server,
+                              store, host=args.host, port=args.port, allow_remote=args.remote)
+    stopped = __import__("threading").Event()
+    previous = signal.getsignal(signal.SIGINT)
+    signal.signal(signal.SIGINT, lambda *_: stopped.set())
+    try:
+        server.start()
+        if token:
+            # Printed once on explicit bootstrap. Only its digest was persisted.
+            print(f"ZEUS API bearer token: {token}", flush=True)
+        print(f"ZEUS API listening on {server.url}", flush=True)
+        while not stopped.wait(0.25):
+            pass
+        return 0
+    finally:
+        server.stop()
+        signal.signal(signal.SIGINT, previous)
+        shutdown(ctx)
+
+
 def shutdown(ctx=None) -> None:
     """Release everything the process holds so files are not left locked.
 
@@ -209,7 +249,7 @@ def shutdown(ctx=None) -> None:
     from contextlib import suppress
 
     if ctx is not None:
-        for name in ("engine", "store", "approvals", "db", "secrets"):
+        for name in ("validation", "engine", "store", "approvals", "db", "secrets"):
             resource = getattr(ctx, name, None)
             closer = getattr(resource, "close", None)
             if callable(closer):

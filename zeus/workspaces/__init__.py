@@ -21,6 +21,7 @@ from .reports import ReportsWorkspace
 from .system_ws import SystemWorkspace
 from .tasks import TasksWorkspace
 from .terminal_ws import TerminalWorkspace
+from .validation import ValidationWorkspace
 
 # nav key -> workspace class. The OPS key is served by the dashboard, which is
 # built directly by MainWindow because it merges live telemetry and engine state.
@@ -42,6 +43,7 @@ WORKSPACES: dict[str, type[Workspace]] = {
     "explorer": ExplorerWorkspace,
     "approvals": ApprovalsWorkspace,
     "terminal": TerminalWorkspace,
+    "validation": ValidationWorkspace,
 }
 
 LABELS = {key: cls.label for key, cls in WORKSPACES.items()}

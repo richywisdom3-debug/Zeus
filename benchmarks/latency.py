@@ -81,6 +81,72 @@ def measure(name: str, category: str, fn, *, warmup: int, samples: int,
 
 
 # ----------------------------------------------------------------- local ops
+# ------------------------------------------------------- v10 local hot paths
+def v10_measurements(ctx, project_id: str, client) -> list[dict]:
+    """Local hot paths added in v10: asset/anchor/coverage, campaigns and traffic.
+
+    Operations that commit to SQLite are labelled ``durable-sqlite`` and are
+    reported exactly as they measure. WAL plus ``synchronous=NORMAL`` keeps them
+    fast, but they are never folded into a sub-2 ms claim unless the samples are.
+    """
+    from zeus.dual_graph import AssetGraph, DualGraph
+    from zeus.planner_loop import CampaignManager
+    from zeus.security import ExecutionScope
+    from zeus.traffic import TrafficStore
+
+    assets = AssetGraph(ctx.db, project_id)
+    for index in range(200):
+        assets.upsert("endpoint", f"https://lab.example.test/item{index}")
+    anchor_asset = assets.upsert("endpoint", "https://lab.example.test/anchor")
+    graph = DualGraph(ctx.db, project_id, "cmp-latency")
+    intent = graph.upsert_exploration("intent", "latency-intent", title="Benchmark")
+    graph.anchor(intent["id"], anchor_asset["id"])
+    traffic = TrafficStore(ctx.db, project_id)
+    recorded = traffic.record("GET", "https://lab.example.test/latency", status=200)
+    scope = ExecutionScope(ctx.db, ctx.approvals)
+    campaigns = CampaignManager(
+        ctx.db, scope, project_id,
+        sender=lambda url, timeout, limit: {"url": url, "status": 200,
+                                            "headers": {}, "body_bytes": b""})
+    campaign = campaigns.create("Benchmark campaign", "https://lab.example.test/one",
+                                budget_seconds=30)
+    counter = {"n": 0}
+
+    def unique(prefix="endpoint"):
+        counter["n"] += 1
+        return f"https://lab.example.test/{prefix}{counter['n']}"
+
+    return [
+        measure("asset_upsert_new", "durable-sqlite",
+                lambda: assets.upsert("endpoint", unique()), warmup=20, samples=200,
+                notes="insert + inferred parent edges, WAL commit"),
+        measure("asset_lookup_indexed", "durable-sqlite",
+                lambda: assets.find("endpoint", "https://lab.example.test/item7"),
+                warmup=50, samples=500, notes="unique(project,kind,key) lookup"),
+        measure("anchor_link", "durable-sqlite",
+                lambda: graph.anchor(intent["id"], anchor_asset["id"]),
+                warmup=20, samples=200, notes="idempotent coverage-anchor upsert"),
+        measure("anchor_reverse_lookup", "durable-sqlite",
+                lambda: graph.anchors_for_asset(anchor_asset["id"]),
+                warmup=50, samples=500),
+        measure("coverage_query_indexed", "durable-sqlite",
+                lambda: graph.coverage(project_id=project_id), warmup=10, samples=100,
+                notes="counters via indexed aggregates + bounded 200-asset page"),
+        measure("traffic_metadata_insert", "durable-sqlite",
+                lambda: traffic.record("GET", unique("traffic"), status=200),
+                warmup=20, samples=200, notes="evidence row insert, empty bodies"),
+        measure("traffic_metadata_fetch", "durable-sqlite",
+                lambda: traffic.get(recorded["id"]), warmup=50, samples=500),
+        measure("intent_enqueue", "durable-sqlite",
+                lambda: campaigns.add_goal(campaign["id"], "follow-up", unique("intent")),
+                warmup=5, samples=50,
+                notes="durable intent + exploration node + planner event"),
+        measure("api_auth_and_dispatch", "internal-call",
+                lambda: client.call("secrets.catalogue", "list"), warmup=50, samples=500,
+                notes="capability dispatch through the API boundary (no telemetry sampling)"),
+    ]
+
+
 def local_measurements() -> list[dict]:
     from PySide6.QtWidgets import QApplication
 
@@ -171,6 +237,8 @@ def local_measurements() -> list[dict]:
                                             task="analyse cve"),
                         warmup=50, samples=500),
             ])
+
+            results.extend(v10_measurements(ctx, project_id, client))
             return results
         finally:
             closer = getattr(ctx, "engine", None)

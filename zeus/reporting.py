@@ -573,3 +573,26 @@ def generate(db, project_id: str, fmt: str, kind: str, subtitle: str = "",
     else:
         path.write_text(body, encoding="utf-8", newline="\n")
     return path
+
+
+def export_validation(db, project_id: str, campaign_id: str,
+                      output_dir: str | Path | None = None) -> dict[str, str]:
+    """Export only durable recorded traffic and graph lineage for one project."""
+    from .dual_graph import DualGraph
+    from .traffic import TrafficStore
+    campaign = db.query_one("SELECT id FROM campaigns WHERE id=? AND project_id=?",
+                            (campaign_id, project_id))
+    if campaign is None:
+        raise ValueError("campaign not found in this project")
+    directory = Path(output_dir) if output_dir else db.path.parent / "exports"
+    directory.mkdir(parents=True, exist_ok=True)
+    har_path = directory / f"{campaign_id}-traffic.har"
+    lineage_path = directory / f"{campaign_id}-lineage.json"
+    TrafficStore(db, project_id).export_har(
+        har_path, project_id=project_id, campaign_id=campaign_id)
+    lineage_path.write_text(json.dumps(DualGraph(db, project_id, campaign_id).lineage(campaign_id),
+                                       indent=2, default=str), encoding="utf-8")
+    db.audit("operator", "validation.exported", {
+        "project_id": project_id, "campaign_id": campaign_id,
+        "traffic": har_path.name, "lineage": lineage_path.name})
+    return {"traffic": str(har_path), "lineage": str(lineage_path)}

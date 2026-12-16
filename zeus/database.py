@@ -11,7 +11,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Iterable, Iterator
 
-SCHEMA_VERSION = 2
+SCHEMA_VERSION = 3
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS meta(key TEXT PRIMARY KEY, value TEXT NOT NULL);
@@ -145,6 +145,135 @@ CREATE TABLE IF NOT EXISTS crypto_experiments(
 CREATE INDEX IF NOT EXISTS idx_evolution_runs_genome ON evolution_runs(genome_uid);
 CREATE INDEX IF NOT EXISTS idx_evolution_mut_gene ON evolution_mutations(gene);
 CREATE INDEX IF NOT EXISTS idx_crypto_experiments_kind ON crypto_experiments(kind);
+
+-- v10: traffic evidence, evidence links, campaign/planner state and the dual
+-- asset/exploration graph with coverage anchors. Additive only.
+CREATE TABLE IF NOT EXISTS traffic_exchanges(
+    id TEXT PRIMARY KEY, project_id TEXT NOT NULL DEFAULT '',
+    campaign_id TEXT DEFAULT '', intent_id TEXT DEFAULT '',
+    method TEXT NOT NULL, url TEXT NOT NULL, scheme TEXT DEFAULT 'http',
+    host TEXT NOT NULL DEFAULT '', port INTEGER DEFAULT 0, path TEXT DEFAULT '',
+    status INTEGER DEFAULT 0, request_headers TEXT NOT NULL DEFAULT '{}',
+    response_headers TEXT NOT NULL DEFAULT '{}',
+    request_body TEXT DEFAULT '', response_body TEXT DEFAULT '',
+    request_bytes INTEGER DEFAULT 0, response_bytes INTEGER DEFAULT 0,
+    request_truncated INTEGER NOT NULL DEFAULT 0,
+    response_truncated INTEGER NOT NULL DEFAULT 0,
+    body_limit INTEGER DEFAULT 65536, redacted INTEGER NOT NULL DEFAULT 0,
+    source TEXT DEFAULT 'proxy', started TEXT NOT NULL, finished TEXT DEFAULT '',
+    duration_ms REAL DEFAULT 0.0, request_sha256 TEXT DEFAULT '',
+    response_sha256 TEXT DEFAULT '', error TEXT DEFAULT '');
+CREATE INDEX IF NOT EXISTS idx_traffic_project_time ON traffic_exchanges(project_id, started);
+CREATE INDEX IF NOT EXISTS idx_traffic_host ON traffic_exchanges(host);
+CREATE INDEX IF NOT EXISTS idx_traffic_campaign ON traffic_exchanges(campaign_id, intent_id);
+
+CREATE TABLE IF NOT EXISTS evidence_links(
+    id INTEGER PRIMARY KEY AUTOINCREMENT, project_id TEXT NOT NULL DEFAULT '',
+    finding_id TEXT NOT NULL, exchange_id TEXT NOT NULL, excerpt TEXT DEFAULT '',
+    relation TEXT DEFAULT 'observed_in', created TEXT NOT NULL,
+    UNIQUE(finding_id, exchange_id));
+CREATE INDEX IF NOT EXISTS idx_evidence_links_finding ON evidence_links(finding_id);
+CREATE INDEX IF NOT EXISTS idx_evidence_links_exchange ON evidence_links(exchange_id);
+
+CREATE TABLE IF NOT EXISTS campaigns(
+    id TEXT PRIMARY KEY, project_id TEXT NOT NULL, name TEXT NOT NULL DEFAULT '',
+    goal TEXT NOT NULL DEFAULT '', status TEXT NOT NULL DEFAULT 'pending',
+    mode TEXT NOT NULL DEFAULT 'deterministic', budget_json TEXT NOT NULL DEFAULT '{}',
+    usage_json TEXT NOT NULL DEFAULT '{}', criteria_json TEXT NOT NULL DEFAULT '{}',
+    params_json TEXT NOT NULL DEFAULT '{}', planner_state TEXT DEFAULT '',
+    error TEXT DEFAULT '', created TEXT NOT NULL, updated TEXT NOT NULL,
+    started TEXT DEFAULT '', finished TEXT DEFAULT '', paused_at TEXT DEFAULT '');
+CREATE INDEX IF NOT EXISTS idx_campaigns_project ON campaigns(project_id, created);
+
+CREATE TABLE IF NOT EXISTS campaign_goals(
+    id TEXT PRIMARY KEY, campaign_id TEXT NOT NULL, project_id TEXT NOT NULL,
+    title TEXT NOT NULL DEFAULT '', description TEXT NOT NULL DEFAULT '',
+    criteria_json TEXT NOT NULL DEFAULT '{}', status TEXT NOT NULL DEFAULT 'open',
+    created TEXT NOT NULL, updated TEXT NOT NULL);
+CREATE INDEX IF NOT EXISTS idx_campaign_goals_campaign ON campaign_goals(campaign_id);
+
+CREATE TABLE IF NOT EXISTS campaign_intents(
+    id TEXT PRIMARY KEY, campaign_id TEXT NOT NULL, project_id TEXT NOT NULL,
+    goal_id TEXT DEFAULT '', kind TEXT NOT NULL DEFAULT 'scan',
+    action TEXT NOT NULL DEFAULT '', target TEXT NOT NULL DEFAULT '',
+    params_json TEXT NOT NULL DEFAULT '{}', status TEXT NOT NULL DEFAULT 'pending',
+    priority INTEGER NOT NULL DEFAULT 0, depends_on_json TEXT NOT NULL DEFAULT '[]',
+    dedup_key TEXT NOT NULL DEFAULT '', result_json TEXT NOT NULL DEFAULT '{}',
+    attempts INTEGER NOT NULL DEFAULT 0, max_attempts INTEGER NOT NULL DEFAULT 2,
+    claimed_by TEXT DEFAULT '', claimed_at TEXT DEFAULT '', approval_id TEXT DEFAULT '',
+    error TEXT DEFAULT '', created TEXT NOT NULL, updated TEXT NOT NULL,
+    started TEXT DEFAULT '', finished TEXT DEFAULT '');
+CREATE UNIQUE INDEX IF NOT EXISTS idx_intent_dedup ON campaign_intents(campaign_id, dedup_key)
+    WHERE dedup_key != '';
+CREATE INDEX IF NOT EXISTS idx_intent_campaign_status ON campaign_intents(campaign_id, status, priority);
+CREATE INDEX IF NOT EXISTS idx_intent_goal ON campaign_intents(goal_id);
+
+CREATE TABLE IF NOT EXISTS campaign_attempts(
+    id TEXT PRIMARY KEY, campaign_id TEXT NOT NULL, intent_id TEXT NOT NULL,
+    attempt_no INTEGER NOT NULL DEFAULT 1, worker_id TEXT DEFAULT '',
+    status TEXT NOT NULL DEFAULT 'running', output_json TEXT NOT NULL DEFAULT '{}',
+    error TEXT DEFAULT '', started TEXT NOT NULL, finished TEXT DEFAULT '',
+    duration_ms REAL DEFAULT 0.0);
+CREATE INDEX IF NOT EXISTS idx_attempts_intent ON campaign_attempts(intent_id);
+
+CREATE TABLE IF NOT EXISTS campaign_events(
+    id INTEGER PRIMARY KEY AUTOINCREMENT, ts TEXT NOT NULL, campaign_id TEXT NOT NULL,
+    event TEXT NOT NULL, detail_json TEXT NOT NULL DEFAULT '{}',
+    actor TEXT DEFAULT 'planner');
+CREATE INDEX IF NOT EXISTS idx_campaign_events_campaign ON campaign_events(campaign_id, id);
+
+CREATE TABLE IF NOT EXISTS campaign_todolist(
+    id TEXT PRIMARY KEY, campaign_id TEXT NOT NULL, title TEXT NOT NULL,
+    status TEXT NOT NULL DEFAULT 'open', owner TEXT DEFAULT 'planner',
+    intent_id TEXT DEFAULT '', created TEXT NOT NULL, updated TEXT NOT NULL);
+CREATE INDEX IF NOT EXISTS idx_todolist_campaign ON campaign_todolist(campaign_id, status);
+
+CREATE TABLE IF NOT EXISTS asset_nodes(
+    id TEXT PRIMARY KEY, project_id TEXT NOT NULL, kind TEXT NOT NULL,
+    key TEXT NOT NULL, value TEXT NOT NULL, label TEXT DEFAULT '',
+    metadata_json TEXT NOT NULL DEFAULT '{}', created TEXT NOT NULL,
+    updated TEXT NOT NULL, UNIQUE(project_id, kind, key));
+CREATE INDEX IF NOT EXISTS idx_asset_nodes_project_kind ON asset_nodes(project_id, kind, key);
+
+CREATE TABLE IF NOT EXISTS asset_edges(
+    id TEXT PRIMARY KEY, project_id TEXT NOT NULL, source TEXT NOT NULL,
+    target TEXT NOT NULL, kind TEXT NOT NULL, metadata_json TEXT NOT NULL DEFAULT '{}',
+    created TEXT NOT NULL, UNIQUE(source, target, kind));
+CREATE INDEX IF NOT EXISTS idx_asset_edges_source ON asset_edges(source, kind);
+CREATE INDEX IF NOT EXISTS idx_asset_edges_target ON asset_edges(target, kind);
+
+CREATE TABLE IF NOT EXISTS exploration_nodes(
+    id TEXT PRIMARY KEY, project_id TEXT NOT NULL, campaign_id TEXT DEFAULT '',
+    kind TEXT NOT NULL, key TEXT NOT NULL, title TEXT NOT NULL DEFAULT '',
+    body TEXT DEFAULT '', status TEXT DEFAULT 'open', confidence TEXT DEFAULT 'observed',
+    metadata_json TEXT NOT NULL DEFAULT '{}', created TEXT NOT NULL,
+    updated TEXT NOT NULL, UNIQUE(project_id, campaign_id, kind, key));
+CREATE INDEX IF NOT EXISTS idx_exploration_campaign ON exploration_nodes(campaign_id, kind);
+CREATE INDEX IF NOT EXISTS idx_exploration_project ON exploration_nodes(project_id, kind);
+
+CREATE TABLE IF NOT EXISTS exploration_edges(
+    id TEXT PRIMARY KEY, project_id TEXT NOT NULL, campaign_id TEXT DEFAULT '',
+    source TEXT NOT NULL, target TEXT NOT NULL, kind TEXT NOT NULL,
+    label TEXT DEFAULT '', created TEXT NOT NULL, UNIQUE(source, target, kind));
+CREATE INDEX IF NOT EXISTS idx_exploration_edges_source ON exploration_edges(source, kind);
+CREATE INDEX IF NOT EXISTS idx_exploration_edges_target ON exploration_edges(target, kind);
+
+CREATE TABLE IF NOT EXISTS asset_anchors(
+    id INTEGER PRIMARY KEY AUTOINCREMENT, project_id TEXT NOT NULL,
+    exploration_node_id TEXT NOT NULL, asset_node_id TEXT NOT NULL,
+    campaign_id TEXT DEFAULT '', kind TEXT DEFAULT 'observes',
+    intent_id TEXT DEFAULT '', attempt_id TEXT DEFAULT '',
+    finding_id TEXT DEFAULT '', exchange_id TEXT DEFAULT '',
+    note TEXT DEFAULT '', created TEXT NOT NULL,
+    UNIQUE(exploration_node_id, asset_node_id, kind));
+CREATE INDEX IF NOT EXISTS idx_anchors_asset ON asset_anchors(asset_node_id, kind);
+CREATE INDEX IF NOT EXISTS idx_anchors_exploration ON asset_anchors(exploration_node_id);
+CREATE INDEX IF NOT EXISTS idx_anchors_project ON asset_anchors(project_id, campaign_id);
+
+CREATE TABLE IF NOT EXISTS api_tokens(
+    token_sha256 TEXT PRIMARY KEY, role TEXT NOT NULL DEFAULT 'operator',
+    project_id TEXT DEFAULT '', created TEXT NOT NULL,
+    last_used TEXT DEFAULT '', revoked INTEGER NOT NULL DEFAULT 0);
 """
 
 
@@ -182,6 +311,10 @@ class Database:
                     (str(SCHEMA_VERSION),))
             if current < 2:
                 self._migrate_v2()
+            if current < 3:
+                self._migrate_v3()
+                current = 3
+            if current < SCHEMA_VERSION:
                 self.conn.execute(
                     "INSERT OR REPLACE INTO meta(key,value) VALUES('schema_version',?)",
                     (str(SCHEMA_VERSION),))
@@ -208,6 +341,20 @@ class Database:
         }.items():
             if name not in existing:
                 self.conn.execute(ddl)
+
+    def _migrate_v3(self) -> None:
+        """Additive v10 migration and backfill; safe to run repeatedly."""
+        rows = self.conn.execute(
+            "SELECT id, project_id, name, goal, criteria_json, created FROM campaigns c "
+            "WHERE NOT EXISTS (SELECT 1 FROM campaign_goals g WHERE g.campaign_id=c.id)"
+        ).fetchall()
+        for row in rows:
+            self.conn.execute(
+                "INSERT INTO campaign_goals(id,campaign_id,project_id,title,description,"
+                "criteria_json,status,created,updated) VALUES(?,?,?,?,?,?,?,?,?)",
+                (new_id("goal"), row["id"], row["project_id"], row["name"] or "Goal",
+                 row["goal"] or "", row["criteria_json"] or "{}", "open",
+                 row["created"], utcnow()))
 
     @contextmanager
     def transaction(self) -> Iterator[sqlite3.Connection]:
@@ -371,6 +518,13 @@ class Database:
                  description, evidence, remediation, "unverified", utcnow()))
             self.conn.commit()
         self.audit("operator", "finding.created", {"id": fid, "asset": asset, "title": title})
+        try:
+            from .graph_model import auto_hook_finding
+            auto_hook_finding(self, fid, project_id or "", asset, title, severity,
+                              description)
+        except Exception:
+            # Graph write-back is additive; a hook failure must never lose a finding.
+            pass
         return fid
 
     def findings(self, limit: int = 200) -> list[dict]:

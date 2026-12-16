@@ -36,6 +36,7 @@ SECONDARY = [
     ("explorer", "EXPLORER", "code"),
     ("approvals", "APPROVALS", "approvals"),
     ("terminal", "TERMINAL", "terminal"),
+    ("validation", "VALIDATION", "graph"),
 ]
 
 GROUPS = [

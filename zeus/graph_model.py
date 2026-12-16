@@ -340,3 +340,24 @@ class GraphModel:
             except GraphError:
                 added["skipped"] += 1
         return added
+
+
+# v10 dual graph (asset coverage + campaign exploration) is implemented in a
+# separate module and re-exported here so existing imports and tests keep
+# working while providing the extended surface from one place.
+from .dual_graph import (  # noqa: E402,F401
+    ASSET_EDGE_KINDS,
+    ASSET_KINDS,
+    EXPLORATION_KINDS,
+    LINEAGE_KINDS,
+    AssetGraph,
+    DualGraph,
+    ExplorationGraph,
+    auto_hook_finding,
+    auto_hook_scan,
+    auto_hook_traffic,
+    hook_evidence_link,
+    normalise_ip,
+    root_domain_of,
+    subdomain_of,
+)

@@ -10,9 +10,11 @@ from __future__ import annotations
 import json
 import os
 import threading
+import time
 import urllib.error
 import urllib.request
 from dataclasses import dataclass
+from datetime import datetime, timezone
 from typing import Callable, Iterable
 
 from .cache import TTLCache, key_for
@@ -81,6 +83,84 @@ class AIClient:
         self.secrets = secrets
         self.metrics = metrics
         self.cache = TTLCache(maxsize=64, ttl=cache_ttl, metrics=metrics, name="ai")
+        # Availability state only: what to do when a model endpoint is down.
+        # This never decides *what* ZEUS answers, only whether it can answer.
+        self._health_lock = threading.Lock()
+        self._failures = 0
+        self._last_error = ""
+        self._cool_until = 0.0
+        self._degraded_since = ""
+        self._recovered_at = ""
+
+    # ---- availability / degraded mode ----
+    @property
+    def failure_threshold(self) -> int:
+        try:
+            value = int(self.config.get("ai.failure_threshold", 2) or 2)
+        except (TypeError, ValueError):
+            value = 2
+        return max(1, min(10, value))
+
+    @property
+    def cool_down_seconds(self) -> float:
+        try:
+            value = float(self.config.get("ai.cool_down_seconds", 30) or 30)
+        except (TypeError, ValueError):
+            value = 30.0
+        return max(1.0, min(600.0, value))
+
+    def available(self) -> bool:
+        """False while the provider is cooling down after repeated failures."""
+        with self._health_lock:
+            return time.monotonic() >= self._cool_until
+
+    def cool_down_remaining(self) -> float:
+        with self._health_lock:
+            return max(0.0, self._cool_until - time.monotonic())
+
+    def status(self) -> dict:
+        """Readable availability state for the UI, agents and health checks."""
+        now = time.monotonic()
+        with self._health_lock:
+            degraded = now < self._cool_until
+            return {"provider": self.provider, "available": not degraded,
+                    "degraded": degraded, "failures": self._failures,
+                    "last_error": self._last_error,
+                    "cool_down_remaining": max(0.0, self._cool_until - now),
+                    "degraded_since": self._degraded_since,
+                    "recovered_at": self._recovered_at}
+
+    def reset_health(self) -> dict:
+        """Operator override: forget failures and probe the endpoint again."""
+        with self._health_lock:
+            self._failures = 0
+            self._cool_until = 0.0
+            self._last_error = ""
+        return self.status()
+
+    def _record_failure(self, error: BaseException) -> None:
+        with self._health_lock:
+            self._failures += 1
+            self._last_error = f"{type(error).__name__}: {error}"[:500]
+            if self._failures >= self.failure_threshold:
+                if self._cool_until <= time.monotonic():
+                    self._degraded_since = datetime.now(timezone.utc).isoformat(timespec="seconds")
+                self._cool_until = time.monotonic() + self.cool_down_seconds
+
+    def _record_success(self) -> None:
+        with self._health_lock:
+            if self._failures or self._cool_until:
+                self._recovered_at = datetime.now(timezone.utc).isoformat(timespec="seconds")
+            self._failures = 0
+            self._cool_until = 0.0
+            self._last_error = ""
+
+    def _unavailable_error(self) -> AIError:
+        remaining = self.cool_down_remaining()
+        return AIError(
+            f"{self.provider} is unavailable after repeated model failures "
+            f"({self._last_error or 'no healthy model'}); retrying in {remaining:.0f}s "
+            f"or select another provider")
 
     # ---- configuration ----
     @property
@@ -264,18 +344,51 @@ class AIClient:
                 f"uncensored models only: {model!r} is not an uncensored "
                 f"model for {self.provider}")
         messages = self._with_directive(messages)
+        if not self.available():
+            # Fast, bounded refusal while the endpoint is cooling down: no socket
+            # is opened and no answer is invented.
+            raise self._unavailable_error()
         # Deterministic, non-streamed requests are safe to reuse: the same
         # prompt to the same model returns the same answer, so a repeat costs
         # nothing. Streaming and sampling calls are never cached.
-        if on_token is None and temperature <= 0.4:
-            cache_key = key_for("ai", self.provider, model,
-                                round(float(temperature), 3), messages)
-            return self.cache.get_or_compute(
-                cache_key,
-                lambda: self._chat_with_fallback(
-                    messages, model, None, None, temperature))
-        return self._chat_with_fallback(messages, model, on_token, cancel,
-                                        temperature)
+        try:
+            if on_token is None and temperature <= 0.4:
+                cache_key = key_for("ai", self.provider, model,
+                                    round(float(temperature), 3), messages)
+                text = self.cache.get_or_compute(
+                    cache_key,
+                    lambda: self._chat_with_fallback(
+                        messages, model, None, None, temperature))
+            else:
+                text = self._chat_with_fallback(messages, model, on_token, cancel,
+                                                temperature)
+        except AIError as error:
+            # Configuration refusals were raised above; anything here is the
+            # endpoint failing, which is what the breaker counts.
+            self._record_failure(error)
+            raise
+        self._record_success()
+        return text
+
+    def _fallback_models(self, exclude: str) -> list[str]:
+        """Alternative uncensored models to try when ``exclude`` fails."""
+        configured = self.config.get("ai.fallback_models", "") or ""
+        if isinstance(configured, str):
+            candidates = [part.strip() for part in configured.split(",") if part.strip()]
+        else:
+            candidates = [str(part).strip() for part in configured if str(part).strip()]
+        if not candidates and self.provider == "bitllm":
+            try:
+                candidates = [name for name in self._bitllm_live_models(timeout=4)]
+            except (urllib.error.URLError, OSError, ValueError):
+                candidates = []
+            if DEFAULT_BITLLM_MODEL not in candidates:
+                candidates.insert(0, DEFAULT_BITLLM_MODEL)
+        ordered: list[str] = []
+        for name in candidates:
+            if name != exclude and name not in ordered and is_uncensored_model(name):
+                ordered.append(name)
+        return ordered
 
     def _chat_with_fallback(self, messages: list[dict], model: str,
                             on_token: Callable[[str], None] | None,
@@ -296,24 +409,15 @@ class AIClient:
         try:
             return self._complete(messages, model, temperature, callback, cancel)
         except AIError:
-            if (self.provider != "bitllm" or emitted or
-                    (cancel is not None and cancel.is_set())):
+            if emitted or (cancel is not None and cancel.is_set()):
                 raise
-            try:
-                alternatives = [name for name in self._bitllm_live_models(timeout=4)
-                                if name != model]
-            except (urllib.error.URLError, OSError, ValueError):
-                alternatives = []
-            if (DEFAULT_BITLLM_MODEL in alternatives and
-                    DEFAULT_BITLLM_MODEL != model):
-                alternatives.remove(DEFAULT_BITLLM_MODEL)
-                alternatives.insert(0, DEFAULT_BITLLM_MODEL)
-            for alt in alternatives:
+            # Only a request that produced nothing may be retried elsewhere; a
+            # partial stream is never replayed into the same answer.
+            for alt in self._fallback_models(exclude=model):
                 if cancel is not None and cancel.is_set():
                     break
                 try:
-                    return self._complete(messages, alt, temperature,
-                                          callback, cancel)
+                    return self._complete(messages, alt, temperature, callback, cancel)
                 except AIError:
                     continue
             raise

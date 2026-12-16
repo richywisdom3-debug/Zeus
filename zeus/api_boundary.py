@@ -419,6 +419,16 @@ class ApiClient:
         self.actor = actor
         self._role = role
 
+    @property
+    def server(self) -> ApiServer:
+        """The transport-agnostic server behind this client."""
+        return self._server
+
+    @property
+    def role(self) -> str:
+        """The explicitly bound role, or ``""`` when resolved from the actor."""
+        return self._role or ""
+
     def call(self, capability: str, method: str, **arguments: Any) -> Any:
         return self._server.call(self.actor, capability, method, arguments,
                                  role=self._role).value
