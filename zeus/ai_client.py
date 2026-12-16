@@ -398,6 +398,8 @@ class AIClient:
         anything, retry on another live uncensored model."""
         emitted = False
 
+        self._retry_cancelled = False
+
         def emit(piece: str) -> None:
             nonlocal emitted
             if piece:
@@ -413,6 +415,7 @@ class AIClient:
                 raise
             # Only a request that produced nothing may be retried elsewhere; a
             # partial stream is never replayed into the same answer.
+            self._retry_cancelled = False
             for alt in self._fallback_models(exclude=model):
                 if cancel is not None and cancel.is_set():
                     break
@@ -420,6 +423,10 @@ class AIClient:
                     return self._complete(messages, alt, temperature, callback, cancel)
                 except AIError:
                     continue
+            if self._retry_cancelled:
+                # The operator pressed STOP while a fallback was in flight; that
+                # is a cancellation, not a model failure to penalise.
+                raise AIError("request cancelled") from None
             raise
 
     def _complete(self, messages: list[dict], model: str, temperature: float,
@@ -467,6 +474,14 @@ class AIClient:
             raise AIError(f"ollama unreachable: {exc}") from exc
         return "".join(chunks)
 
+    def _completion_cap(self) -> int:
+        """``ai.max_tokens`` when set: a smaller ceiling means a faster reply."""
+        try:
+            value = int(self.config.get("ai.max_tokens", 0) or 0)
+        except (TypeError, ValueError):
+            return 0
+        return value if value > 0 else 0
+
     def _chat_openai(self, messages, model, on_token, cancel, temperature) -> str:
         provider = self.provider
         url = self.base_url
@@ -475,10 +490,14 @@ class AIClient:
             raise AIError(f"{provider} provider URL is not configured")
         if provider != "bitllm" and not key:
             raise AIError(f"{provider} provider key is not configured")
-        body = json.dumps({
+        payload = {
             "model": model, "messages": messages, "temperature": temperature,
             "stream": bool(on_token),
-        }).encode("utf-8")
+        }
+        cap = self._completion_cap()
+        if cap:
+            payload["max_tokens"] = cap
+        body = json.dumps(payload).encode("utf-8")
         headers = {"Content-Type": "application/json"}
         if key:
             headers["Authorization"] = f"Bearer {key}"
@@ -512,6 +531,8 @@ class AIClient:
                     if piece:
                         chunks.append(piece)
                         on_token(piece)
+                if cancel is not None and cancel.is_set():
+                    self._retry_cancelled = True
         except urllib.error.HTTPError as exc:
             detail = exc.read().decode("utf-8", "replace")[:400]
             raise AIError(f"{provider} HTTP {exc.code}: {detail}") from exc

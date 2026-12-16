@@ -81,7 +81,13 @@ DEFAULT_CONFIG: dict[str, Any] = {
             "lightweight": "", "fallback": "",
         },
         "personality": "ZEUS",
+        # Streaming shows the first words in a fraction of a second and does
+        # not let the provider's hidden reasoning pad the wait. The answer
+        # cache still serves repeats of deterministic prompts instantly.
         "stream": True,
+        # Optional token cap for completions: a smaller ceiling cuts latency a
+        # lot. 0 means "no cap" (the provider default).
+        "max_tokens": 0,
     },
     "terminal": {
         "shell": "",
