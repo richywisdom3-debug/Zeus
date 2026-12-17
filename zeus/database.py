@@ -385,7 +385,70 @@ class Database:
                           "ON approvals(campaign_id)")
 
     @contextmanager
+    def batch(self) -> Iterator[sqlite3.Connection]:
+        """Coalesce many writes into a single durable commit.
+
+        ``transaction()`` commits on exit; under WAL each commit is a file sync.
+        Graph write-back for one exchange touches a dozen rows, so it is done in
+        one batch and made durable once. Nesting is safe: only the outermost
+        batch commits, and an inner failure propagates to it and rolls back.
+        """
+        depth = getattr(self, "_batch_depth", 0)
+        with self.lock:
+            self._batch_depth = depth + 1
+            try:
+                yield self.conn
+            except Exception:
+                self._batch_depth = depth
+                if depth == 0:
+                    self.conn.rollback()
+                raise
+            else:
+                self._batch_depth = depth
+                if depth == 0:
+                    self.conn.commit()
+
+    def flush(self) -> None:
+        """Make pending writes visible to readers without ending a batch.
+
+        Rows written inside a batch are readable on this connection, but code
+        that writes a node and then links to it needs the row to be durable
+        before the link's own reads run.
+        """
+        with self.lock:
+            self.conn.commit()
+
+    @contextmanager
+    def reading(self) -> Iterator[sqlite3.Connection]:
+        """A lookup that leaves no transaction open on the shared connection.
+
+        Outside a batch there is nothing pending, so the implicit read
+        transaction is discarded without a commit (a commit here would be a
+        needless WAL sync). Inside a batch there may be unsent writes, and
+        rolling back would silently discard them, so the batch owns that work
+        and its flush boundary is respected.
+        """
+        with self.lock:
+            if getattr(self, "_batch_depth", 0):
+                yield self.conn
+                return
+            conn = self.conn
+            try:
+                yield conn
+            except Exception:
+                if conn.in_transaction:
+                    conn.rollback()
+                raise
+            else:
+                if conn.in_transaction:
+                    conn.rollback()
+
+    @contextmanager
     def transaction(self) -> Iterator[sqlite3.Connection]:
+        if getattr(self, "_batch_depth", 0):
+            # Inside a batch the work is committed once, by the outer scope.
+            yield self.conn
+            return
         with self.lock:
             try:
                 yield self.conn

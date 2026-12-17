@@ -365,15 +365,27 @@ class AssetGraph:
                     (display, label or existing["label"] or display[-80:], _dumps(merged),
                      stamp, existing["id"]))
                 node_id = existing["id"]
+                node = None
             else:
                 conn.execute(
                     "INSERT INTO asset_nodes(id,project_id,kind,key,value,label,"
                     "metadata_json,created,updated) VALUES(?,?,?,?,?,?,?,?,?)",
                     (node_id, pid, kind, key, display, label or display[-80:], _dumps(meta),
                      stamp, stamp))
-        node = self._asset_row(self.db.query_one(
-            "SELECT * FROM asset_nodes WHERE id=?", (node_id,)))
+                # Built from the values just written, never re-read in a second
+                # committing transaction.
+                node = {
+                    "id": node_id, "project_id": pid, "kind": kind, "key": key,
+                    "value": display, "label": label or display[-80:],
+                    "metadata_json": _dumps(meta), "created": stamp, "updated": stamp,
+                }
+        if node is None:
+            node = self._asset_row(self.db.query_one(
+                "SELECT * FROM asset_nodes WHERE id=?", (node_id,)))
         assert node is not None
+        # The links below read nodes back, including ones created moments ago in
+        # this same batch, so those rows must be durable before the reads run.
+        self.db.flush()
         if parent:
             self.link(parent, node_id, self._parent_edge_kind(kind))
         elif kind != "root_domain" and not meta.get("_no_infer"):
@@ -444,13 +456,15 @@ class AssetGraph:
             if b["project_id"] != pid or (self.project_id and pid != self.project_id):
                 raise ValueError("asset link crosses project boundary")
             edge_id = _stable("ae", source, target, kind)
+            created = utcnow()
             conn.execute(
                 "INSERT OR IGNORE INTO asset_edges(id,project_id,source,target,kind,"
                 "metadata_json,created) VALUES(?,?,?,?,?,?,?)",
-                (edge_id, pid, source, target, kind, "{}", utcnow()))
-        row = self.db.query_one("SELECT * FROM asset_edges WHERE id=?", (edge_id,))
-        assert row is not None
-        return row
+                (edge_id, pid, source, target, kind, "{}", created))
+        # Synthesised from the values just written: this call only adds an edge
+        # with an empty payload, so a pre-existing row carries the same data.
+        return {"id": edge_id, "project_id": pid, "source": source, "target": target,
+                "kind": kind, "metadata_json": "{}", "created": created}
 
     def upsert_edge(self, source: str, target: str, kind: str = "related_to") -> dict:
         return self.link(source, target, kind)
@@ -616,19 +630,22 @@ class DualGraph:
         pid = project_id if project_id is not None else self.project_id
         campaign = self.campaign_id if campaign_id is None else campaign_id
         kind = str(kind or "observes").strip().lower()
-        with self.db.transaction() as conn:
+        # Validate the endpoints in a lookup that never commits: a pure read
+        # must not pay for a WAL file sync.
+        with self.db.reading() as conn:
             ex = conn.execute("SELECT id,project_id,campaign_id FROM exploration_nodes WHERE id=?",
                               (exploration_node_id,)).fetchone()
             asset = conn.execute("SELECT id,project_id FROM asset_nodes WHERE id=?",
                                  (asset_node_id,)).fetchone()
-            if ex is None:
-                raise KeyError(f"exploration node not found: {exploration_node_id}")
-            if asset is None:
-                raise KeyError(f"asset node not found: {asset_node_id}")
-            if ex["project_id"] != asset["project_id"]:
-                raise ValueError("anchor endpoints belong to different projects")
-            pid = ex["project_id"]
-            campaign = campaign if campaign is not None else (ex["campaign_id"] or "")
+        if ex is None:
+            raise KeyError(f"exploration node not found: {exploration_node_id}")
+        if asset is None:
+            raise KeyError(f"asset node not found: {asset_node_id}")
+        if ex["project_id"] != asset["project_id"]:
+            raise ValueError("anchor endpoints belong to different projects")
+        pid = ex["project_id"]
+        campaign = campaign if campaign is not None else (ex["campaign_id"] or "")
+        with self.db.transaction() as conn:
             conn.execute(
                 "INSERT INTO asset_anchors(project_id,exploration_node_id,asset_node_id,"
                 "campaign_id,kind,intent_id,attempt_id,finding_id,exchange_id,note,created) "
@@ -1069,6 +1086,17 @@ def auto_hook_traffic(db, project_id: str, exchange: dict, *,
                       campaign_id: str = "", intent_id: str = "", goal_id: str = "",
                       finding_id: str = "") -> dict:
     """Write an HTTP exchange into the dual graph and anchor evidence."""
+    # One exchange writes a dozen graph rows; make them durable once, not once
+    # per row, and keep the anchor inside the same unit of work.
+    with db.batch():
+        return _auto_hook_traffic(db, project_id, exchange, campaign_id=campaign_id,
+                                  intent_id=intent_id, goal_id=goal_id,
+                                  finding_id=finding_id)
+
+
+def _auto_hook_traffic(db, project_id: str, exchange: dict, *,
+                       campaign_id: str = "", intent_id: str = "", goal_id: str = "",
+                       finding_id: str = "") -> dict:
     pid = project_id or exchange.get("project_id") or _first_project(db)
     if not pid:
         return {}
