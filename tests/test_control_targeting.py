@@ -441,3 +441,121 @@ def test_the_launcher_uses_the_allowlist_first():
 
     assert "cmd.exe" in launcher.NEVER_LAUNCH
     assert "powershell.exe" in launcher.NEVER_LAUNCH
+
+
+def test_asking_for_a_browser_opens_that_browser(monkeypatch):
+    """D-18: 'edge' resolved to whichever browser was installed - Chrome here."""
+    from zeus import launcher
+
+    installed = {
+        "chrome": r"C:\Program Files\Google\Chrome\Application\chrome.exe",
+        "msedge": r"C:\Program Files (x86)\Microsoft\Edge\Application\msedge.exe",
+        "firefox": r"C:\Program Files\Mozilla Firefox\firefox.exe",
+    }
+
+    def fake_which(name):
+        return installed.get(name.lower())
+
+    monkeypatch.setattr(launcher.shutil, "which", fake_which)
+    monkeypatch.setattr(launcher.os.path, "exists", lambda path: False)
+    assert launcher.resolve("edge").endswith("msedge.exe")
+    assert launcher.resolve("msedge").endswith("msedge.exe")
+    assert launcher.resolve("chrome").endswith("chrome.exe")
+    assert launcher.resolve("firefox").endswith("firefox.exe")
+    # A generic request may take whichever browser comes first, but it must never
+    # be how a NAMED browser is resolved.
+    assert launcher.resolve("browser").endswith(("firefox.exe", "chrome.exe"))
+
+
+def test_a_shell_is_never_launched_even_if_the_index_has_one(monkeypatch):
+    """D-19: 'powershell' reached PowerShell ISE through the program index."""
+    from zeus import launcher
+
+    monkeypatch.setattr(launcher, "_exact_matches", lambda words: [
+        {"name": "Windows PowerShell ISE",
+         "path": r"C:\windows\system32\WindowsPowerShell\v1.0\powershell_ise.exe",
+         "source": "path"},
+    ])
+    with pytest.raises(launcher.LauncherError):
+        launcher.Launcher().find("powershell")
+
+
+@pytest.mark.parametrize("name", [
+    "cmd.exe", "powershell.exe", "powershell_ise.exe", "pwsh.exe", "wt.exe",
+    "windowsterminal.exe", "conhost.exe", "conemu64.exe", "wsl.exe",
+    "C:\\Windows\\System32\\cmd.exe",
+])
+def test_shell_names_are_forbidden(name):
+    from zeus import launcher
+
+    assert launcher._is_forbidden(name)
+
+
+@pytest.mark.parametrize("name", [
+    "notepad.EXE", "calc.EXE", "chrome.exe", "msedge.exe", "explorer.EXE",
+    "mspaint.EXE", "commandprompt.exe",
+])
+def test_real_programs_are_not_forbidden(name):
+    from zeus import launcher
+
+    assert not launcher._is_forbidden(name)
+
+
+def test_a_shell_needed_by_a_curated_entry_counts_as_not_installed(monkeypatch):
+    """A candidate list that reached a shell must resolve to nothing, not start it."""
+    from zeus import launcher
+
+    monkeypatch.setattr(launcher.shutil, "which",
+                        lambda name: r"C:\x\powershell.exe")
+    assert launcher.resolve("terminal") == ""
+
+
+# ------------------------------------------------------- end-to-end, as wired
+
+def test_open_then_type_lands_in_the_window_that_was_opened(rig, monkeypatch):
+    """The chat path for "open notepad and type X", from launch to keystroke."""
+    from zeus import launcher
+
+    control, fake = rig
+
+    def fake_open(self, app):
+        # A real launch produces one new window; the fixture already has one for
+        # pid 500, so reuse it rather than making the title ambiguous.
+        if not any(row["pid"] == 500 for row in fake.window_rows):
+            fake.window_rows.append({"handle": 101, "title": "Untitled - Notepad",
+                                     "pid": 500})
+        return {"app": app, "label": "Notepad", "path": r"C:\notepad.exe",
+                "pid": 500, "source": "allowlist", "argv": [r"C:\notepad.exe"]}
+
+    monkeypatch.setattr(launcher.Launcher, "open", fake_open)
+    opened = control.app_open("notepad", wait=2.0)
+    assert opened["focused"] is True
+    window = opened["window"]
+    assert window["title"] == "Untitled - Notepad" and window["handle"] == 101
+
+    control.text("Hello, World! $5",
+                 target=dc.Target(window["title"], window["pid"]))
+    assert fake.focused == 101
+    assert _typed(fake) == "hello, world! $5"
+
+
+def test_chat_phrase_reaches_the_right_window(rig):
+    """'type hello into notepad' -> the exact window, not the front one."""
+    from zeus.workspaces.assistant import _typing_plan
+
+    control, fake = rig
+    plan = _typing_plan("type hello into notepad")
+    assert fake.focused == 202                      # Command Prompt in front
+    control.text(plan["text"], target=plan["window"])
+    assert fake.focused == 101
+    assert _typed(fake) == "hello"
+
+
+def test_a_target_that_is_gone_refuses_and_types_nothing(rig):
+    from zeus.workspaces.assistant import _typing_plan
+
+    control, fake = rig
+    plan = _typing_plan("type hello into access")
+    with pytest.raises(dc.DesktopControlError):
+        control.text(plan["text"], target=plan["window"])
+    assert _typed(fake) == ""

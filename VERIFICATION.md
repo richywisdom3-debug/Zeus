@@ -905,7 +905,29 @@ Measured on this host: the installed-program index holds **1711** entries in ~1.
 cached (300 s TTL); `notepad` → `C:\windows\system32\notepad.EXE`, `paint` → `WindowsApps\mspaint.EXE`,
 `chrome` → Chrome, `vlr`/`vlc` → refused (not installed).
 
-### H.4 What is NOT verified
+### H.4 Found while re-verifying the commit (same session, answered "make sure there's no bugs")
+
+Re-tracing the operator's real sentences end to end found two defects that the unit tests had missed
+because the tests only exercised the *curated* allowlist, and both defects lived in what an alias
+resolved to.
+
+| ID | Severity | Defect | Disposition |
+| --- | --- | --- | --- |
+| D-18 | HIGH | Every browser alias (`edge`, `msedge`, `firefox`, `brave`) mapped to one generic `browser` entry, which returned the first *installed* candidate. Asking ZEUS for **Edge opened Chrome**. This is the same "wrong app" failure the work exists to prevent. | Fixed: `chrome`, `edge` and `firefox` are separate curated entries with their own candidate lists; `browser` (the intentionally generic word) remains. Measured on this host: `edge` → `msedge.exe`, `firefox` → `firefox.exe`, `chrome` → `chrome.exe`. Regression tests `test_asking_for_a_browser_opens_that_browser`. |
+| D-19 | HIGH | `cmd`, `powershell`, `shell` and `wt` were aliased to `terminal`, whose candidate list included `wt` and `powershell`, and `Launcher.find` would also return any `NEVER_LAUNCH` program from the installed-program index — `powershell` opened **PowerShell ISE**. The documented "shells are never launchable" invariant was false. | Fixed: the shell aliases are removed; `terminal` holds only Unix terminals; the denylist grew to the whole PowerShell/conhost/Windows Terminal/WSL family plus prefix matching; `_is_forbidden` is now enforced in `resolve()` **and** in `find()`'s index path, so a shell that reaches either route is treated as not installed. Regression tests `test_a_shell_is_never_launched_even_if_the_index_has_one`, `test_shell_names_are_forbidden`, `test_real_programs_are_not_forbidden`, `test_a_shell_needed_by_a_curated_entry_counts_as_not_installed`. |
+
+Also verified end to end against the fake OS (not previously covered): `app_open` finds the new
+window, focuses it, and a following `text` lands in **that** window (`test_open_then_type_lands_in_the_window_that_was_opened`);
+"type hello into notepad" reaches Notepad while Command Prompt is in front; a target that does not exist
+refuses and types nothing. Every `capability.method` called by the CONTROL workspace was checked against
+the registered permission set (22 call sites, 0 missing), and the touched modules were checked for
+unused imports and shadowed methods (none).
+
+Re-run after the fixes: full suite **1065 passed, 2 skipped**; smoke **21 workspaces, 0 failures**;
+self-test **58/58**; ZDEG **PASS**, 147 advisory, digest `323d743d…c97771a2`; `git diff --check` clean;
+`ZEUS_v9.3.py` unchanged (0 diff lines).
+
+### H.5 What is NOT verified
 
 - **Driving a real desktop.** Every assertion here runs against a fake Win32 layer, because running
   them for real would type into whatever is on the tester's screen. The `SendInput` records, focus
@@ -915,3 +937,6 @@ cached (300 s TTL); `notepad` → `C:\windows\system32\notepad.EXE`, `paint` →
 - **Elevated targets.** Typing into a window owned by an administrator process requires ZEUS itself to
   run elevated; this is refused/failed-closed by the focus check, not specially handled.
 - **The CONTROL workspace in a live GUI** — constructed and driven offscreen only.
+- **Which installed program an ambiguous name means.** The index is real and was measured here, but
+  "opens the program you meant" for names *outside* the curated list depends on the index of the machine
+  it runs on; an ambiguous name is refused rather than guessed, which is the safe failure.

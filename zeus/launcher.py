@@ -37,10 +37,16 @@ LAUNCHABLE_SUFFIXES = {".exe", ".com", ".bat", ".cmd", ".lnk", ".appref-ms"}
 
 #: Targets that would open a shell or a URL handler rather than a program.
 NEVER_LAUNCH = {
-    "cmd.exe", "powershell.exe", "pwsh.exe", "wscript.exe", "cscript.exe",
-    "mshta.exe", "rundll32.exe", "regsvr32.exe", "conhost.exe", "bash.exe",
-    "sh.exe", "wt.exe", "conemu64.exe",
+    "cmd.exe", "powershell.exe", "powershell_ise.exe", "pwsh.exe", "pwsh-preview.exe",
+    "wscript.exe", "cscript.exe", "mshta.exe", "rundll32.exe", "regsvr32.exe",
+    "conhost.exe", "bash.exe", "sh.exe", "wt.exe", "wt.0.exe", "conemu64.exe",
+    "windowsterminal.exe", "openconsole.exe", "wsl.exe", "wslg.exe", "ubuntu.exe",
+    "ubuntu1604.exe", "kali.exe", "debian.exe", "sethc.exe", "utilman.exe",
+    "explorer.exe.bak", "winexplain.exe",
 }
+#: Prefixes that always mean a shell or script host, whatever the suffix.
+NEVER_PREFIXES = ("powershell", "pwsh", "windowsterminal", "openconsole",
+                  "cmd", "conhost", "wsl", "cscript", "wscript")
 
 #: Registry keys whose Name value is safe to put in front of the operator.
 SAFE_NAME_VALUES = ("DisplayName",)
@@ -79,16 +85,37 @@ APPS: dict[str, dict[str, Any]] = {
     },
     "browser": {
         "label": "Web browser",
-        "candidates": ["firefox", "google-chrome", "chromium", "msedge",
-                       _win("Google", "Chrome", "Application", "chrome.exe"),
+        "candidates": [_win("Google", "Chrome", "Application", "chrome.exe"),
+                       _win86("Google", "Chrome", "Application", "chrome.exe"),
                        _win("Mozilla Firefox", "firefox.exe"),
-                       _win86("Microsoft", "Edge", "Application", "msedge.exe")],
+                       _win86("Mozilla Firefox", "firefox.exe"),
+                       _win86("Microsoft", "Edge", "Application", "msedge.exe"),
+                       "google-chrome", "chromium", "firefox"],
+        "args": [],
+    },
+    "chrome": {
+        "label": "Google Chrome",
+        "candidates": [_win("Google", "Chrome", "Application", "chrome.exe"),
+                       _win86("Google", "Chrome", "Application", "chrome.exe"),
+                       "chrome"],
+        "args": [],
+    },
+    "edge": {
+        "label": "Microsoft Edge",
+        "candidates": [_win86("Microsoft", "Edge", "Application", "msedge.exe"),
+                       _win("Microsoft", "Edge", "Application", "msedge.exe"),
+                       "msedge"],
+        "args": [],
+    },
+    "firefox": {
+        "label": "Mozilla Firefox",
+        "candidates": [_win("Mozilla Firefox", "firefox.exe"),
+                       _win86("Mozilla Firefox", "firefox.exe"), "firefox"],
         "args": [],
     },
     "terminal": {
         "label": "Terminal",
-        "candidates": ["x-terminal-emulator", "gnome-terminal", "konsole", "xterm",
-                       "wt", "powershell"],
+        "candidates": ["x-terminal-emulator", "gnome-terminal", "konsole", "xterm"],
         "args": [],
     },
     "files": {
@@ -126,14 +153,17 @@ APPS: dict[str, dict[str, Any]] = {
 }
 
 # Extra words a person uses for a curated entry. Only these aliases are
-# accepted, so an unknown word never reaches a program by accident.
+# accepted, so an unknown word never reaches a program by accident. A browser
+# name maps to that browser, never to a generic "open whichever browser is
+# installed": asking for Edge and getting Chrome is the wrong app.
 ALIASES: dict[str, str] = {
-    "chrome": "browser", "firefox": "browser", "edge": "browser", "msedge":
-    "browser", "brave": "browser",
-    "files": "files", "explorer": "files",
-    "notepad": "notepad", "textpad": "notepad",
-    "cmd": "terminal", "powershell": "terminal", "terminal": "terminal",
-    "shell": "terminal", "wt": "terminal",
+    "chrome": "chrome", "google chrome": "chrome", "chromium": "chrome",
+    "edge": "edge", "msedge": "edge", "microsoft edge": "edge",
+    "firefox": "firefox",
+    "browser": "browser", "web": "browser", "internet": "browser",
+    "files": "files", "explorer": "files", "file manager": "files",
+    "notepad": "notepad", "textpad": "notepad", "editor": "editor",
+    "terminal": "terminal",
     "calc": "calculator", "mspaint": "paint", "paint": "paint",
 }
 
@@ -352,8 +382,22 @@ def search(text: str) -> list[dict[str, Any]]:
     return [dict(row, rank=rank) for rank, row in scored[:20]]
 
 
+def _is_forbidden(path: str) -> bool:
+    """True for a shell or script host, which must never be launched as an app."""
+    name = Path(path).name.lower()
+    if name in NEVER_LAUNCH:
+        return True
+    stem = name.rsplit(".", 1)[0] if "." in name else name
+    return stem.startswith(NEVER_PREFIXES)
+
+
 def resolve(name: str) -> str:
-    """Absolute path of the first installed candidate, or ``""``."""
+    """Absolute path of the first installed candidate, or ``""``.
+
+    The denylist is applied here as well as at index time: a shell that somehow
+    reaches a candidate list is treated as not installed, so no path through this
+    function can start one.
+    """
     text = str(name or "").strip()
     key = text.lower()
     key = ALIASES.get(key, key)
@@ -362,11 +406,11 @@ def resolve(name: str) -> str:
         raise LauncherError(f"unknown application {name!r}; known: {', '.join(sorted(APPS))}")
     for candidate in entry["candidates"]:
         if os.path.isabs(candidate):
-            if os.path.exists(candidate):
+            if os.path.exists(candidate) and not _is_forbidden(candidate):
                 return candidate
         else:
             found = shutil.which(candidate)
-            if found:
+            if found and not _is_forbidden(found):
                 return found
     return ""
 
@@ -440,6 +484,10 @@ class Launcher:
             return {"app": alias, "label": APPS[alias]["label"], "source": "allowlist",
                     "argv": [path, *APPS[alias]["args"]], "path": path}
         hits = _exact_matches(text)
+        # A shell is never a launchable app, whatever the index happens to hold
+        # (PowerShell ISE, Windows Terminal, conhost ...). Drop them before the
+        # count, so a shell and a real program with one name means "refuse".
+        hits = [row for row in hits if not _is_forbidden(row["path"])]
         if len(hits) == 1:
             row = hits[0]
             return {"app": _norm(row["name"]).replace(" ", "-") or Path(row["path"]).stem,
