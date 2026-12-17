@@ -86,6 +86,7 @@ class StatusBar(QWidget):
 
         self.ops_label = QLabel("0 ACTIVE OPS", self)
         self.pending_chip = Chip("0 PENDING", theme, "neutral", self)
+        self.control_chip = Chip("CONTROL OFF", theme, "neutral", self)
         self.auto_chip = Chip("AUTO-APPROVE OFF", theme, "neutral", self)
         self.clock = QLabel("", self)
 
@@ -102,6 +103,7 @@ class StatusBar(QWidget):
         layout.addStretch(1)
         layout.addWidget(self.ops_label)
         layout.addWidget(self.pending_chip)
+        layout.addWidget(self.control_chip)
         layout.addWidget(self.auto_chip)
         layout.addSpacing(4)
         layout.addWidget(self.clock)
@@ -132,7 +134,7 @@ class StatusBar(QWidget):
             f"font-size: {theme.typography.micro_size}pt; font-weight: 700; letter-spacing: 1.2px;")
         for stat in (self.cpu, self.mem, self.disk, self.net):
             stat.set_theme(theme)
-        for chip in (self.pending_chip, self.auto_chip):
+        for chip in (self.pending_chip, self.control_chip, self.auto_chip):
             chip.set_theme(theme)
         self.update()
 
@@ -173,6 +175,15 @@ class StatusBar(QWidget):
             self.pending_chip.set_text(f"{count} PENDING", "warn")
         else:
             self.pending_chip.set_text("0 PENDING", "neutral")
+
+    def set_control(self, enabled: bool, waiting: int = 0) -> None:
+        """Whether machine control is on, and how many calls are parked on it."""
+        if not enabled:
+            self.control_chip.set_text("CONTROL OFF", "neutral")
+        elif waiting:
+            self.control_chip.set_text(f"CONTROL · {waiting} AWAITING", "warn")
+        else:
+            self.control_chip.set_text("CONTROL ARMED", "ok")
 
     def set_auto(self, level: str, tiers: list[str] | None = None) -> None:
         if level == "OFF":

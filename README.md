@@ -7,73 +7,190 @@ vault, an exploration graph, cryptography and DNA-evolution labs, report generat
 uncensored AI assistant. It also ships a standalone single-file engine, `ZEUS_v9.3.py`, with a
 Tkinter Neo-Matrix dashboard for Kali/Linux, offline use and remote-Kali orchestration.
 
-**v10 closes the external-validation loop** on top of that v9.3 core (the engine and its 58-test
-selftest are untouched):
-
-- **traffic evidence** — a loopback HTTP/HTTPS recording proxy with mandatory header redaction,
-  size caps, a local CA and first-class evidence links (`zeus/traffic.py`);
-- **planner → intent → worker campaigns** — durable, lease-claimed, budgeted, pausable, resumable
-  and scope/approval gated (`zeus/planner_loop.py`);
-- **asset + exploration graph with coverage anchors** — deterministic deduplicated assets, lineage
-  edges, forward/reverse anchor lookup and honest coverage counters (`zeus/dual_graph.py`);
-- **authenticated network API server** — the *same* `ApiServer` boundary over loopback HTTP, adding
-  no policy of its own (`zeus/api_server.py`, `python -m zeus --serve`);
-- **AI degraded mode** — when model endpoints are dead, ZEUS stays usable and says so: bounded
-  fail-fast, cool-down, model failover, explicit status, automatic recovery.
+**v10 turns ZEUS from a console you watch into an operator that acts.** It can drive this machine
+the way a human does — move and click the mouse, type, send hotkeys, focus, move, minimise and
+close windows, take screenshots, list and end processes, launch programs and run commands — and
+**every one of those actions is its own approval request that a human must answer before it
+runs.** Nothing is auto-approved, replayed or silently performed.
 
 **No React, no TypeScript, no JavaScript, no Electron, no HTML/CSS frontend.** Every ZEUS screen is
 Qt Widgets and QPainter; the standalone engine uses Tk.
 
-> **Verification status (this session):** `866 passed, 1 skipped` of 867 pytest tests on Windows 11
-> (Python 3.14.5, PySide6 6.12.1); `tools/smoke.py` 19 workspaces / 0 failures; standalone
-> `--selftest` 58/58; `python -m zeus.zdeg` PASS. Full evidence, benchmarks and limitations are in
-> [`VERIFICATION.md`](VERIFICATION.md) and [Â§31](#31-v10--integrated-external-validation-workflow).
+> **Verification status (this session — Windows 11, Python 3.14.5, PySide6 6.12.1):**
+> `899 passed, 1 skipped` of 900 pytest tests, exit 0 · feature audit `35/35 passed, 0 failed`
+> (`python -m work.audit_features`) · gated call hot path **median 0.016 ms, p99 0.052 ms** ·
+> 19 workspaces build headless · PQC self-test 13 primitives · audit chain verifies after every
+> decision. Full evidence and limitations are in [`VERIFICATION.md`](VERIFICATION.md).
 
----
+## Quick start
 
-## 1. Overview
+```bat
+cd C:\Users\richy\Music\Zeus
+py -3 -m pip install -r requirements.txt
+py -3 -m zeus
+```
 
-### Launching it
+Or double-click **`Zeus.vbs`** (no console window) / **`Zeus.bat`**. On Kali:
 
-| Platform | How you launch |
-| --- | --- |
-| Windows | double-click **`Zeus.vbs`** (no console window) or `Zeus.bat`; or `python -m zeus` |
-| Kali/Debian | run `./install_kali.sh` once, then **Applications → ZEUS**, or type `zeus` |
-| Any | `python -m zeus` (window + API), `python -m zeus --serve` (API only), `python -m zeus --no-api` (window only) |
+```bash
+./install_kali.sh && zeus
+```
 
-One launch brings up the whole system: the cockpit window, the in-process boundary, the embedded
-agent stack and the authenticated API on `http://127.0.0.1:8765`. Nothing else has to be started
-separately.
+Full install, launch and troubleshooting detail is in [§1](#1-install-and-launch).
 
-ZEUS combines two products in one repository:
+## Contents
 
-1. **PySide6 desktop application (`zeus/`, run with `python -m zeus`)** — the full cockpit:
-   19 workspaces (including the v10 Validation workspace for campaigns, traffic evidence and
-   coverage), specialised agents, approval matrix, runtime isolation, VPN management,
-   cryptography/PQC lab, DNA evolution lab, reporting, and AI assistant. It loads the standalone
-   engine by path for scanning, payloads, OPSEC and scope primitives instead of duplicating them.
-2. **Standalone single-file engine (`ZEUS_v9.3.py`, run with `./zeus-cli`)** — a Kali-first
-   recon → plan → exploit → report orchestrator with a Tk dashboard, offline mind, reflex shell and
-   remote-Kali execution. It has no PySide6 dependency and keeps its own CLI.
+| § | Section |
+|---|---|
+| 1 | [Install and launch](#1-install-and-launch) |
+| 2 | [Machine control — every action needs your approval](#2-machine-control--every-action-needs-your-approval) |
+| 3 | [Mission](#3-mission) |
+| 4 | [Key capabilities](#4-key-capabilities) |
+| 5 | [Architecture](#5-architecture) |
+| 6 | [Repository structure](#6-repository-structure) |
+| 7 | [Modules and subsystems](#7-modules-and-subsystems) |
+| 8 | [Agents](#8-agents) |
+| 9 | [AI providers and models](#9-ai-providers-and-models) |
+| 10 | [Tools and integrations](#10-tools-and-integrations) |
+| 11 | [Unified coordination](#11-unified-coordination) |
+| 12 | [Parallel execution](#12-parallel-execution) |
+| 13 | [Cybersecurity capability](#13-cybersecurity-capability) |
+| 14 | [Cryptography](#14-cryptography) |
+| 15 | [DNA evolution](#15-dna-evolution) |
+| 16 | [Performance](#16-performance) |
+| 17 | [Security model](#17-security-model) |
+| 18 | [Reporting](#18-reporting) |
+| 19 | [API and frontend](#19-api-and-frontend) |
+| 20 | [CLI usage](#20-cli-usage) |
+| 21 | [Requirements and data directories](#21-requirements-and-data-directories) |
+| 22 | [Configuration](#22-configuration) |
+| 23 | [Environment variables](#23-environment-variables) |
+| 24 | [Testing](#24-testing) |
+| 25 | [Benchmarks](#25-benchmarks) |
+| 26 | [Packaging on Kali](#26-packaging-on-kali) |
+| 27 | [Troubleshooting](#27-troubleshooting) |
+| 28 | [Known limitations](#28-known-limitations) |
+| 29 | [Current status](#29-current-status) |
+| 30 | [Future roadmap](#30-future-roadmap) |
+| 31 | [v10 — integrated external validation workflow](#31-v10--integrated-external-validation-workflow) |
 
-Both share a common goal: make security tooling auditable, scope-aware and measurable instead of a
-collection of unlogged shell commands.
+## 1. Install and launch
 
-## 2. Mission
+### Windows
+
+```bat
+cd C:\Users\richy\Music\Zeus
+
+py -3 -m pip install -r requirements.txt      :: one time
+py -3 -m zeus                                 :: launch the cockpit + API
+```
+
+`py -3` is the Python launcher; any Python 3.11+ install works as `python`. `Zeus.vbs` and
+`Zeus.bat` do the same: they prefer `.venv\Scripts\pythonw.exe` and fall back to the system Python.
+
+Arm or disarm machine control from the command line (it is **off** by default):
+
+```bat
+py -3 -m zeus --enable-control      :: arm; every action still needs its own approval
+py -3 -m zeus --disable-control     :: disarm
+```
+
+### Kali / Debian
+
+```bash
+git clone https://github.com/richywisdom3-debug/Zeus.git
+cd Zeus
+./install_kali.sh                     # deps, both launchers, both menu entries
+zeus                                  # launch the cockpit
+```
+
+| Where | What it opens |
+|---|---|
+| Applications menu → **ZEUS** | the PySide6 cockpit — this is the app |
+| `zeus` | same cockpit from a terminal |
+| Applications menu → **ZEUS Engine** | the single-file Tk engine (terminal fallback) |
+| `zeus-cli` | same engine from a terminal |
+
+`./install_kali.sh --gui-only` installs just the cockpit, `--engine-only` just the engine, and
+`--no-deps` skips apt. PySide6 comes from `python3-pyside6.*`; if your distro lacks those packages
+the installer says so and `python3 -m pip install PySide6` works instead.
+
+### Any platform, from source
+
+```bash
+python3 -m pip install -r requirements.txt
+python3 -m zeus                 # window + authenticated API on 127.0.0.1:8765
+python3 -m zeus --no-api        # window only
+python3 -m zeus --serve         # API only, no window
+python3 -m zeus --version       # ZEUS 9.3.0
+```
+
+One launch starts everything: the cockpit, the in-process boundary, the agent stack and the
+authenticated API. Nothing else needs starting separately. The bearer token is kept in
+`%LOCALAPPDATA%\ZEUS\api-token.txt` (`~/.local/share/zeus/api-token.txt` on Linux).
+
+## 2. Machine control — every action needs your approval
+
+ZEUS holds the same powers a human has at this keyboard. None of them are free.
+
+**What it can do.** `desktop.control` — `mouse_move`, `mouse_click`, `mouse_drag`, `mouse_scroll`,
+`mouse_position`, `text`, `key`, `hotkey`, `windows`, `window_focus`, `window_minimize`,
+`window_maximize`, `window_move`, `window_close`, `screenshot`, `status`. `desktop.system` —
+`processes`, `kill`, `open_app`, `status`. `desktop.command` — one command per call, with output.
+
+**How approval works.** There is no bypass:
+
+1. The CONTROL workspace calls the boundary (`ApiServer.call`).
+2. The boundary sees `requires_human` and **blocks** on the approval channel.
+3. A request appears in **APPROVALS** showing the exact capability, method and arguments — the
+   text you approve is the text that runs.
+4. You approve or reject. Approving wakes the parked call, which runs **exactly once**.
+5. The decision, the execution and the result each land in the hash-chained audit log.
+
+| Guarantee | Where it is proven |
+|---|---|
+| A control call cannot run without a human `True` | `tests/test_desktop_gate.py` |
+| A rejection runs nothing and raises `ApprovalRequired` | same |
+| An approval is single-use and cannot be replayed | same |
+| Arguments reach the request verbatim, so you approve what runs | same |
+| A policy `PERMIT` verdict is **not** a human approval | same |
+| An agent identity can never hold or call control | same |
+| Irreversible commands (`format`, `diskpart`, …) are refused outright — no approval can grant them | `zeus/desktop_control.py` denylist |
+| Control stays off until `security.desktop_control` is literally `true` | `zeus/desktop_control.py` |
+
+The CONTROL workspace (sidebar → **CONTROL**) drives all of it: pointer, keyboard, windows,
+processes, screen capture, a live view of calls currently parked in the gate, and the capability
+catalogue showing what is granted and what is gated.
+
+## 3. Mission
 
 Provide an operator-grade, **local-first** security operations workspace that:
 
 - refuses to act outside an authorised scope unless a human approves it;
 - records what happened in a tamper-evident audit chain;
 - routes work across specialised agents and real engine primitives instead of faking results;
-- measures its own performance honestly (including reporting where sub-2 ms is *not* achieved);
+- measures its own performance honestly, including where sub-2 ms is *not* achieved;
 - evolves its planner genome under explicit validation, promotion and rollback controls;
 - lets an operator verify every claim from the repository: tests, benchmarks, audit log and reports.
 
-## 3. Key capabilities
+ZEUS combines two products in one repository:
+
+1. **PySide6 desktop application (`zeus/`, run with `python -m zeus`)** — the full cockpit:
+   19 workspaces (including CONTROL for the gated desktop operator and VALIDATION for campaigns,
+   traffic evidence and coverage), specialised agents, approval matrix, runtime isolation, VPN
+   management, cryptography/PQC lab, DNA evolution lab, reporting and AI assistant. It loads the
+   standalone engine by path for scanning, payloads, OPSEC and scope primitives instead of
+   duplicating them.
+2. **Standalone single-file engine (`ZEUS_v9.3.py`, run with `./zeus-cli`)** — a Kali-first
+   recon → plan → exploit → report orchestrator with a Tk dashboard, offline mind, reflex shell and
+   remote-Kali execution. It has no PySide6 dependency and keeps its own CLI.
+
+## 4. Key capabilities
 
 - **Scoped execution and approvals** — deny-by-default project allowlists, denylist precedence,
   risk tiers `T0`–`T5`, auto-approve levels with kill switch, optional approval timeout.
+- **Gated machine control** — real pointer, keyboard, window, process, capture and command control,
+  one human approval per action (see §2).
 - **Gated operator terminal** — fixed verb set (`scan`, `probe`, `payloads`, `stage`, `leak`,
   `vpn status|route|up|down`, `audit`, `findings`, `genome`, …) with no raw shell.
 - **14 specialised agents** — registry with aliases, task routing, scope admission, status and
@@ -82,17 +199,15 @@ Provide an operator-grade, **local-first** security operations workspace that:
   execute`), task scheduler with priority, multi-agent role routing with independent validation,
   and a coordinator agent for cross-domain tasks.
 - **In-process API boundary** — declared capabilities, role permissions, rate limits, argument
-  validation, approval gating and hash-chained API audit records (`zeus/api_boundary.py`,
-  `zeus/api_backend.py`). The desktop app uses it in-process; v10 also exposes the same boundary
-  over authenticated loopback HTTP (`zeus/api_server.py`) without adding a second policy layer.
-- **v10 external validation loop** — recorded traffic evidence (`traffic.py`), planner → intent →
-  worker campaigns (`planner_loop.py`), asset + exploration graph coverage (`dual_graph.py`), an
-  authenticated loopback **network** HTTP API (`api_server.py`, `python -m zeus --serve`) and AI
-  degraded mode. Details and measured latency in §31.
+  validation, approval gating and hash-chained API audit records. The desktop app uses it
+  in-process; v10 also exposes the same boundary over authenticated loopback HTTP without adding a
+  second policy layer.
+- **v10 external validation loop** — recorded traffic evidence, planner → intent → worker
+  campaigns, asset + exploration graph coverage, an authenticated loopback HTTP API and AI degraded
+  mode. Details in §31.
 - **AI assistant (`chat` workspace)** — uncensored BitLLM default, provider/model selectors,
-  streaming tokens, automatic fallback when BitLLM is unavailable and an explicit degraded status
-  (bounded fail-fast, cool-down, automatic recovery); FreePi, OpenAI-compatible and Ollama
-  providers are supported.
+  streaming tokens, automatic fallback and an explicit degraded status; FreePi, OpenAI-compatible
+  and Ollama providers supported.
 - **Cryptography lab** — classical ciphers/encodings, hash/entropy statistics, ECDSA/lattice/PQC
   (ML-KEM, ML-DSA, SLH-DSA when `pqcrypto` is installed), password and bcrypt analysis, keys,
   integrity verification and verification reports.
@@ -109,26 +224,32 @@ Provide an operator-grade, **local-first** security operations workspace that:
 - **Standalone offline autonomy** — Python fallbacks for missing Kali tools, OfflineMind, Reflex
   shell, approval gate and remote-Kali SSH execution.
 
-## 4. Architecture
+## 5. Architecture
 
 ```
 ┌──────────────────────────────────────────────────────────────────────────┐
 │ PySide6 front end (zeus/main_window.py, zeus/workspaces/*, widgets/*)    │
-│  NavRail → 19 workspaces (chat landing, ops dashboard, analyst, …)       │
+│  NavRail → 19 workspaces (chat landing, ops dashboard, control, …)       │
 └───────────────────────────────┬──────────────────────────────────────────┘
-                                │ ApiClient (in-process API boundary)
+                    ApiClient   │   (in-process boundary)
 ┌───────────────────────────────▼──────────────────────────────────────────┐
-│ zeus/api_backend.py  — permissions, validation, approval gating, audit   │
+│ zeus/api_boundary.py  — roles, requires_human gate, rate limit, audit    │
 ├──────────────────────────────────────────────────────────────────────────┤
-│ AppContext services (zeus/context.py):                                  │
-│  approvals · specialized agents · vpn · scope · engine · db · api ·      │
-│  telemetry · secrets · knowledge · graph · reports · evolution · crypto  │
+│ zeus/api_backend.py   — every capability and its handler                 │
+└───────────────────────────────┬──────────────────────────────────────────┘
+                                │ requires_human
+┌───────────────────────────────▼──────────────────────────────────────────┐
+│ zeus/approval_channel.py — raise the request, park the caller,           │
+│                            wake it once when a human decides             │
+└───────────────────────────────┬──────────────────────────────────────────┘
+┌───────────────────────────────▼──────────────────────────────────────────┐
+│ zeus/security.py — ApprovalEngine: scope classify → queue → human        │
+│   decision → fan out to every attached consumer                          │
 └───────────────┬───────────────────────────────┬──────────────────────────┘
-                │ EngineService adapter         │ Pure/Python subsystems
+                │ EngineService adapter         │ subsystems
 ┌───────────────▼───────────────────┐   ┌────────▼─────────────────────────┐
-│ ZEUS_v9.3.py (loaded by path)     │   │ crypto_* · evolution_* · zdeg ·  │
-│ recon/scan/plan/payload/opsec/vpn │   │ fitness · regression · health ·  │
-│ scope guard · audit · DB · tools  │   │ optimizer · api_boundary · ...   │
+│ ZEUS_v9.3.py (loaded by path)     │   │ control · crypto_* · evolution_* │
+│ recon/scan/plan/payload/opsec/vpn │   │ dual_graph · planner_loop · ...  │
 └───────────────────────────────────┘   └──────────────────────────────────┘
 ┌──────────────────────────────────────────────────────────────────────────┐
 │ Storage: config.json (atomic), SQLite + audit chain, encrypted vault,    │
@@ -136,24 +257,36 @@ Provide an operator-grade, **local-first** security operations workspace that:
 └──────────────────────────────────────────────────────────────────────────┘
 ```
 
+A decision made in the gate is fanned out to **every** registered consumer
+(`ApprovalEngine.attach_consumer`): the campaign dispatcher, the machine-control channel and any
+project-scoped validation service. Consumers live on the gate, so a later `install()` from another
+project can never unhook one and leave a parked call waiting forever.
+
 The governing engine file is never rewritten by the app; `zeus/zdeg.py` pins its SHA-256
 (`GOVERNING_SPEC`). The GUI performs consequential calls through the API boundary; headless tools
 and the standalone engine may call engines directly.
 
-## 5. Repository structure
+## 6. Repository structure
 
 ```
 zeus/                  PySide6 application package (services, widgets, workspaces)
-  workspaces/          19 workspace views (chat, ops, analyst, payloads, validation, evolution, …)
+  app.py               entry point, CLI, bootstrap
+  api_boundary.py      capability boundary: roles, gate, rate limit, audit
+  api_backend.py       every capability and its handlers
+  security.py          ApprovalEngine, ExecutionScope, decision matrix
+  approval_channel.py  parks a gated call until a human decides
+  desktop_control.py   Win32 input, windows, processes, capture (gated)
+  workspaces/          19 workspace views (chat, ops, control, validation, evolution, …)
   widgets/             reusable Qt widgets (nav, header, terminal view, panels, …)
 ZEUS_v9.3.py           standalone single-file engine + Tk dashboard (loaded by path)
 zeus-cli               launcher for the standalone engine / Tk UI
-install_kali.sh        Kali/Debian installer for the standalone engine
-zeus-cli.desktop       desktop entry for the standalone Tk dashboard
+install_kali.sh        Kali/Debian installer for both launchers
+Zeus.vbs / Zeus.bat    Windows launchers
 packaging/             zeus.desktop, build-deb.sh (PySide6 desktop app .deb)
-tests/                 46 pytest files, 867 collected tests
+tests/                 46 pytest files, 900 collected tests
 tools/                 smoke.py (offscreen shell exercise), make_icon.py
-benchmarks/            bench.py, latency.py, startup.py, startup_compare.py + measured JSON
+benchmarks/            bench.py, latency.py, startup.py + measured JSON
+work/                  verification harnesses: audit_features.py, bench_stages.py
 docs/                  SPEC.md, AGENTS.md, UI design specs, FUSION_REPORT.md
 assets/                icons and image assets
 VERIFICATION.md        engineering/QA record: commands, results, defects, limitations
@@ -163,30 +296,32 @@ Runtime files written by the standalone engine (`ai_config.json`, `zeus_memory.d
 `zeus_system.log`, `vault/`, `vpn/`, `wireguard/`, `payloads/`, `wordlists/`, `artifacts/`,
 `classified_reports/`, `evolution_journal/`, `*.bak`) are git-ignored.
 
-## 6. Modules and subsystems
+## 7. Modules and subsystems
 
 | Area | Modules (in `zeus/`) | Responsibility |
 |---|---|---|
 | App shell | `app.py`, `main_window.py`, `context.py`, `theme.py`, `icons.py`, `audio.py`, `startup.py` | bootstrap, window/nav, context wiring, theming, audio cues |
 | API boundary | `api_boundary.py`, `api_backend.py` | capabilities, roles, rate limits, validation, audit, backend registration |
+| Approvals | `security.py`, `approval_channel.py`, workspace `approvals.py` | decision matrix, parked calls, single-use grants, consumer fan-out |
+| Machine control | `desktop_control.py`, workspace `control.py` | Win32 input/window/process/capture/command, every action gated |
 | Network API server | `api_server.py` | authenticated loopback HTTP adapter over the same boundary: bearer tokens (SHA-256 digests), roles, rate limits, body caps, per-request audit, `--serve` headless mode |
 | Traffic evidence | `traffic.py` | recording HTTP/HTTPS proxy, local CA, header redaction, body caps/truncation, SQLite evidence store, evidence links, JSON/HAR export |
 | Planner loop | `planner_loop.py` | durable campaigns/goals/intents/attempts/events, lease-claimed workers, dependencies, budgets, pause/resume/stop, restart recovery, scope+approval gating |
 | Dual graph | `dual_graph.py` | deterministic asset nodes/edges, exploration lineage, coverage anchors with forward/reverse lookup, coverage/untested queries, integrity checks, export |
 | Validation workspace | `validation.py`, workspace `validation.py` | campaign control, live traffic evidence, coverage view and report hand-off |
-| Approvals & security | `security.py`, `app_security.py`, `self_protection.py`, `runtime_isolation.py` | decision matrix, app hardening, integrity baseline/posture, sandboxed runs |
+| App security | `app_security.py`, `self_protection.py`, `runtime_isolation.py` | app hardening, integrity baseline/posture, sandboxed runs |
 | Engine & execution | `engine_service.py`, `operations.py`, `agents.py`, `specialized_agents.py`, `performance.py` | engine adapter, operation pipeline, multi-agent roles, 14 specialised agents, bounded concurrency/metrics |
 | Persistence | `database.py`, `config.py`, `secrets.py`, `cache.py` | SQLite schema/audit chain, atomic JSON config, AES-GCM vault, TTL cache |
 | AI | `ai_client.py`, `agents.py`, workspace `assistant.py` | provider selection, uncensored model filtering, streaming, fallback |
 | Cryptography | `crypto_engine.py`, `crypto_lab.py`, `crypto_integrity.py`, `crypto_verify.py`, `crypto_report.py`, `crypto_research.py`, `ecdsa_engine.py`, `lattice.py`, `pqc.py`, `password_security.py`, `key_intel.py` | ciphers/encodings/hashes, entropy, ECDSA, lattices, PQC, passwords, key analysis, verification reports |
-| Evolution | `evolution_engine.py`, `evolution_lab.py`, `genome.py`, `module_genome.py`, `version_genome.py`, `capabilities.py`, `fitness.py`, `fitness_harness.py`, `optimizer.py`, `regression.py`, `health.py`, `performance.py` | DNA evolution stack (see §13) |
-| Intelligence | `knowledge.py`, `graph_model.py`, `vuln_intel.py`, `agents.py` | knowledge vault, attack-path graph, vulnerability intelligence, research/coordinator agents |
+| Evolution | `evolution_engine.py`, `evolution_lab.py`, `genome.py`, `module_genome.py`, `version_genome.py`, `capabilities.py`, `fitness.py`, `fitness_harness.py`, `optimizer.py`, `regression.py`, `health.py` | DNA evolution stack (see §15) |
+| Intelligence | `knowledge.py`, `graph_model.py`, `vuln_intel.py` | knowledge vault, attack-path graph, vulnerability intelligence |
 | Reporting | `reporting.py`, workspace `reports.py` | PDF/HTML/MD/JSON/CSV from recorded state |
 | Source analysis | `function_explorer.py`, `coverage.py` | read-only Python AST/function exploration and coverage views |
 | Networking | `vpn.py`, engine `VPNTunnel` | OpenVPN/WireGuard status, route, up, down |
 | Standalone engine | `ZEUS_v9.3.py` | tools/fallback pipeline, planner, payloads, OPSEC, DB, reports, Tk UI, VPN, selftest |
 
-## 7. Agents
+## 8. Agents
 
 The specialised registry (`zeus/specialized_agents.py`) exposes **14 agents** with aliases, task
 routing and per-agent handlers over real engines:
@@ -213,7 +348,7 @@ recorded in agent history. `agents.py` adds role-separated multi-agent orchestra
 independent validation of model outputs (a validator refusal is not treated as acceptance).
 Scope admission (`_scope_admit`) prevents scoped agents from acting on out-of-scope targets.
 
-## 8. AI providers and models
+## 9. AI providers and models
 
 ### PySide6 application (`zeus/ai_client.py`)
 
@@ -229,9 +364,9 @@ Scope admission (`_scope_admit`) prevents scoped agents from acting on out-of-sc
 - Streaming (`on_token`) is used when enabled; the app falls back to a secondary provider when
   BitLLM is unreachable.
 - **Important:** the `127.0.0.1:7778` BitLLM node is a local gateway on a peer-to-peer network.
-  Model weights and inference run on BitLLM peers, so generation latency is remote and variable,
-  not a local sub-2 ms operation. Measured this session: time-to-first-token 1.95 s – 16.92 s
-  (median 15.31 s, 3 samples), total 2.13 s – 17.08 s (median 15.52 s) for a one-word reply.
+  Weights and inference run on BitLLM peers, so generation latency is remote and variable, not a
+  local sub-2 ms operation. Previously measured here: time-to-first-token 1.95 s – 16.92 s
+  (median 15.31 s, 3 samples) for a one-word reply.
 
 ### Standalone engine (`ZEUS_v9.3.py`)
 
@@ -243,7 +378,7 @@ Scope admission (`_scope_admit`) prevents scoped agents from acting on out-of-sc
 - Saves selection in `ai_config.json` (local runtime file). Offline, **OfflineMind** selects
   commands locally and **Reflex** executes them in a persistent shell.
 
-## 9. Tools and integrations
+## 10. Tools and integrations
 
 - **Native Kali/Debian tools** used when present: `nmap`, `hydra`, `sqlmap`, `whois`, `dig`,
   `smbclient`, `redis-cli`, `ftp`, `curl`, `netcat`, `enum4linux`, `nikto`, `whatweb`,
@@ -255,13 +390,12 @@ Scope admission (`_scope_admit`) prevents scoped agents from acting on out-of-sc
 - **Remote Kali** via SSH (`--remote user@host[:port]`) with wordlist upload, path mapping and
   nmap XML retrieval.
 - **AI protocol**: OpenAI-compatible `/v1/chat/completions` and `/v1/models` over HTTP.
-- **Ollama / FreePi / external OpenAI-compatible endpoints**.
 - **VPN tooling**: OpenVPN `.ovpn` and WireGuard `.conf`, `ip` interface/route inspection,
   privileged prefix handling (`sudo`/Windows).
 - **Vault/knowledge**: Markdown notes compatible with an Obsidian-style vault.
 - **Reports**: ReportLab PDF, HTML, Markdown, JSON, CSV.
 
-## 10. Unified coordination
+## 11. Unified coordination
 
 - **Single context** (`AppContext`) owns all services and is shared by workspaces, the API boundary
   and background operations.
@@ -277,7 +411,7 @@ Scope admission (`_scope_admit`) prevents scoped agents from acting on out-of-sc
 - **API boundary**: one permission/audit path for GUI and API callers; agent identities cannot
   self-approve.
 
-## 11. Parallel execution
+## 12. Parallel execution
 
 - `EngineService` uses a bounded `ThreadPoolExecutor` (max 128) for concurrent scans; the
   standalone engine uses bounded pools for port scanning and task work (`task_workers` gene,
@@ -285,17 +419,21 @@ Scope admission (`_scope_admit`) prevents scoped agents from acting on out-of-sc
 - `performance.py` provides bounded worker pools, adaptive concurrency, dependency-aware job
   scheduling, streaming completion callbacks and metrics; background operation threads report
   progress to the UI via Qt signals.
+- The CONTROL workspace runs each boundary call on a worker thread and delivers the result through
+  `_CallRunner(QObject)` signals, so a call parked in the gate never freezes the window.
 - Runtime isolation pumps stdout/stderr on separate reader threads with timeouts.
-- **Honest boundary:** parallel speedups were measured for ZEUS's own scheduling/scan paths
-  (see §24); AI inference runs on remote BitLLM peers and is not parallelised locally by ZEUS.
+- **Honest boundary:** parallel speedups were measured for ZEUS's own scheduling/scan paths;
+  AI inference runs on remote BitLLM peers and is not parallelised locally by ZEUS.
 
-## 12. Cybersecurity capability
+## 13. Cybersecurity capability
 
 - **Recon/scan**: target normalisation, TLS certificate probe, connect scan with planner
   expansion, payload catalogue preview/staging, egress/DNS leak test.
 - **Approval matrix** (normative): denylist wins; no allowlist ⇒ `UNCONFIGURED` ⇒ prompt; `T0`/`T1`
   may auto-permit only under allowlist + armed policy; `T2`+ always requires its own decision;
   `T4`/`T5` auto-approval requires explicit confirmation; invalid tier/failure fails closed.
+- **Machine control**: pointer, keyboard, windows, processes, capture and commands, each behind
+  its own approval (§2).
 - **Runtime isolation**: resource limits (CPU/memory/files/processes) and optional bubblewrap or
   unshare sandbox prefixes on Linux; capability reporting per platform.
 - **Self-protection**: file integrity baseline, tamper detection, posture score, audit-chain
@@ -307,7 +445,7 @@ Scope admission (`_scope_admit`) prevents scoped agents from acting on out-of-sc
 - **Standalone engine**: full pipeline, approval gate (`--approval ask`), offline fallback,
   remote Kali, OPSEC modes.
 
-## 13. Cryptography
+## 14. Cryptography
 
 | Module | What it does |
 |---|---|
@@ -324,7 +462,7 @@ Scope admission (`_scope_admit`) prevents scoped agents from acting on out-of-sc
 
 All cryptography tests pass in this environment, including live PQC (`pqcrypto 1.0.0`).
 
-## 14. DNA evolution
+## 15. DNA evolution
 
 The evolution system evaluates candidate **planner genomes** without touching live state:
 
@@ -349,45 +487,61 @@ The evolution system evaluates candidate **planner genomes** without touching li
 Promotion requires passing sandbox checks and beating the champion under the fitness model; live
 genomes change only on explicit promotion, and rollback restores the previous champion.
 
-## 15. Performance
+## 16. Performance
 
-Measurements are refreshed in `benchmarks/*.json`; methodology and raw numbers are in
-[`VERIFICATION.md`](VERIFICATION.md).
+The budget for a gate-local operation is **2 ms**. The heavy path — a machine-control call through
+the boundary, including role check, scope classification, the `requires_human` gate, handler
+dispatch and the hash-chained audit append — was re-measured this session with the human decision
+held constant (a human's answer is not a timing input):
 
-- **Optimised components** (`benchmarks/bench.py --ports 800`):
-  - port scan normalisation: 0.2278 s → 0.0044 s (**51.4×**)
-  - port scan: 1.8029 s → 1.0524 s (**1.71×**)
-  - task scheduler: 1.2113 s → 0.2536 s (**4.78×**)
-  - assistant context: 9,855 → 7,426 chars (**24.6% smaller**)
-- **Startup** (`benchmarks/startup.py`, offscreen): first frame 5,689.5 ms, services 2,079.4 ms,
-  window 3,560.1 ms, RSS 135 MB, workspace refresh 229.8 ms, close 3,971.2 ms.
-- **Sub-2 ms local operations** (`benchmarks/latency.py`, median, nearest-rank percentiles):
-  cache hit 0.0016 ms; cache `get_or_compute` hit 0.0020 ms; `cache_key_for` 0.0137 ms;
-  `cache_is_cacheable` 0.0027 ms; approval `evaluate` T0 0.0964 ms; agent resolve 0.0012 ms;
-  agent describe 0.0027 ms; agent route 0.0328 ms; agent status (all) 0.0059 ms; agent history
-  0.0016 ms; dispatch status (all 14) 0.0391 ms (p95 1.3813 ms, p99 1.8254 ms);
-  API list agents 0.1072 ms; API route 0.1783 ms. **All 13 local metrics have median < 2 ms;
-  all 13 also had p95 and p99 < 2 ms in this run** (one `api_boundary_route` sample hit 3.27 ms).
-- **Where sub-2 ms does not hold:** HTTP `/v1/models` on the local BitLLM gateway (median 4.05 ms),
-  loopback TCP connect (median 1.27 ms, p95 11.77 ms), internet TCP connect (median 13.34 ms),
-  ICMP ping gateway (median 2.0 ms) and internet (median 9.0 ms), and model inference (seconds;
-  remote P2P peers). See `VERIFICATION.md` for full tables.
-- `tests/test_specialized_agents.py` asserts mean and median < 2 ms, with p95/p99 < 5 ms and a
-  10 ms worst-case sanity bound for Windows scheduler outliers; every percentile is printed.
-  Isolated reruns observed median 0.029–0.032 ms, p95 1.20–1.32 ms, p99 1.77–2.93 ms and worst
-  2.41–3.80 ms over 560 dispatch calls (an earlier 140-call run had p95 2.50 ms under load —
-  reported honestly, not hidden).
+| Path | median | p99 | p99.9 |
+| --- | --- | --- | --- |
+| `ApiServer.call desktop.control.mouse_move` | **0.016 ms** | **0.052 ms** | 0.153 ms |
+| `AuditLog.append` (hash-chained) | 0.022 ms | 0.066 ms | 0.139 ms |
+| whole boundary minus the audit append (`_resolve` + role) | < 0.001 ms | < 0.001 ms | < 0.001 ms |
 
-## 16. Security model
+A full CONTROL round trip is dominated by the human, not the machine: the call parks until you
+answer, then finishes in well under a millisecond. Reproduce with:
+
+```bash
+python -m work.bench_stages
+```
+
+**Optimised components** (`benchmarks/bench.py --ports 800`): port scan normalisation
+0.2278 s → 0.0044 s (**51.4×**); port scan 1.8029 s → 1.0524 s (**1.71×**); task scheduler
+1.2113 s → 0.2536 s (**4.78×**); assistant context 9,855 → 7,426 chars (**24.6% smaller**);
+`ExecutionScope.authorise` on an allowlisted target 0.032 ms median.
+
+**Startup** (`benchmarks/startup.py`, offscreen): first frame 5,689.5 ms, services 2,079.4 ms,
+window 3,560.1 ms, RSS 135 MB, workspace refresh 229.8 ms, close 3,971.2 ms.
+
+**Sub-2 ms local operations** (`benchmarks/latency.py`, median): cache hit 0.0016 ms; cache
+`get_or_compute` hit 0.0020 ms; `cache_key_for` 0.0137 ms; approval `evaluate` T0 0.0964 ms; agent
+resolve 0.0012 ms; agent describe 0.0027 ms; agent route 0.0328 ms; agent status 0.0059 ms; agent
+history 0.0016 ms; dispatch status (all 14) 0.0391 ms; API list agents 0.1072 ms; API route
+0.1783 ms.
+
+**Where sub-2 ms does *not* hold, stated honestly:** HTTP `/v1/models` on the local BitLLM gateway
+(median 4.05 ms), loopback TCP connect (median 1.27 ms, p95 11.77 ms), internet TCP connect
+(median 13.34 ms), ICMP ping gateway (median 2.0 ms) and internet (median 9.0 ms), model inference
+(seconds; remote P2P peers), and the intentional wait for a human approval (up to `default_wait`,
+120 s, before the request expires).
+
+## 17. Security model
 
 - **Deny by default.** Absent allowlist ⇒ `UNCONFIGURED` ⇒ never auto-approved.
 - **Denylist wins** over every allowlist and auto-approve level.
 - **Tiers** `T0` passive → `T5` outbound transfer; `T2`+ always needs its own decision.
 - **Auto levels** `OFF` / `SESSION` / `PROJECT` / `PERMANENT`; arming `T4`/`T5` requires explicit
   confirmation; kill switch disarms and cancels pending requests.
-- **Fail closed** on invalid tier, failed scope lookup or missing configuration.
-- **Audit**: decisions, settings saves, approvals, API calls and timeouts are hash-chained;
-  `verify_audit()` detects tampering.
+- **Approvals are human.** No `agent:`/`ai:`/`bot:` identity may approve anything, including its
+  own request. An approval covers one action with one argument set, once.
+- **Fail closed** on invalid tier, failed scope lookup, missing configuration, missing callback
+  or a raised exception.
+- **Irreversible actions are unapprovable.** A denylist of destructive commands is refused before
+  any approval is even requested.
+- **Audit**: decisions, settings saves, approvals, machine-control calls and timeouts are
+  hash-chained; `verify_audit()` detects tampering.
 - **Optional approval timeout** rejects stale approvals.
 - **Secrets**: encrypted vault (scrypt + AES-256-GCM); capability-gated, masked unless
   `secrets.reveal` is held and a human approves. Secrets never appear in plaintext config/logs.
@@ -397,28 +551,29 @@ Measurements are refreshed in `benchmarks/*.json`; methodology and raw numbers a
   honestly per platform.
 - **Integrity**: `ZEUS_v9.3.py` SHA-256 pinned in `zdeg.py`; self-protection baseline checks.
 
-## 17. Reporting
+## 18. Reporting
 
 `zeus/reporting.py` builds reports **only from recorded state** (findings, operations, approvals
 read from the database) and exports PDF (ReportLab), HTML, Markdown, JSON and CSV. The Reports
 workspace drafts and reviews reports; the standalone engine emits Markdown, JSON, SARIF and HTML
 reports. Evidence includes the audit trail, crypto verification reports and benchmark JSON files.
 
-## 18. API and frontend
+## 19. API and frontend
 
 - **Frontend**: Qt Widgets + QPainter, built in `zeus/`; no web stack. 19 workspaces:
   `chat` (AI ASSISTANT, landing view), `ops` (Dashboard), `analyst`, `payloads`, `evolution`,
   `crypto`, `opsec`, `system`, `assess`, `defense`, `reports`, `tasks`, `intel`, `knowledge`,
-  `graph`, `explorer`, `validation`, `approvals`, `terminal`.
+  `graph`, `explorer`, `approvals`, `control`, `validation`.
 - **API**: in-process boundary (`ApiClient` → `ApiServer`), exposed capability groups include
   `system.status`, `engine.scan`, `gating.*`, `agent.specialized`, `agent.invoke`, `vpn.*`,
-  `secrets.catalogue/reveal`, `report.build`, `self_protection.audit` and others registered in
-  `api_backend.py`. All calls are validated, rate-limited and audited.
+  `secrets.catalogue/reveal`, `report.build`, `desktop.control`, `desktop.system`,
+  `self_protection.audit` and others registered in `api_backend.py`. All calls are validated,
+  rate-limited and audited.
 - **Network API**: `python -m zeus --serve [--host H] [--port P] [--remote]` exposes that same
   boundary over loopback HTTP with bearer tokens; every request is one adjudicated
   `ApiServer.call`, so roles, approvals, rate limits and audit apply unchanged. `GET /health` is
-  unauthenticated; everything else needs `Authorization: Bearer <token>` (see §31). Plaintext
-  HTTP is loopback-only unless `--remote` is passed explicitly; there is no TLS listener.
+  unauthenticated; everything else needs `Authorization: Bearer <token>`. Plaintext HTTP is
+  loopback-only unless `--remote` is passed explicitly; there is no TLS listener.
 - **Standalone UI**: Tkinter Neo-Matrix dashboard in `ZEUS_v9.3.py`.
 - **Theme**: eDEX-style dark cockpit; palettes `matrix` (default), `tron`, `blade`, `amber`,
   `mono`, accent override and reduced-motion mode.
@@ -426,94 +581,84 @@ reports. Evidence includes the audit trail, crypto verification reports and benc
   `Ctrl+Shift+A` approvals, `Ctrl+Shift+P` payloads, `Ctrl+Shift+R` reports,
   `Ctrl+Shift+O` projects, `Ctrl+R` refresh, `Esc` exits fullscreen or returns to OPS.
 
-## 19. Hardware requirements
+## 20. CLI usage
+
+### Cockpit
+
+```bash
+python3 -m zeus                  # full interface (opens AI ASSISTANT)
+python3 -m zeus --no-intro       # skip boot sequence
+python3 -m zeus --settings       # open settings
+python3 -m zeus --data-dir /tmp/zeus-data
+python3 -m zeus --list-workspaces
+python3 -m zeus --enable-control # arm machine control (still gated per action)
+python3 -m zeus --disable-control
+python3 -m zeus --serve          # API only, no window
+python3 -m zeus --version        # ZEUS 9.3.0
+python3 -m zeus --selftest       # any engine flag is forwarded to ZEUS_v9.3.py
+python3 -m zeus --help
+```
+
+### Standalone engine / Tk dashboard
+
+```bash
+zeus-cli
+zeus-cli --selftest
+zeus-cli --toolcheck
+zeus-cli 10.10.10.5
+zeus-cli 10.10.10.5 --plan-only
+zeus-cli 10.10.10.5 --opsec direct --approval ask
+zeus-cli 10.10.10.5 --remote kali@192.168.1.50
+zeus-cli --autonomy "scan 10.10.10.5" "!whoami"
+zeus-cli --provider bitllm --model lyber/kimi-k3.1-pro-uncensored
+zeus-cli --install-deps
+```
+
+The terminal workspace additionally accepts `vpn status`, `vpn route <host>`,
+`vpn up <config> [auth]` and `vpn down` (tier-4 gated).
+
+## 21. Requirements and data directories
 
 - **Minimum**: dual-core CPU, 4 GB RAM, 1 GB free disk, 1280×720 display.
 - **Recommended**: 4+ cores, 8 GB RAM, 1920×1080 display.
 - **Verified this session**: Windows 11 (`10.0.26300`), Intel64 14 logical CPUs, 23.4 GB RAM,
   Python 3.14.5, PySide6 6.12.1; offscreen Qt tests; RSS ~135 MB at first frame.
-- **Linux target**: Kali/Debian with Python 3.11+ and Qt 6.5+; Wi-Fi adapter only needed for radio
-  features (not used by the current workspace set).
-- Model inference is offloaded to BitLLM peers; no local GPU is required by ZEUS itself.
-
-## 20. Dependencies
+- **Linux target**: Kali/Debian with Python 3.11+ and Qt 6.5+.
 
 Required (`requirements.txt`): `PySide6>=6.5`, `psutil>=5.9`, `reportlab>=4.0`,
-`cryptography>=41`, `pqcrypto>=1.0`, `bcrypt>=4.0`.
-
-Optional: `pyqtgraph` (richer charts), `pytest` (tests). Not used: numpy, mpmath, sympy, scipy
-(see `requirements.txt`). The standalone engine needs only Python 3 + Tk (+ optional
-`cryptography`), and uses Kali tools when present.
+`cryptography>=41`, `pqcrypto>=1.0`, `bcrypt>=4.0`. `pqcrypto` and `bcrypt` are optional in
+practice — without them PQC and bcrypt report themselves unavailable instead of guessing.
+Optional: `pyqtgraph` (richer charts), `pytest`. Not used: numpy, mpmath, sympy, scipy. The
+standalone engine needs only Python 3 + Tk (+ optional `cryptography`) and uses Kali tools when
+present.
 
 ```bash
 python3 -m venv .venv && . .venv/bin/activate
 pip install -r requirements.txt
 ```
 
-## 21. Native Kali installation
-
-### One command, then launch from the menu
-
-```bash
-./install_kali.sh
-```
-
-That installs **both** launchers and **both** menu entries:
-
-| Where | What it opens |
-| --- | --- |
-| Applications menu → **ZEUS** | the PySide6 cockpit (green Matrix UI) — this is the app |
-| `zeus` | same cockpit from a terminal |
-| Applications menu → **ZEUS Engine** | the single-file Tk engine (terminal fallback) |
-| `zeus-cli` | same engine from a terminal |
-
-```bash
-zeus                                # open the cockpit
-zeus --no-api                       # cockpit without the network API
-zeus-cli --selftest && zeus-cli     # engine self-check, then the Tk dashboard
-```
-
-The cockpit starts the authenticated API on `http://127.0.0.1:8765` **with** the window (one
-launch starts everything); the bearer token is kept in
-`~/.local/share/zeus/api-token.txt` (`%LOCALAPPDATA%\ZEUS\api-token.txt` on Windows).
-`./install_kali.sh --gui-only` installs just the cockpit, `--engine-only` just the engine, and
-`--no-deps` skips apt. PySide6 comes from `python3-pyside6.*`; if your distro lacks those
-packages the installer says so and `python3 -m pip install PySide6` works instead.
-
-### PySide6 desktop app (.deb)
-
-```bash
-sudo apt install dpkg-dev
-./packaging/build-deb.sh                 # -> dist/zeus-ops_9.3.0_all.deb
-sudo apt install ./dist/zeus-ops_9.3.0_all.deb
-```
-
-Installs `/usr/bin/zeus`, `/usr/share/applications/zeus.desktop` and the icon; data stays outside
-the package. Uninstall: `sudo apt remove zeus-ops` (optionally remove the data directory).
-**Not re-verified this session:** an actual `.deb` build/install on Kali (the script and
-dependencies were updated; Linux packaging was not executed here).
-
-### Data directories
-
 | OS | Data directory |
 |---|---|
-| Linux | `$XDG_DATA_HOME/zeus` or `~/.local/share/zeus` |
 | Windows | `%LOCALAPPDATA%\ZEUS` |
+| Linux | `$XDG_DATA_HOME/zeus` or `~/.local/share/zeus` |
 | macOS | `~/Library/Application Support/ZEUS` |
-| any | `ZEUS_DATA_DIR=<path>` override |
+| any | `ZEUS_DATA_DIR=<path>` override, or `--data-dir <path>` |
+
+The standalone engine writes `ai_config.json` beside `ZEUS_v9.3.py` for provider/model selection
+and creates its databases, vault, journal, payloads, reports and VPN state alongside it.
 
 ## 22. Configuration
 
 The PySide6 app reads `<data-dir>/config.json` with validation, atomic writes, backup recovery and
 defaults merged in (`zeus/config.py`): `app` (version, geometry, reduced motion), `ui` (theme,
 accent, font, density, animations), `audio`, `security` (auto-approve level/tiers/classifications,
-confirmation, timeout), `project` (name, scope mode), `paths` (wordlist, vault, wordlists dir),
-`ai` (provider, URLs, models, role models, personality, streaming), `terminal`, `monitoring`,
-`network` (timeout, TLS verify), `knowledge`. Format an older config is upgraded by merge.
+confirmation, timeout, `desktop_control`), `project` (name, scope mode), `paths` (wordlist, vault,
+wordlists dir), `ai` (provider, URLs, models, role models, personality, streaming), `terminal`,
+`monitoring`, `network` (timeout, TLS verify), `knowledge`. An older config is upgraded by merge,
+and an invalid one is backed up as `config.invalid.*.json` and repaired.
 
-The standalone engine writes `ai_config.json` in the repo/install directory for provider/model
-selection and creates its databases, vault, journal, payloads, reports and VPN state alongside
-`ZEUS_v9.3.py`.
+`security.desktop_control` must be the boolean `true`; any other value — including the string
+`"true"` — leaves machine control disabled.
 
 ## 23. Environment variables
 
@@ -539,59 +684,32 @@ selection and creates its databases, vault, journal, payloads, reports and VPN s
 Never commit real keys; `.gitignore` excludes runtime state and `ai_config.json` (which stores
 only provider/model names).
 
-## 24. CLI usage
-
-### PySide6 desktop app
-
-```bash
-python3 -m zeus                  # full interface (opens AI ASSISTANT workspace)
-python3 -m zeus --no-intro       # skip boot sequence
-python3 -m zeus --settings       # open settings
-python3 -m zeus --data-dir /tmp/zeus-data
-python3 -m zeus --version        # ZEUS 9.3.0
-python3 -m zeus --list-workspaces
-python3 -m zeus --engine --selftest
-python3 -m zeus --selftest       # any engine flag is forwarded to ZEUS_v9.3.py
-python3 -m zeus --help           # engine help
-```
-
-### Standalone engine / Tk dashboard
-
-```bash
-zeus-cli
-zeus-cli --selftest
-zeus-cli --toolcheck
-zeus-cli 10.10.10.5
-zeus-cli 10.10.10.5 --plan-only
-zeus-cli 10.10.10.5 --opsec direct --approval ask
-zeus-cli 10.10.10.5 --remote kali@192.168.1.50
-zeus-cli --autonomy "scan 10.10.10.5" "!whoami"
-zeus-cli --provider bitllm --model lyber/kimi-k3.1-pro-uncensored
-zeus-cli --install-deps
-```
-
-The terminal workspace additionally accepts `vpn status`, `vpn route <host>`,
-`vpn up <config> [auth]` and `vpn down` (tier-4 gated).
-
-## 25. Testing
+## 24. Testing
 
 ```bash
 QT_QPA_PLATFORM=offscreen python3 -m pytest tests -p no:cacheprovider -o addopts="" -q
+python3 -m work.audit_features      # 35/35 feature audit against the real system
 ```
 
-Latest full run (this session): **866 passed, 1 skipped** in 158.56 s across 46 test files
-(867 collected). The single skip is a conditional random-candidate skip in
-`tests/test_evolution_lab.py:156`. Covers config, database/audit chain, approval matrix, execution
-scope, API boundary/backend, the v10 network API server, traffic evidence, the dual asset/
-exploration graph, the planner/worker campaign loop, AI degraded-mode availability, GUI smoke/
-layout/intelligence views, BitLLM AI, crypto/PQC/ECDSA/lattice/verification, evolution
-lab/memory/partials/fitness/genome/zdeg, isolation, privilege boundaries, self-protection,
-shutdown/timeouts, specialised agents, VPN, password security and vulnerability intel.
+Latest full run (this session): **899 passed, 1 skipped** in 159.20 s across 46 test files
+(900 collected), exit 0. The single skip is a conditional random-candidate skip in
+`tests/test_evolution_lab.py`. Coverage spans config, database/audit chain, approval matrix,
+execution scope, API boundary/backend, the network API server, traffic evidence, the dual
+asset/exploration graph, the planner/worker campaign loop, AI degraded-mode availability, GUI
+smoke/layout/intelligence views, machine control and its gate,
+crypto/PQC/ECDSA/lattice/verification, evolution lab/memory/partials/fitness/genome/zdeg,
+isolation, privilege boundaries, self-protection, shutdown/timeouts, specialised agents, VPN,
+password security and vulnerability intel.
 
-The v10 suites added or expanded in this session:
+The feature audit (`work/audit_features.py`) is not a mock: it drives the real boundary, the real
+gate, a real loopback HTTP server and the real desktop (pointer, windows, processes, screenshot,
+command execution), and prints one PASS/FAIL line per feature with the reason for any failure.
+
+The v10 suites added or expanded:
 
 | File | Tests | Covers |
-| --- | --- | --- |
+|---|---|---|
+| `tests/test_desktop_gate.py` | 9 | control refused without approval; rejection runs nothing; single use; verbatim arguments; policy permit ≠ human approval; agents cannot control; off by default |
 | `tests/test_traffic_evidence.py` | 10 | loopback proxy capture, redaction, truncation, persistence, evidence links, scope refusal, HAR export |
 | `tests/test_dual_graph.py` | 9 | deterministic assets/dedupe, inferred edges, lineage, anchors, coverage, hooks, migration |
 | `tests/test_planner_loop.py` | 14 | atomic leases, dependencies, budgets, pause/resume/stop, restart recovery, scope/approval gating |
@@ -605,14 +723,17 @@ Other checks:
 python3 tools/smoke.py           # 19 workspaces built/refreshed, 0 failures
 python3 ZEUS_v9.3.py --selftest  # 58/58 passed
 python3 -m zeus.zdeg             # passes with no blocking findings
+python3 -m work.bench_stages     # %-ms percentiles for the hot path
 ```
 
-`test_bitllm_ai.py` was made hermetic by monkeypatching live model listing, and its expectations
-updated to the new uncensored default model. `test_layout.py` expects `chat` as the first
-workspace. The performance test asserts mean/median < 2 ms, p95/p99 < 5 ms and worst < 10 ms for
-scheduler jitter, and prints all percentiles.
+The performance test asserts mean/median < 2 ms, p95/p99 < 5 ms and worst < 10 ms for scheduler
+jitter, and prints all percentiles.
 
-## 26. Benchmarks
+When exercising the gate or the CONTROL workspace under a `QApplication`, build a fresh
+`ApprovalEngine` and `ApprovalChannel` per case, and avoid patching Qt-object methods: Qt keeps
+re-entry state that can mask a Python-level consumer.
+
+## 25. Benchmarks
 
 ```bash
 python3 benchmarks/bench.py --ports 800 --json benchmarks/results.json
@@ -624,52 +745,73 @@ python3 benchmarks/startup_compare.py --repeat 5
 `latency.py` measures with `time.perf_counter_ns`, warm-up before measurement, all samples
 reported (no trimming), nearest-rank percentiles, and separates local operations / network /
 model inference. Results are recorded in `benchmarks/results.json`, `benchmarks/startup.json` and
-`benchmarks/latency.json`. Headline numbers are summarised in §15 and tabulated in
+`benchmarks/latency.json`. Headline numbers are summarised in §16 and tabulated in
 [`VERIFICATION.md`](VERIFICATION.md).
+
+## 26. Packaging on Kali
+
+```bash
+sudo apt install dpkg-dev
+./packaging/build-deb.sh                 # -> dist/zeus-ops_9.3.0_all.deb
+sudo apt install ./dist/zeus-ops_9.3.0_all.deb
+```
+
+Installs `/usr/bin/zeus`, `/usr/share/applications/zeus.desktop` and the icon; data stays outside
+the package. Uninstall: `sudo apt remove zeus-ops`. **Not re-verified this session:** an actual
+`.deb` build/install on Kali (the script and dependencies were updated; Linux packaging was not
+executed here).
 
 ## 27. Troubleshooting
 
-- **`python` not found / Windows Store alias**: use the real interpreter path or `py -3`;
-  this environment used `C:/Users/richy/AppData/Local/Programs/Python/Python314/python.exe`.
-- **Qt fails headless** (CI/SSH): `export QT_QPA_PLATFORM=offscreen` (or `set` on Windows cmd)
-  before running tests, smoke or benchmark scripts.
-- **AI offline / BitLLM errors**: ensure the BitLLM gateway is listening on `127.0.0.1:7778`
-  or switch provider/model in Settings (`ai.provider`, `BITLLM_BASE_URL`). ZEUS keeps working
+- **`python` not found / Windows Store alias**: use `py -3` or the real interpreter path
+  (`C:/Users/richy/AppData/Local/Programs/Python/Python314/python.exe` here).
+- **`ImportError: PySide6`**: `py -3 -m pip install -r requirements.txt`.
+- **Control says *disabled***: `py -3 -m zeus --enable-control`, or the switch in CONTROL.
+- **A control call never returns**: it is parked waiting for you — answer it in **APPROVALS**. It
+  expires after 120 s if you do not.
+- **CONTROL reports "Windows only"**: `desktop_control` binds `user32.dll`; on other platforms it
+  reports its error instead of pretending to work.
+- **A request looks wrong in APPROVALS**: reject it. The arguments shown are exactly what will run.
+- **Qt fails headless** (CI/SSH): `export QT_QPA_PLATFORM=offscreen` (or `set` on Windows cmd).
+- **AI offline / BitLLM errors**: ensure the BitLLM gateway is listening on `127.0.0.1:7778` or
+  switch provider/model in Settings (`ai.provider`, `BITLLM_BASE_URL`). ZEUS keeps working
   offline; the standalone engine uses OfflineMind/Reflex.
-- **Slow AI responses**: BitLLM inference runs on P2P peers; 2–17 s is normal here. Not a
-  timeout in ZEUS unless it exceeds the configured request timeout (default 20 s).
-- **PQC/bcrypt tests skip or report unavailable**: install `pqcrypto` / `bcrypt`
-  (`pip install -r requirements.txt`).
+- **Slow AI responses**: BitLLM inference runs on P2P peers; 2–17 s is normal here. Not a timeout
+  in ZEUS unless it exceeds the configured request timeout (default 20 s).
+- **PQC/bcrypt report unavailable**: `pip install pqcrypto bcrypt` — ZEUS says so rather than
+  guessing.
 - **VPN `up` fails**: OpenVPN/WireGuard binaries and privileges are required (`openvpn`,
-  `wireguard-tools`, `iproute2`, usually `sudo`); use `vpn status` and the OpenVPN log tail to
-  diagnose. Windows requires the services/drivers installed and appropriate privileges.
-- **Port scan slow**: default engine scan is bounded connect scanning; adjust timeout or port
-  list; results include ZEUS overhead only.
-- **Config corruption**: `Config` keeps a backup and recovers; delete `<data-dir>/config.json`
-  to reset to defaults (audit/database/vault remain separate).
+  `wireguard-tools`, `iproute2`, usually `sudo`); use `vpn status` and the OpenVPN log tail.
+- **Config corruption**: `Config` keeps a backup and recovers; see
+  `<data-dir>/config.invalid.*.json` (audit/database/vault are separate files and remain intact).
 - **Vault passphrase lost**: encrypted secrets cannot be recovered without it; see
   `ZEUS_SECRET_PASSPHRASE` / `ZEUS_VAULT_PASS`.
-- **Stale approval**: enable `security.approval_timeout_seconds` or use the kill switch in
+- **Stale approval**: enable `security.approval_timeout_seconds`, or use the kill switch in
   Approvals to cancel pending requests.
+- **One test skipped**: expected — the conditional random-candidate skip in
+  `tests/test_evolution_lab.py`.
 
 ## 28. Known limitations
 
+- **Machine control is Windows-only today.** `zeus/desktop_control.py` binds `user32.dll` through
+  `ctypes`. On Linux/macOS the capability reports its error instead of pretending to work.
+- **`desktop.command` and the engine deny-commands are pattern-based refusals, not a sandbox.**
+  They stop the obvious destructive verbs; they are not a substitute for not approving something
+  you do not want.
 - **Not a self-trained foundation model.** ZEUS orchestrates external/peer model providers and
   local deterministic engines; its intelligence is model-dependent and its planning is structured
   orchestration, not a ZEUS-owned LLM.
 - **AI latency is remote and variable** (BitLLM P2P); not sub-2 ms and occasionally multi-second.
 - **Network latency is outside ZEUS** (loopback TCP p95 11.8 ms, internet median 13.3 ms, ICMP
   granularity 1 ms on Windows).
-- **Windows-only verification this session.** The Kali/Debian `.deb` build/install, Linux
-  bubblewrap/unshare isolation paths, and Linux VPN tunnels were exercised by tests/code review,
-  not end-to-end on a live Kali box.
-- **Interactive UI/audio not re-verified by a human** in this session; GUI is verified by
-  offscreen Qt smoke/layout tests and the full pytest suite.
-- **In-process API only.** The API boundary is not an HTTP/network daemon.
+- **Windows-only end-to-end verification this session.** The Kali/Debian `.deb` build/install,
+  Linux bubblewrap/unshare isolation paths and Linux VPN tunnels were exercised by tests and code
+  review, not on a live Kali box.
+- **Interactive UI/audio were not re-verified by a human** in this session; the GUI is verified by
+  offscreen Qt smoke/layout tests, the audit harness and the full pytest suite.
 - **Conditional skip**: one evolution-lab test skips when a random candidate yields the condition
-  it guards (test remains in suite and passed in earlier runs; skipped in the recorded full run).
-- **Windows ping** reports 1 ms resolution (`<1 ms` recorded as 0.5 ms) and is not a precision
-  latency timer.
+  it guards.
+- **Windows ping** reports 1 ms resolution and is not a precision latency timer.
 - **Standalone vs app AI defaults differ** (GLM abliterated in the PySide6 app; deepseek
   uncensored built-in default in `ZEUS_v9.3.py`; local `ai_config.json` can override).
 - **Model/tool availability**: optional `pyqtgraph` and native Kali tools are environment
@@ -678,14 +820,16 @@ model inference. Results are recorded in `benchmarks/results.json`, `benchmarks/
 ## 29. Current status
 
 - Version: **10.0** (v9.3 core + v10 validation upgrade; `ZEUS_v9.3.py` engine unchanged).
-- Tests: **866 passed, 1 skipped** (867 collected) on Windows 11 / Python 3.14.5 / PySide6 6.12.1.
+- Tests: **899 passed, 1 skipped** (900 collected) on Windows 11 / Python 3.14.5 / PySide6 6.12.1.
+- Feature audit: **35/35 passed, 0 failed** against the real boundary, gate and desktop.
+- Hot path: **median 0.016 ms, p99 0.052 ms** for a gated machine-control call (budget 2 ms).
 - Shell smoke: **19 workspaces, 0 failures**. Standalone selftest: **58/58**. ZDEG gate: **PASS**.
-- v10 additions: traffic evidence proxy (`zeus/traffic.py`), planner campaign loop
-  (`zeus/planner_loop.py`), dual asset/exploration graph with coverage anchors
-  (`zeus/dual_graph.py`), authenticated network API server (`zeus/api_server.py`,
-  `python -m zeus --serve`), Validation workspace, additive DB migrations, report integration,
-  and AI degraded-mode availability. See §31 for the feature list, HTTP contract, latency table
-  and the honest list of what remains PARTIAL.
+- v10 additions: approval-gated machine control (`zeus/desktop_control.py`, CONTROL workspace,
+  `ApprovalChannel`), durable gate consumers, traffic evidence proxy, planner campaign loop, dual
+  asset/exploration graph with coverage anchors, authenticated network API server, Validation
+  workspace, additive DB migrations, report integration and AI degraded-mode availability. See
+  §31 for the feature list, HTTP contract, latency table and the honest list of what remains
+  PARTIAL.
 - Latest benchmarks are in `benchmarks/results.json`, `benchmarks/startup.json` and
   `benchmarks/latency.json`.
 - Release assessment: **ACCEPTED WITH LIMITATIONS** (see `VERIFICATION.md`).
@@ -694,41 +838,45 @@ model inference. Results are recorded in `benchmarks/results.json`, `benchmarks/
 
 Not yet implemented; priorities suggested by this review:
 
-1. **Network API daemon** with authentication and TLS, reusing the existing capability/audit
-   boundary, so other clients can call ZEUS remotely.
+1. **TLS on the network API** — the boundary is authenticated but the listener is plaintext; wrap
+   it or terminate at a local proxy for anything beyond loopback.
 2. **Real local model option** (small local LLM/Ollama preset) so an offline machine can run
    assistant inference without P2P peers; keep measured latency budgets separate from sub-2 ms
    local ops.
 3. **Kali/Debian CI and packaging verification** — build/install the `.deb`, exercise
    bubblewrap/unshare isolation and OpenVPN/WireGuard tunnels on a real Linux host.
-4. **Interactive GUI acceptance pass** and audio device validation on Windows and Linux.
-5. **Expanded agent coverage** — more specialised agents (forensics, cloud, fuzzing) using the
+4. **Desktop control on Linux** — an X11/Wayland backend behind the same approval contract.
+5. **Interactive GUI acceptance pass** and audio device validation on Windows and Linux.
+6. **Expanded agent coverage** — more specialised agents (forensics, cloud, fuzzing) using the
    existing scope-admission and history envelope.
-6. **Evolution lab scale** — larger genome search and persisted experiment comparisons with
+7. **Evolution lab scale** — larger genome search and persisted experiment comparisons with
    regression baselines.
 
 ---
 
 ## 31. v10 — integrated external validation workflow
 
-v10 adds four capabilities that work as one closed loop, without leaving the local-first
+v10 adds capabilities that work as one closed loop, without leaving the local-first
 Python/PySide6 stack (no Go, Electron, Docker or PostgreSQL; SQLite stays):
 
-1. **Recording traffic evidence** (`zeus/traffic.py`) — a loopback HTTP/HTTPS recording proxy
+1. **Machine control** (`zeus/desktop_control.py`, `zeus/approval_channel.py`, CONTROL workspace)
+   — pointer, keyboard, windows, processes, screen capture and command execution, every action
+   behind its own human approval (§2).
+2. **Recording traffic evidence** (`zeus/traffic.py`) — a loopback HTTP/HTTPS recording proxy
    (`127.0.0.1`, configurable/ephemeral port), size-capped and truncated bodies, mandatory redaction
    of `Authorization`/`Cookie`/`Set-Cookie` (plus configurable patterns), a locally generated CA for
    HTTPS interception that is never installed into an OS trust store, SQLite persistence, evidence
    links from findings to exchange IDs, JSON and HAR export.
-2. **Planner → intent → worker loop** (`zeus/planner_loop.py`) — durable campaigns, goals, intents,
+3. **Planner → intent → worker loop** (`zeus/planner_loop.py`) — durable campaigns, goals, intents,
    attempts and events; atomic single-claim leases with stale-lease recovery; dependencies;
    pause/resume/stop; bounded step, wall-clock and attempt budgets; restart recovery; deterministic
    offline planner that never interprets response text as instructions.
-3. **Asset + exploration graph with coverage anchors** (`zeus/dual_graph.py`) — deterministic
+4. **Asset + exploration graph with coverage anchors** (`zeus/dual_graph.py`) — deterministic
    deduplicated assets (`root_domain`, `subdomain`, `ip`, `service`, `app`, `endpoint`) with inferred
    parent edges, exploration lineage (`goal`, `intent`, `fact`, `finding`, `hint`) with
    `spawns`/`derived_from`/`yields`/`proves` edges, many-to-many anchors, forward/reverse lookup,
    coverage/untested queries, integrity checks and export. The pre-v10 `GraphModel` is untouched.
-4. **Network API server** (`zeus/api_server.py`) — an authenticated loopback HTTP adapter over the
+5. **Network API server** (`zeus/api_server.py`) — an authenticated loopback HTTP adapter over the
    *same* `ApiServer` boundary the desktop app uses. It adds no new policy: every request becomes one
    adjudicated `ApiServer.call`, so roles, approvals, rate limits and audit are identical.
 
@@ -739,12 +887,14 @@ never bypasses an approval or scope decision.
 
 ### Error-gating invariants
 
-- Every consequential action is adjudicated immediately before use; a campaign grant covers only the
-  exact target a human approved.
+- Every consequential action is adjudicated immediately before use; a grant covers only the
+  exact target a human approved, once.
 - Scope checks fail closed: allowlist, then a human approval request, then refusal. A denylist always
   wins.
 - Evidence capture refuses out-of-scope hosts (`TrafficScopeError`) and writes nothing.
 - A denied action is terminal for the campaign instead of being reported as "completed".
+- A decision reaches **every** consumer attached to the gate; a parked control call is woken by
+  exactly one approval, and never by an approval raised for a different call.
 
 ### HTTP API contract
 
@@ -767,15 +917,16 @@ Measured with `benchmarks/latency.py --no-model --json benchmarks/latency.json` 
 
 | Operation | Category | median | p95 | sub-2 ms |
 | --- | --- | --- | --- | --- |
-| `asset_upsert_new` | durable-sqlite | 0.9895 ms | 2.8165 ms | yes |
+| `asset_upsert_new` | durable-sqlite | 0.9895 ms | 2.8165 ms | yes (median) |
 | `asset_lookup_indexed` | durable-sqlite | 0.0204 ms | 0.0352 ms | yes |
 | `anchor_link` | durable-sqlite | 0.0459 ms | 0.0831 ms | yes |
 | `anchor_reverse_lookup` | durable-sqlite | 0.0430 ms | 0.0501 ms | yes |
-| `coverage_query_indexed` | durable-sqlite | 1.6518 ms | 2.9568 ms | yes |
+| `coverage_query_indexed` | durable-sqlite | 1.6518 ms | 2.9568 ms | yes (median) |
 | `traffic_metadata_insert` | durable-sqlite | 2.8767 ms | 47.9196 ms | **no** |
 | `traffic_metadata_fetch` | durable-sqlite | 0.0219 ms | 0.0386 ms | yes |
-| `intent_enqueue` | durable-sqlite | 1.1224 ms | 3.8924 ms | yes |
+| `intent_enqueue` | durable-sqlite | 1.1224 ms | 3.8924 ms | yes (median) |
 | `api_auth_and_dispatch` | internal-call | 0.0177 ms | 0.0188 ms | yes |
+| `desktop.control` call (this session) | internal-call | 0.016 ms | 0.052 ms (p99) | yes |
 
 `traffic_metadata_insert` is a durable SQLite commit of an evidence row and is reported honestly as
 **not** sub-2 ms; it is never folded into a local-interactive claim. The coverage query returns
@@ -789,12 +940,12 @@ which is what keeps it inside the interactive budget on a realistic graph.
   PARTIAL until exercised against a real browser.
 - The campaign planner is deterministic only; the optional AI-backed planning mode is **not
   implemented**.
-- The API server has no TLS listener and no SSE progress stream (both were nice-to-haves); it binds
-  loopback by default and requires an explicit `allow_remote` flag for anything else.
+- The API server has no TLS listener and no SSE progress stream; it binds loopback by default and
+  requires an explicit `allow_remote` flag for anything else.
 - Evidence bodies are not secret-scanned: header redaction is enforced, body redaction is not. Do not
   record traffic containing credentials in bodies.
-- No live Linux isolation, external-tool or real-model-server verification was performed in this
-  session.
+- Machine control is Windows-only, and no live Linux isolation, external-tool or real-model-server
+  verification was performed in this session.
 
 ---
 

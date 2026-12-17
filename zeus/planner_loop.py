@@ -407,6 +407,9 @@ class CampaignManager:
         cid = str(getattr(request, "campaign_id", "") or "")
         status = str(getattr(request, "status", "") or "")
         if not cid:
+            # Not every approval belongs to a campaign: desktop control raises a
+            # request per gated call and its waiting caller consumes the verdict
+            # itself. Saying "handled" here would claim work that never happened.
             return {"handled": False,
                     "detail": "no campaign is attached to this request"}
         try:

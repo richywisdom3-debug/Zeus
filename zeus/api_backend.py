@@ -81,6 +81,18 @@ PERMISSIONS = (
     # never approve itself.
     Permission("desktop.command", "Run one approved local command",
                ("run",), requires_human=True, dangerous=True, rate_limit=(30, 60.0)),
+    # Human-equivalent machine control. Every action is a separate method and
+    # every one is gated: the boundary raises ApprovalRequired until a human
+    # approves that exact call with those exact arguments.
+    Permission("desktop.control", "Mouse, keyboard, window and screen control",
+               ("status", "mouse_move", "mouse_click", "mouse_drag", "mouse_scroll",
+                "mouse_position", "text", "key", "hotkey", "windows", "window_focus",
+                "window_minimize", "window_maximize", "window_move", "window_close",
+                "screenshot"), requires_human=True, dangerous=True,
+               rate_limit=(600, 60.0)),
+    Permission("desktop.system", "Process list, termination and program launch",
+               ("processes", "kill", "open_app", "status"),
+               requires_human=True, dangerous=True, rate_limit=(60, 60.0)),
 )
 
 
@@ -166,8 +178,16 @@ def build_backend(ctx: Any, *,
     operator's own process. That grant cannot be used to escalate: the server
     collapses any ``agent:*`` identity to the agent role before the requested
     role is considered, so passing an agent as ``actor`` still cannot review.
+
+    ``approvals`` is the gate callback. The application passes an
+    :class:`~zeus.approval_channel.ApprovalChannel`, so a ``requires_human``
+    call parks until a human decides in the APPROVALS queue instead of being
+    refused outright.
     """
+    if approvals is None:
+        approvals = getattr(ctx, "approval_channel", None)
     server = ApiServer(approvals=approvals)
+    server.add_approvals(approvals)
     for permission in PERMISSIONS:
         server.register(permission)
 
@@ -523,14 +543,177 @@ def build_backend(ctx: Any, *,
 
     @server.expose("desktop.command", "run")
     def desktop_command(command: str, cwd: str = "", timeout: float = 0.0) -> dict:
-        from .operator_shell import OperatorShell, OperatorShellError
+        from .desktop_control import DesktopControlError
+        from .desktop_control import DesktopControl
         command = _require({"command": command}, "command", str)
-        shell = OperatorShell(getattr(ctx, "db", None), getattr(ctx, "config", None),
-                              getattr(ctx, "project_id", ""))
+        control = DesktopControl(getattr(ctx, "db", None), getattr(ctx, "config", None),
+                                 getattr(ctx, "project_id", ""))
         try:
-            return shell.run(command, cwd=cwd if isinstance(cwd, str) else "",
-                             timeout=float(timeout) if timeout else None)
-        except OperatorShellError as exc:
+            return control.command(command, cwd=cwd if isinstance(cwd, str) else "",
+                                   timeout=float(timeout) if timeout else None)
+        except DesktopControlError as exc:
+            raise InvalidArguments(str(exc)) from None
+
+    # ---- human-equivalent desktop control -----------------------------
+    def _desktop():
+        from .desktop_control import DesktopControl, DesktopControlError
+        return DesktopControl(getattr(ctx, "db", None), getattr(ctx, "config", None),
+                              getattr(ctx, "project_id", "")), DesktopControlError
+
+    @server.expose("desktop.control", "status")
+    def desktop_status() -> dict:
+        control, _error = _desktop()
+        return control.status()
+
+    @server.expose("desktop.control", "mouse_move")
+    def desktop_mouse_move(x: int, y: int, duration: float = 0.0) -> dict:
+        control, error = _desktop()
+        try:
+            return control.mouse_move(int(x), int(y), duration=float(duration))
+        except error as exc:
+            raise InvalidArguments(str(exc)) from None
+
+    @server.expose("desktop.control", "mouse_position")
+    def desktop_mouse_position() -> dict:
+        control, error = _desktop()
+        try:
+            return control.mouse_position()
+        except error as exc:
+            raise InvalidArguments(str(exc)) from None
+
+    @server.expose("desktop.control", "mouse_click")
+    def desktop_mouse_click(x: int | None = None, y: int | None = None,
+                            button: str = "left", clicks: int = 1) -> dict:
+        control, error = _desktop()
+        try:
+            return control.mouse_click(x, y, button=button, clicks=int(clicks))
+        except error as exc:
+            raise InvalidArguments(str(exc)) from None
+
+    @server.expose("desktop.control", "mouse_drag")
+    def desktop_mouse_drag(x1: int, y1: int, x2: int, y2: int) -> dict:
+        control, error = _desktop()
+        try:
+            return control.mouse_drag(int(x1), int(y1), int(x2), int(y2))
+        except error as exc:
+            raise InvalidArguments(str(exc)) from None
+
+    @server.expose("desktop.control", "mouse_scroll")
+    def desktop_mouse_scroll(amount: int) -> dict:
+        control, error = _desktop()
+        try:
+            return control.mouse_scroll(int(amount))
+        except error as exc:
+            raise InvalidArguments(str(exc)) from None
+
+    @server.expose("desktop.control", "text")
+    def desktop_text(value: str) -> dict:
+        control, error = _desktop()
+        try:
+            return control.text(str(value))
+        except error as exc:
+            raise InvalidArguments(str(exc)) from None
+
+    @server.expose("desktop.control", "key")
+    def desktop_key(name: str) -> dict:
+        control, error = _desktop()
+        try:
+            return control.key(str(name))
+        except error as exc:
+            raise InvalidArguments(str(exc)) from None
+
+    @server.expose("desktop.control", "hotkey")
+    def desktop_hotkey(keys: list[str]) -> dict:
+        control, error = _desktop()
+        try:
+            return control.hotkey(*[str(key) for key in (keys or [])])
+        except error as exc:
+            raise InvalidArguments(str(exc)) from None
+
+    @server.expose("desktop.control", "windows")
+    def desktop_windows() -> list[dict]:
+        control, error = _desktop()
+        try:
+            return control.windows()
+        except error as exc:
+            raise InvalidArguments(str(exc)) from None
+
+    @server.expose("desktop.control", "window_focus")
+    def desktop_window_focus(title: str) -> dict:
+        control, error = _desktop()
+        try:
+            return control.window_focus(str(title))
+        except error as exc:
+            raise InvalidArguments(str(exc)) from None
+
+    @server.expose("desktop.control", "window_minimize")
+    def desktop_window_minimize(title: str) -> dict:
+        control, error = _desktop()
+        try:
+            return control.window_minimize(str(title))
+        except error as exc:
+            raise InvalidArguments(str(exc)) from None
+
+    @server.expose("desktop.control", "window_maximize")
+    def desktop_window_maximize(title: str) -> dict:
+        control, error = _desktop()
+        try:
+            return control.window_maximize(str(title))
+        except error as exc:
+            raise InvalidArguments(str(exc)) from None
+
+    @server.expose("desktop.control", "window_move")
+    def desktop_window_move(title: str, x: int, y: int,
+                            width: int | None = None, height: int | None = None) -> dict:
+        control, error = _desktop()
+        try:
+            return control.window_move(str(title), int(x), int(y), width, height)
+        except error as exc:
+            raise InvalidArguments(str(exc)) from None
+
+    @server.expose("desktop.control", "window_close")
+    def desktop_window_close(title: str) -> dict:
+        control, error = _desktop()
+        try:
+            return control.window_close(str(title))
+        except error as exc:
+            raise InvalidArguments(str(exc)) from None
+
+    @server.expose("desktop.control", "screenshot")
+    def desktop_screenshot(path: str = "", region: str = "") -> dict:
+        control, error = _desktop()
+        try:
+            return control.screenshot(path or "", region=region or "")
+        except error as exc:
+            raise InvalidArguments(str(exc)) from None
+
+    @server.expose("desktop.system", "status")
+    def desktop_system_status() -> dict:
+        control, _error = _desktop()
+        return control.status()
+
+    @server.expose("desktop.system", "processes")
+    def desktop_processes(limit: int = 200) -> list[dict]:
+        control, error = _desktop()
+        try:
+            return control.processes(limit=int(limit))
+        except error as exc:
+            raise InvalidArguments(str(exc)) from None
+
+    @server.expose("desktop.system", "kill")
+    def desktop_kill(pid: int) -> dict:
+        control, error = _desktop()
+        try:
+            return control.process_kill(int(pid))
+        except error as exc:
+            raise InvalidArguments(str(exc)) from None
+
+    @server.expose("desktop.system", "open_app")
+    def desktop_open_app(app: str) -> dict:
+        control, error = _desktop()
+        try:
+            return control.app_open(str(app))
+        except error as exc:
             raise InvalidArguments(str(exc)) from None
 
     return ApiClient(server, actor or operator_identity(ctx), role="operator")

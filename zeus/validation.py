@@ -27,9 +27,22 @@ class ValidationService:
         self.manager = CampaignManager(db, scope, project_id, engine=engine)
 
     def install(self) -> None:
-        """Make this service the consumer of every resolved approval."""
+        """Make this service a consumer of every resolved approval."""
         if self.approvals is not None:
-            self.approvals.set_on_resolved(self.on_approval_resolved)
+            self.approvals.attach_consumer(self.on_approval_resolved)
+
+    def attach(self, extra) -> None:
+        """Register one more consumer of resolved approvals, beside the engine.
+
+        The engine consumer keeps running and ``extra`` (the desktop approval
+        channel) is appended, so one decision reaches both. Consumers live on
+        the gate, not on this service, so a later ``install()`` from another
+        project cannot unhook either of them.
+        """
+        if self.approvals is None:
+            return
+        self.approvals.attach_consumer(self.on_approval_resolved)
+        self.approvals.attach_consumer(extra)
 
     def on_finding_recorded(self, callback) -> None:
         """Register a listener told whenever the engine verifies a new finding."""

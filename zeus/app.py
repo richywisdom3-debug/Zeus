@@ -68,6 +68,11 @@ def _parse(argv: list[str]) -> tuple[argparse.Namespace, list[str]]:
                         help="switch the approved local command shell ON for this machine and exit")
     parser.add_argument("--disable-operator-shell", action="store_true",
                         help="switch the approved local command shell OFF for this machine and exit")
+    parser.add_argument("--enable-control", action="store_true",
+                        help="arm human-equivalent machine control for this machine and exit "
+                             "(every action still needs its own approval)")
+    parser.add_argument("--disable-control", action="store_true",
+                        help="disarm human-equivalent machine control for this machine and exit")
     args, rest = parser.parse_known_args(argv)
     return args, rest
 
@@ -139,7 +144,10 @@ def build_context(app: QApplication) -> tuple[AppContext, OperationController]:
     ctx.validation = ValidationService(db, ctx.scope, ctx.project_id, engine=ctx.engine)
     # The gate must reach the engine: a decision taken in APPROVALS resumes the
     # campaign it authorised even when no worker thread was waiting for it.
-    ctx.validation.install()
+    # The desktop approval channel is installed beside it, not instead of it.
+    ctx.validation.attach(getattr(ctx, "approval_channel", None))
+    if ctx.approval_channel is not None:
+        ctx.approval_channel.set_on_change(ctx.approvals_changed.emit)
     # ...and the Findings Ledger must learn about verified results as they land.
     ctx.validation.on_finding_recorded(lambda _finding_id: ctx.findings_changed.emit())
     controller = OperationController(db, engine, approvals, scope=ctx.scope)
@@ -181,6 +189,21 @@ def main(argv: list[str] | None = None) -> int:
         config.set(CONFIG_KEY, state)
         print(f"operator shell {'ENABLED' if state else 'DISABLED'} "
               f"({CONFIG_KEY}={state}) for {data_dir()}", flush=True)
+        return 0
+
+    # Same switch for human-equivalent machine control. Arming it does not make
+    # anything run: every action still raises its own approval request.
+    if args.enable_control and args.disable_control:
+        print("choose either --enable-control or --disable-control", file=sys.stderr)
+        return 2
+    if args.enable_control or args.disable_control:
+        from .desktop_control import CONFIG_KEY
+        config = Config(data_dir())
+        state = bool(args.enable_control)
+        config.set(CONFIG_KEY, state)
+        print(f"desktop control {'ARMED' if state else 'DISABLED'} "
+              f"({CONFIG_KEY}={state}) for {data_dir()}; every action still "
+              f"needs its own approval", flush=True)
         return 0
 
     QApplication.setAttribute(Qt.ApplicationAttribute.AA_ShareOpenGLContexts, True)

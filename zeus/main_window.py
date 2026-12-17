@@ -257,6 +257,12 @@ class MainWindow(QMainWindow):
     def _sync_approvals(self) -> None:
         pending = self.ctx.pending()
         self.status.set_pending(len(pending))
+        channel = getattr(self.ctx, "approval_channel", None)
+        try:
+            armed = self.ctx.config.get("security.desktop_control", False) is True
+        except Exception:
+            armed = False
+        self.status.set_control(armed, len(channel.waiting()) if channel else 0)
         self.nav.set_badge("approvals", len(pending))
         fresh = [request for request in pending
                  if request.id not in self._seen_approvals]

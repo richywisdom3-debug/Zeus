@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import fnmatch
 import ipaddress
+import logging
 import threading
 import uuid
 from dataclasses import asdict, dataclass, field
@@ -126,6 +127,8 @@ class ApprovalEngine:
         self._lock = threading.RLock()
         self._waiters: dict[str, threading.Event] = {}
         self._cache: dict[str, ApprovalRequest] = {}
+        self._consumers: list = []
+        self._consumers_lock = threading.Lock()
 
     # ---- scope classification ----
     @staticmethod
@@ -373,11 +376,21 @@ class ApprovalEngine:
 
     def _notify(self, callback: Callable[[ApprovalRequest], None] | None,
                 req: ApprovalRequest) -> None:
-        if callback:
+        if callback is not None:
             try:
                 callback(req)
             except Exception:
-                pass
+                logging.getLogger("zeus.security").warning(
+                    "approval callback failed for %s", req.id, exc_info=True)
+        for consumer in self.consumers():
+            try:
+                consumer(req)
+            except Exception:
+                # A decision that reached the database but not its consumer is a
+                # bug worth seeing: silence here hides a parked call forever.
+                logging.getLogger("zeus.security").warning(
+                    "approval consumer %r failed for %s", consumer, req.id,
+                    exc_info=True)
 
     def set_on_resolved(self, callback: Callable[[ApprovalRequest], None] | None) -> None:
         """Install the consumer that turns a human decision into engine work.
@@ -386,8 +399,37 @@ class ApprovalEngine:
         approved request changes a row and nothing runs. The application wires
         the campaign dispatcher here (see ``zeus.validation``), so an approval
         reaches the engine even when no worker thread is waiting on it.
+
+        Adding a consumer never drops the ones already registered: use
+        :meth:`attach_consumer` for that. This method replaces only the private
+        callback slot, which stays for callers that want a single listener.
         """
         self._on_resolved = callback
+
+    def attach_consumer(self, consumer) -> object:
+        """Register an additional consumer of every resolved request.
+
+        Consumers are kept for the life of the gate, so a later ``install()``
+        or ``set_on_resolved`` can never silently unhook machine control: a
+        parked desktop call would otherwise wait for a decision nobody delivers.
+        """
+        if consumer is None:
+            return None
+        with self._consumers_lock:
+            if consumer not in self._consumers:
+                self._consumers.append(consumer)
+        return consumer
+
+    def detach_consumer(self, consumer) -> bool:
+        with self._consumers_lock:
+            if consumer in self._consumers:
+                self._consumers.remove(consumer)
+                return True
+        return False
+
+    def consumers(self) -> list:
+        with self._consumers_lock:
+            return list(self._consumers)
 
     def record_execution(self, approval_id: str, status: str, detail: str = "") -> None:
         """Store what the engine did with this decision, for the gate to show."""
@@ -443,7 +485,8 @@ class ApprovalEngine:
             raise PermissionError("an agent cannot approve its own request")
         self.db.update_approval(approval_id, status="APPROVED", decision="APPROVE",
                                 reviewer=reviewer, decided=_utc(), comments=comments)
-        self.db.add_approval_event(approval_id, "APPROVE", reviewer, comments, remember)
+        self.db.add_approval_event(approval_id, "APPROVE", reviewer,
+                                   comments=comments, remembered=remember)
         self.db.audit(reviewer, "approval.approved", {
             "id": approval_id, "tier": req.tier, "classification": req.classification,
             "action": req.action, "remember": remember,
@@ -464,7 +507,7 @@ class ApprovalEngine:
             raise ValueError(f"request is {req.status}, not pending")
         self.db.update_approval(approval_id, status="REJECTED", decision="REJECT",
                                 reviewer=reviewer, decided=_utc(), comments=comments)
-        self.db.add_approval_event(approval_id, "REJECT", reviewer, comments)
+        self.db.add_approval_event(approval_id, "REJECT", reviewer, comments=comments)
         self.db.audit(reviewer, "approval.rejected", {
             "id": approval_id, "reason": comments, "action": req.action,
         })

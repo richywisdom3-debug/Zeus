@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import logging
 import sqlite3
 import threading
 import uuid
@@ -491,10 +492,23 @@ class Database:
         return False
 
     def execute(self, sql: str, params: Iterable[Any] = ()) -> sqlite3.Cursor:
-        with self.lock:
-            cur = self.conn.execute(sql, tuple(params))
-            self.conn.commit()
-            return cur
+        values = tuple(params)
+        try:
+            with self.lock:
+                cur = self.conn.execute(sql, values)
+                self.conn.commit()
+                return cur
+        except sqlite3.ProgrammingError as exc:
+            # A ProgrammingError is raised before anything is written, so the
+            # database is intact. Report it with the statement and the offending
+            # parameter values so the caller can be found from the log alone.
+            offenders = [(index, type(value).__name__)
+                         for index, value in enumerate(values)
+                         if isinstance(value, (dict, list, tuple, set))]
+            logging.getLogger("zeus.database").error(
+                "bind failure: %s | statement: %s | non-scalar parameters: %s",
+                exc, " ".join(sql.split())[:200], offenders or "none")
+            raise
 
     def executemany(self, sql: str, rows: Iterable[Iterable[Any]]) -> None:
         with self.lock:

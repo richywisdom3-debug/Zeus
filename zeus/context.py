@@ -48,9 +48,30 @@ class AppContext(QObject):
         self.specialized_agents = self.specialized
         self.vpn = self._bootstrap_vpn()
         self.scope = self._bootstrap_scope()
+        self.approval_channel = self._bootstrap_approval_channel()
         self.api = self._bootstrap_api()
 
         theme_manager.subscribe(self._on_theme)
+
+    def _bootstrap_approval_channel(self):
+        """Bridge synchronise-the-callback gating to the human decision queue.
+
+        ``ApiServer`` asks a callback whether a ``requires_human`` call may run.
+        This channel turns that question into a real request in the APPROVALS
+        queue and parks the caller until the human decides.
+        """
+        try:
+            from .approval_channel import ApprovalChannel
+            # The publisher is a lambda on purpose: it resolves the signal from
+            # the live context at emit time, so the notification fires even if
+            # the context swaps or re-creates its signal object later.
+            channel = ApprovalChannel(self.approvals,
+                                      project_id=lambda: self.project_id)
+            channel.set_on_change(lambda: self.approvals_changed.emit())
+            return channel
+        except Exception as exc:  # pragma: no cover - surfaced in the UI
+            self.approval_channel_error = f"{type(exc).__name__}: {exc}"
+            return None
 
     def _bootstrap_api(self):
         """The interface's only handle on the back end (see zeus.api_boundary).
@@ -61,7 +82,7 @@ class AppContext(QObject):
         """
         try:
             from .api_backend import build_backend
-            return build_backend(self)
+            return build_backend(self, approvals=self.approval_channel)
         except Exception as exc:  # pragma: no cover - surfaced in the UI
             self.api_error = f"{type(exc).__name__}: {exc}"
             return None

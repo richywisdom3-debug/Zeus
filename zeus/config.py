@@ -56,6 +56,9 @@ DEFAULT_CONFIG: dict[str, Any] = {
         "auto_approve_classifications": ["UNLISTED"],
         "dangerous_auto_confirmed": False,
         "approval_timeout_seconds": 0,
+        # Human-equivalent machine control. Off unless the operator turns it on,
+        # and even then every single action still needs its own approval.
+        "desktop_control": False,
     },
     "project": {
         "name": "Default Engagement",
@@ -203,6 +206,9 @@ class Config:
         if "operator_shell" in sec and not isinstance(sec["operator_shell"], bool):
             issues.append("invalid operator_shell flag; reset to False")
             sec["operator_shell"] = False
+        if not isinstance(sec.get("desktop_control", False), bool):
+            issues.append("invalid desktop_control flag; reset to False")
+            sec["desktop_control"] = False
 
         ui = self.data.setdefault("ui", {})
         if not _HEX.match(str(ui.get("accent", ""))):

@@ -35,6 +35,7 @@ SECONDARY = [
     ("graph", "GRAPH", "graph"),
     ("explorer", "EXPLORER", "code"),
     ("approvals", "APPROVALS", "approvals"),
+    ("control", "CONTROL", "system"),
     ("terminal", "TERMINAL", "terminal"),
     ("validation", "VALIDATION", "graph"),
 ]

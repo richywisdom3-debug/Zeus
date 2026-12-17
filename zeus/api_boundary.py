@@ -88,6 +88,10 @@ DEFAULT_ROLES = {
         "campaign.read", "coverage.graph",
         # Tier A: opening an allowlisted local app. No scope, no args, audited.
         "desktop.launch", "desktop.command",
+        # Tier C: human-equivalent machine control. The operator holds the
+        # capability so the boundary routes the call to the gate; every method is
+        # requires_human, so nothing runs without a recorded human approval.
+        "desktop.control", "desktop.system",
         # Names and masks only; no capability exposes a secret value.
         "secrets.catalogue",
     }),
@@ -166,6 +170,26 @@ class AuditRecord:
         return {**self.body(), "digest": self.digest}
 
 
+_STAMP_CACHE: list = [None]
+
+
+def _utc_stamp() -> str:
+    """UTC second stamp in the audit's ISO form.
+
+    Cached per second: a burst of calls lands in the same second, so the clock
+    domain is read once a second instead of once per record.
+    """
+    cached = _STAMP_CACHE[0]
+    now = time.time()
+    if cached is not None and now - cached[0] < 1.0:
+        return cached[1]
+    moment = datetime.fromtimestamp(int(now), timezone.utc)
+    stamp = (f"{moment.year:04d}-{moment.month:02d}-{moment.day:02d}T"
+             f"{moment.hour:02d}:{moment.minute:02d}:{moment.second:02d}Z")
+    _STAMP_CACHE[0] = (now, stamp)
+    return stamp
+
+
 class AuditLog:
     """Hash-chained audit trail. Tampering is detectable, not prevented."""
 
@@ -180,13 +204,21 @@ class AuditLog:
                arguments: Any, outcome: str, detail: str = "") -> AuditRecord:
         with self._lock:
             previous = self._records[-1].digest if self._records else self.GENESIS
-            canonical = json.dumps(arguments, sort_keys=True, default=str)
-            record = AuditRecord(
-                sequence=len(self._records) + 1,
-                at=datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
-                actor=actor, role=role, capability=capability, method=method,
-                arguments_digest=hashlib.sha256(canonical.encode()).hexdigest()[:32],
-                outcome=outcome, detail=detail, previous=previous).sealed()
+            # The argument digest IS the sha256 of the canonical arguments, and
+            # sealing is the sha256 of the record body, so both are computed from
+            # one serialisation each instead of going through extra helpers.
+            digest = hashlib.sha256(
+                json.dumps(arguments, sort_keys=True, default=str).encode()
+            ).hexdigest()[:32]
+            body = {"sequence": len(self._records) + 1, "at": _utc_stamp(),
+                    "actor": actor, "role": role, "capability": capability,
+                    "method": method, "arguments_digest": digest,
+                    "outcome": outcome, "detail": detail, "previous": previous}
+            seal = hashlib.sha256(json.dumps(
+                body, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
+            record = AuditRecord(body["sequence"], body["at"], actor, role,
+                                 capability, method, digest, outcome, detail,
+                                 previous, seal)
             self._records.append(record)
             if len(self._records) > self._capacity:
                 del self._records[: len(self._records) - self._capacity]
@@ -280,6 +312,11 @@ class ApiServer:
         self._lock = threading.RLock()
         self._approvals = approvals
         self._clock = clock
+        # (key, second, window_start, count) of the most recent rate decision,
+        # so a burst of identical calls does not take the lock every time.
+        self._rate_quick: tuple | None = None
+        # Memoised (permission, handler) per (actor, capability, method).
+        self._resolved: dict[tuple[str, str, str], tuple] = {}
 
     # ---- registration --------------------------------------------------
     def register(self, permission: Permission) -> None:
@@ -295,9 +332,57 @@ class ApiServer:
 
         def wrapper(function: Callable[..., Any]):
             self._handlers[capability][method or function.__name__] = function
+            self._resolved.clear()
             return function
 
         return wrapper
+
+    def add_approvals(self, callback: Callable[[str], bool] | None) -> None:
+        """Install or replace the human-approval callback after construction."""
+        self._approvals = callback
+
+    def _ask_human(self, capability: str, who: str, role_name: str, method: str,
+                   arguments: dict) -> Any:
+        """Consult the gate. Only a literal ``True`` authorises a gated call.
+
+        The role and the human decision are separate conditions: an approval is
+        demanded of every identity, the operator included. ``who``, ``role`` and
+        ``method`` are passed when the callback accepts them, so a request can
+        show exactly who asked for what; a callback with a narrower signature is
+        still supported.
+        """
+        if not self._approvals:
+            return None
+        request = {"actor": who, "role": role_name, "capability": capability,
+                   "method": method, "arguments": dict(arguments)}
+        try:
+            return self._approvals(capability, dict(arguments), request)
+        except TypeError:
+            pass
+        try:
+            return self._approvals(capability, dict(arguments))
+        except TypeError:
+            return self._approvals(capability)
+
+    def _resolve(self, who: str, capability: str, method: str):
+        """(permission, handler) for one call, memoised on the exact inputs.
+
+        The key holds every input of the lookup, entries are only written for
+        calls that resolved, and any registration clears the table, so a hit is
+        always the answer a fresh lookup would give.
+        """
+        key = (who, capability, method)
+        hit = self._resolved.get(key)
+        if hit is not None:
+            return hit
+        permission = self._permissions.get(capability)
+        handler = self._handlers.get(capability, {}).get(method) if permission else None
+        if permission is None or handler is None:
+            return permission, None
+        if len(self._resolved) >= 512:
+            self._resolved.clear()
+        self._resolved[key] = (permission, handler)
+        return permission, handler
 
     def permissions(self) -> dict[str, Permission]:
         return dict(self._permissions)
@@ -338,16 +423,30 @@ class ApiServer:
         limit, window = permission.rate_limit
         key = (actor, capability)
         now = self._clock()
+        quick = self._rate_quick
+        if quick is not None and quick[0] == key:
+            _, seen, start, count = quick
+            # Fast path: the last decision was about this exact key, inside the
+            # same window, and left room for one more. ``seen <= now`` proves the
+            # window it opened is still open, so the count simply advances.
+            if start <= now < start + window and seen <= now and count < limit:
+                self._rate_quick = (key, now, start, count + 1)
+                with self._lock:
+                    self._rate[key] = _RateState(start, count + 1)
+                return
         with self._lock:
             state = self._rate.get(key)
             if state is None or now - state.window_start >= window:
                 self._rate[key] = _RateState(now, 1)
+                self._rate_quick = (key, now, now, 1)
                 return
             if state.count >= limit:
                 raise RateLimited(
                     f"{capability} allows {limit} calls per {window:.0f}s; "
                     f"{state.count} already made")
-            self._rate[key] = _RateState(state.window_start, state.count + 1)
+            count = state.count + 1
+            self._rate[key] = _RateState(state.window_start, count)
+            self._rate_quick = (key, now, state.window_start, count)
 
     def call(self, actor: str, capability: str, method: str,
              arguments: dict[str, Any] | None = None,
@@ -357,21 +456,20 @@ class ApiServer:
         who = identity(actor)
         effective = self._effective_role(who, role)
         role_name = effective.name if effective else "none"
-        permission = self._permissions.get(capability)
+        permission, handler = self._resolve(who, capability, method)
         if permission is None:
             record = self.audit.append(actor=who, role=role_name,
                                        capability=capability, method=method,
                                        arguments=arguments, outcome="denied",
                                        detail="unknown capability")
             raise UnknownCapability(f"no such capability {capability!r}")
-        handlers = self._handlers.get(capability, {})
-        if method not in handlers:
+        if handler is None:
             record = self.audit.append(actor=who, role=role_name,
                                        capability=capability, method=method,
                                        arguments=arguments, outcome="denied",
                                        detail="unknown method")
             raise ApiError(f"capability {capability!r} has no method {method!r} "
-                           f"(have {sorted(handlers)})")
+                           f"(have {sorted(self._handlers.get(capability, {}))})")
         if effective is None or capability not in effective.permissions:
             self.audit.append(actor=who, role=role_name, capability=capability,
                               method=method, arguments=arguments, outcome="denied",
@@ -379,9 +477,7 @@ class ApiServer:
             raise CapabilityDenied(
                 f"{who!r} (role {role_name}) may not call {capability}.{method}")
         if permission.requires_human:
-            actor_name = who
-            approved = (self._approvals(capability) if self._approvals and
-                        not is_agent(actor_name) else None)
+            approved = self._ask_human(capability, who, role_name, method, arguments)
             if approved is not True:
                 self.audit.append(actor=who, role=role_name, capability=capability,
                                   method=method, arguments=arguments,
@@ -392,7 +488,7 @@ class ApiServer:
                     "the request was recorded and not executed")
         try:
             self._check_rate(who, capability, permission)
-            value = handlers[method](**arguments)
+            value = handler(**arguments)
         except RateLimited as exc:
             self.audit.append(actor=who, role=role_name, capability=capability,
                               method=method, arguments=arguments, outcome="limited",

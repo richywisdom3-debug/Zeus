@@ -8,6 +8,7 @@ from .approvals import ApprovalsWorkspace
 from .assess import AssessWorkspace
 from .assistant import AssistantWorkspace
 from .base import Page, Workspace
+from .control import ControlWorkspace
 from .crypto_ws import CryptographyWorkspace
 from .defense import DefenseWorkspace
 from .evolution import EvolutionWorkspace
@@ -42,6 +43,7 @@ WORKSPACES: dict[str, type[Workspace]] = {
     "graph": GraphWorkspace,
     "explorer": ExplorerWorkspace,
     "approvals": ApprovalsWorkspace,
+    "control": ControlWorkspace,
     "terminal": TerminalWorkspace,
     "validation": ValidationWorkspace,
 }
