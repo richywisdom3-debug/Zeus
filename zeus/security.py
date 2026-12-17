@@ -22,6 +22,9 @@ PERMIT = "PERMIT"
 PROMPT = "PROMPT"
 BLOCK = "BLOCK"
 
+# Guards the per-database scope-rule cache built by _rules_static.
+_SCOPE_CACHE_LOCK = threading.Lock()
+
 
 def _utc() -> str:
     return datetime.now(timezone.utc).isoformat(timespec="seconds")
@@ -187,17 +190,22 @@ class ApprovalEngine:
 
     @staticmethod
     def _rules_static(db, project_id: str) -> tuple:
+        """Normalised rules for a project, cached on the database object.
+
+        The cache key is the rule text itself, so an edited allowlist changes
+        the key and a stale entry can never be served. One module-level lock
+        guards it, so several engines can never race while building it.
+        """
         project = db.project(project_id)
         raw = (tuple(project.get("allow") or ()), tuple(project.get("deny") or ()))
         cache = getattr(db, "_scope_rules_cache", None)
         if cache is None:
             cache = db._scope_rules_cache = {}
-            hits = db._scope_rules_lock = threading.Lock()
         hit = cache.get(project_id)
         if hit is not None and hit[0] == raw:
             return hit[1]
         rules = ApprovalEngine._normalise_rules(raw[0], raw[1])
-        with db._scope_rules_lock:
+        with _SCOPE_CACHE_LOCK:
             if len(cache) > 64:
                 cache.clear()
             cache[project_id] = (raw, rules)
@@ -733,10 +741,13 @@ class ExecutionScope:
             return False, "approval belongs to a different project"
         if normalise_host(row.get("target") or "") != normalise_host(target):
             return False, "approval names a different target"
-        events = self.db.query("SELECT decision FROM approval_events "
-                               "WHERE approval_id=? ORDER BY id DESC LIMIT 1",
-                               (approval_id,))
-        if events and str(events[0].get("decision")).upper() in ("REJECT", "CANCEL"):
+        # Any reversal ever recorded invalidates the grant. Checking only the
+        # newest event would let an execution note written afterwards mask a
+        # cancellation, so the whole history is consulted.
+        reversed_row = self.db.query_one(
+            "SELECT decision FROM approval_events WHERE approval_id=? "
+            "AND UPPER(decision) IN ('REJECT','CANCEL') LIMIT 1", (approval_id,))
+        if reversed_row:
             return False, "approval was subsequently reversed"
         return True, "grant valid"
 

@@ -146,12 +146,21 @@ class ApprovalsWorkspace(Workspace):
         return (f"{label} · {detail[:48]}" if detail else label, tone)
 
     def _refresh_execution(self) -> None:
-        """Update only the execution column without disturbing the selection."""
+        """Update only the execution column without disturbing the selection.
+
+        Only pending rows and the most recent history are polled, and rows that
+        have already finished are skipped: polling 200 decided requests every
+        tick would turn a status display into a database load.
+        """
         if not hasattr(self, "_tracks"):
             self._tracks: dict[str, str] = {}
-        for table, ids in ((self.pending_table, self._pending_ids),
-                           (self.history_table, self._history_ids)):
+        settled = ("completed", "failed", "error", "stopped", "blocked")
+        targets = ((self.pending_table, self._pending_ids),
+                   (self.history_table, self._history_ids[:30]))
+        for table, ids in targets:
             for row, approval_id in enumerate(ids):
+                if self._tracks.get(approval_id, "") in settled:
+                    continue
                 request = self.ctx.approvals.get(approval_id)
                 if request is None or table.columnCount() < 1:
                     continue
