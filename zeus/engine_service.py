@@ -91,6 +91,11 @@ class EngineService:
         self.engine.add_file_log()
         self.vault = self._vault()
         self.store = self.engine.Store(self.db_path, vault=self.vault)
+        # Runtime audit goes through ZEUS's own hash-chained Database over the
+        # same file: the engine's Store exposes only a raw sqlite3 connection.
+        from .database import Database
+
+        self._audit_db = Database(self.db_path)
         self.bus = self.engine.Bus()
         self.bus.sub(self._capture)
         self.opsec = self.engine.Opsec("direct", "", self.bus, self.vault)
@@ -111,6 +116,8 @@ class EngineService:
         # cancel and clean up everything the app started.
         self._isolator: RuntimeIsolator | None = None
         self._isolator_lock = threading.RLock()
+        self._tool_roots: list[Path] | None = None
+        self._roots_lock = threading.Lock()
         self._normalize_cache = TTLCache(maxsize=256, ttl=120.0,
                                          metrics=self.metrics, name="normalize")
         self._probe_cache = TTLCache(maxsize=256, ttl=60.0,
@@ -413,8 +420,18 @@ class EngineService:
 
     # ---- isolated process execution ------------------------------------
     def isolator(self) -> "RuntimeIsolator":
-        """The shared runtime isolator, created on first use."""
+        """The shared runtime isolator, created on first use.
+
+        Creation and shutdown are serialised by one lock: without that, a run
+        that was building the isolator while ``close()`` ran would produce a
+        fresh isolator after shutdown had finished, and its child would be
+        orphaned (no one left to kill it).
+        """
         with self._isolator_lock:
+            if self._closed:
+                from .runtime_isolation import IsolationError
+
+                raise IsolationError("ZEUS is shutting down; the run was refused")
             if self._isolator is None:
                 self._isolator = RuntimeIsolator(
                     audit=self._audit_runtime,
@@ -429,7 +446,14 @@ class EngineService:
         ``TOOL_PACKAGES``). Without this, the runtime isolator refuses nmap,
         sqlmap, hydra and every other system tool even though the engine
         explicitly relies on them.
+
+        Cached: resolving every tool on PATH costs ~1 s, and this is called each
+        time the isolator is built. A tool installed later is picked up by
+        :meth:`refresh_tool_roots` or a restart.
         """
+        with self._roots_lock:
+            if self._tool_roots is not None:
+                return list(self._tool_roots)
         candidates = [getattr(self.engine, "TOOLS", None),
                       getattr(self.engine, "BASE_DIR", None),
                       self.engine_dir / "engine", self.engine_dir / "payloads"]
@@ -449,19 +473,30 @@ class EngineService:
                 continue
             if root.exists() and root not in roots:
                 roots.append(root)
-        return roots
+        with self._roots_lock:
+            self._tool_roots = list(roots)
+        return list(roots)
+
+    def refresh_tool_roots(self) -> list[Path]:
+        """Forget the cached tool roots (after installing a tool)."""
+        with self._roots_lock:
+            self._tool_roots = None
+        return self.tool_roots()
 
     def _audit_runtime(self, event: str, detail: dict) -> None:
-        """Every isolated run is recorded, whether it ran or was refused."""
+        """Every isolated run is recorded, whether it ran or was refused.
+
+        The engine's ``Store`` holds a raw ``sqlite3.Connection``, which has no
+        ``audit()``: the old fallback INSERT omitted the hash-chain columns and
+        was rejected by a NOT NULL constraint, so the failure was swallowed and
+        **no isolated run was ever audited**. ZEUS's own ``Database`` wraps the
+        same file and appends to the hash chain, so it is used directly.
+        """
+        database = self._audit_db
         try:
-            db = getattr(self.store, "db", None)
-            if db is not None and hasattr(db, "audit"):
-                db.audit("engine", event, detail)
-            elif db is not None and hasattr(db, "exec"):
-                db.exec("INSERT INTO audit(ts, event, detail) VALUES(?,?,?)",
-                        (time.time(), event, json.dumps(detail, default=str)))
-        except Exception:
-            log.debug("runtime audit not persisted for %s", event, exc_info=True)
+            database.audit("engine", event, detail)
+        except Exception as exc:  # noqa: BLE001 - must reach the operator
+            log.warning("runtime audit not persisted for %s: %s", event, exc)
         self._capture("runtime.audit", {"event": event, **detail})
 
     def run_isolated(self, command, *, project_id: str | None = None,
@@ -472,13 +507,28 @@ class EngineService:
         """Run a helper process inside the sandbox, gated by the execution scope.
 
         The scope check happens *before* any process exists, so an out-of-scope
-        target never starts a child. Refusals and runs are both audited.
+        target never starts a child. Refusals and runs are both audited: a
+        denied target is exactly what an audit trail must retain, so it is
+        recorded here rather than left to the caller.
         """
         if target:
-            self.guarded(project_id or "", target, ips)
+            try:
+                self.guarded(project_id or "", target, ips)
+            except Exception as exc:
+                self._audit_runtime("runtime.refused", {
+                    "actor": actor, "target": str(target), "ips": list(ips or []),
+                    "reason": type(exc).__name__,
+                    "detail": str(exc)[:400],
+                    "command": [str(part) for part in command][:8]})
+                raise
         from .runtime_isolation import Limits
 
-        return self.isolator().run(
+        # The isolator refuses once shutdown has begun, so a run arriving after
+        # this point never starts a child. Obtaining the isolator is serialised
+        # with close(); the run itself must NOT hold that lock, or close() could
+        # not interrupt it.
+        isolator = self.isolator()
+        return isolator.run(
             command, limits=limits or Limits(), actor=actor, purpose=purpose,
             input_bytes=input_bytes)
 
@@ -704,17 +754,26 @@ class EngineService:
     def close(self) -> None:
         if self._closed:
             return
-        self._closed = True
+        # Hold the isolator lock across "mark closed" and "shutdown", so no run
+        # can slip a new child past the kill: a caller either finishes
+        # registering before shutdown sees it, or is refused at the door.
+        with self._isolator_lock:
+            self._closed = True
+            isolator = self._isolator
         try:
             self.executor.stop.set()
-            if self._isolator is not None:
+            if isolator is not None:
                 # Kills live children and removes their workdirs.
-                self._isolator.shutdown(timeout=60)
+                isolator.shutdown(timeout=60)
             self._scan_pool.shutdown(wait=False, cancel_futures=True)
             self.opsec.halt_monitors()
+            try:
+                self._audit_db.close()
+            except Exception:                    # pragma: no cover - best effort
+                pass
             self.store.db.close()
         except Exception:
-            pass
+            log.debug("shutdown step failed", exc_info=True)
 
 
 _MISSING = object()

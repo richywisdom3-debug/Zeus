@@ -412,7 +412,13 @@ class RuntimeIsolator:
                     unavailable.append(line[len("unavailable:"):])
         handle = None
         with self._lock:
+            # Registered before or after shutdown's sweep? If after, the sweep
+            # has already finished, so kill the child here; the run then returns
+            # a normal "cancelled" result rather than leaking or raising.
+            started_during_shutdown = self._closed
             self._active.add(process)
+        if started_during_shutdown:
+            self._terminate(process)
         if WINDOWS and _job_objects_supported():
             handle = self._attach_job(process, limits)
             if handle:
@@ -444,11 +450,15 @@ class RuntimeIsolator:
                 state["timed_out"] = True
                 self._terminate(process)
             state["killed"] = state["killed"] or state["timed_out"]
-            for reader in readers:
-                reader.join(timeout=5.0)
-            elapsed = time.monotonic() - started
             with self._lock:
                 cancelled = self._closed
+            for reader in readers:
+                # The child is gone either way once it was killed or the app is
+                # closing, but a grandchild may still hold the pipe open. That
+                # output cannot change the result, and waiting the full timeout
+                # made a cancelled run take 10 s to unwind after close().
+                reader.join(timeout=0.5 if (state["killed"] or cancelled) else 5.0)
+            elapsed = time.monotonic() - started
             if cancelled:
                 state["timed_out"] = state["killed"] = True
         finally:
@@ -660,6 +670,10 @@ class RuntimeIsolator:
         unwind, and removes every workdir it created. A ``run`` that raises
         after shutdown is cancelled (the kill is the intent) instead of leaking
         the failure to the caller.
+
+        ``_closed`` is set under ``_lock`` and ``run`` checks it under the same
+        lock immediately before registering its child, so a run either registers
+        before this sweep (and is killed by it) or is refused before starting.
         """
         with self._lock:
             self._closed = True
@@ -671,6 +685,12 @@ class RuntimeIsolator:
             with self._lock:
                 if not self._active:
                     break
+            # A run that registered after the snapshot above is picked up here.
+            with self._lock:
+                late = [p for p in self._active if p not in active]
+            for process in late:
+                self._terminate(process)
+                active.append(process)
             time.sleep(0.05)
         with self._lock:
             workdirs = list(self._workdirs)

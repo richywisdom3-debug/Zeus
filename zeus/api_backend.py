@@ -307,15 +307,23 @@ def build_backend(ctx: Any, *,
         target = _require({"target": target}, "target", str)
         if len(target) > 512:
             raise InvalidArguments("target is too long")
+        # Fail closed: without a scope guard installed there is no allowlist to
+        # match against, so the scan is refused rather than sent unchecked.
+        # AppContext always installs one; this guards every other caller.
         scope = getattr(ctx, "scope", None)
-        if scope is not None:
-            project_id = str(getattr(ctx, "project_id", "") or "")
-            scope.require(
-                project_id, target, f"TCP connect scan of {target}", "T1",
-                reason="Network scan sends packets and must stay inside the authorised scope.",
-                category="recon", ips=_resolve(target))
+        if scope is None:
+            raise ApiError(
+                f"{target}: no execution scope is installed, refusing to send "
+                "packets at a target")
+        project_id = str(getattr(ctx, "project_id", "") or "")
+        scope.require(
+            project_id, target, f"TCP connect scan of {target}", "T1",
+            reason="Network scan sends packets and must stay inside the authorised scope.",
+            category="recon", ips=_resolve(target))
         result = ctx.engine.scan(target, timeout=float(timeout))
-        return result.as_dict() if hasattr(result, "as_dict") else dict(result)
+        # The engine returns a dataclass, not a mapping: ``dict(result)`` raised
+        # "not iterable" and turned every successful scan into an ApiError.
+        return _as_dict(result)
 
     @server.expose("engine.scope", "preview")
     def engine_scope(target: str, allow: list[str] | None = None,

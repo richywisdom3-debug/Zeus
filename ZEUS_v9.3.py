@@ -3393,11 +3393,32 @@ class Recon:
                  "version": (svc.get("version") if svc is not None else ""),
                  "scripts": scripts}
             out.append(f)
-            self.store.exec("INSERT INTO findings(ts,target,port,service,product,version,scripts) "
-                            "VALUES(?,?,?,?,?,?,?)",
-                            (now_iso(), host, f["port"], f["service"], f["product"],
-                             f["version"], "\n".join(scripts)))
+            self._record_port(host, f, scripts)
         return out
+
+    def _record_port(self, host: str, f: dict, scripts: list[str]) -> None:
+        """Persist one discovered port using ZEUS's canonical findings schema.
+
+        The former INSERT named target/port/service/... columns that the real
+        findings table does not have (it stores asset/title/...), so SQLite
+        rejected every row and ``Store.exec`` only logged "table findings has no
+        column named target": every port nmap discovered was silently dropped.
+        """
+        detail = " ".join(part for part in (f.get("product"), f.get("version")) if part)
+        title = f"{f['port']}/{f.get('proto') or 'tcp'} {f.get('service') or 'unknown'}"
+        if detail:
+            title = f"{title} ({detail})"
+        description = detail
+        if scripts:
+            description = (description + "\n" if description else "") + "\n".join(scripts)
+        try:
+            self.store.exec(
+                "INSERT INTO findings(id,asset,title,severity,confidence,description,"
+                "verification,ts) VALUES(?,?,?,?,?,?,?,?)",
+                (f"fnd-{uuid.uuid4().hex[:16]}", host, title[:200], "info", 0.5,
+                 description, "unverified", now_iso()))
+        except Exception as exc:  # never lose the scan because of persistence
+            log.error("db: could not record port %s on %s: %s", f.get("port"), host, exc)
 
 
 class Planner:

@@ -314,6 +314,7 @@ class Database:
 
     def initialize(self) -> None:
         with self.lock:
+            self._legacy_findings_alias()
             self.conn.executescript(SCHEMA)
             row = self.conn.execute("SELECT value FROM meta WHERE key='schema_version'").fetchone()
             current = int(row["value"]) if row else 0
@@ -371,6 +372,27 @@ class Database:
                 (new_id("goal"), row["id"], row["project_id"], row["name"] or "Goal",
                  row["goal"] or "", row["criteria_json"] or "{}", "open",
                  row["created"], utcnow()))
+
+    def _legacy_findings_alias(self) -> None:
+        """Move a legacy port-style ``findings`` table aside before the schema runs.
+
+        The engine shipped a ``findings(target, port, service, ...)`` INSERT that
+        the canonical ``findings(asset, title, ...)`` table rejects. If a file
+        ever holds such a table, ``executescript(SCHEMA)`` fails on
+        ``CREATE INDEX ... ON findings(project_id)`` and ZEUS cannot open its own
+        database. Every affected row was previously dropped, so the rows are kept
+        in ``findings_legacy`` (renamed, never deleted) and the canonical table is
+        then created normally. Runs before the schema, and is a no-op elsewhere.
+        """
+        try:
+            columns = {row["name"] for row in
+                       self.conn.execute("PRAGMA table_info(findings)")}
+        except sqlite3.Error:
+            return
+        if not columns or "project_id" in columns or "target" not in columns:
+            return
+        self.conn.execute("ALTER TABLE findings RENAME TO findings_legacy")
+        self.conn.commit()
 
     def _migrate_v4(self) -> None:
         """Link approvals to the campaign they authorise and to its execution.

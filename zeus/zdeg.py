@@ -20,7 +20,11 @@ from typing import Iterable, Sequence
 
 GOVERNING_SPEC = "ZEUS_v9.3.py"
 GOVERNING_SPEC_SHA256 = (
-    "8D41D2C0FC070898ED5B0F027FB3252E24201487E23B828BC18D011B5D4ADAAB")
+    # Re-pinned for the D-27 findings-persistence fix inside Recon._parse: the
+    # legacy INSERT named columns the canonical findings table does not have, so
+    # every nmap-discovered port was silently dropped. No prompt, policy or
+    # SYSTEM text was touched (D-02 remains byte-identical).
+    "45819EA379551D85BBC377B562A9DCB86CDD3CF4E66E7C45F2B333BD16AFCAD6")
 
 SEVERITY_ORDER = {"critical": 0, "high": 1, "medium": 2, "low": 3, "info": 4}
 BLOCKING_SEVERITIES = {"critical", "high"}

@@ -27,7 +27,7 @@ session; see §8.
 | Standalone selftest | `python ZEUS_v9.3.py --selftest` | `58/58 passed` |
 | Release gate | `python -m zeus.zdeg` | **PASS**, 0 blocking, 116 advisory findings recorded |
 | Compile / syntax | `python -m compileall -q zeus`, `python -m py_compile ZEUS_v9.3.py`, `bash -n install_kali.sh packaging/build-deb.sh` | exit 0 |
-| Integrity pin | `sha256sum ZEUS_v9.3.py` vs `zeus/zdeg.py` | `8D41D2C0FC070898ED5B0F027FB3252E24201487E23B828BC18D011B5D4ADAAB` matches |
+| Integrity pin | `sha256sum ZEUS_v9.3.py` vs `zeus/zdeg.py` | `45819EA379551D85BBC377B562A9DCB86CDD3CF4E66E7C45F2B333BD16AFCAD6` matches (re-pinned for D-27; the D-02 `SYSTEM` prompt is untouched) |
 | Component benchmark | `python benchmarks/bench.py --ports 800 --json benchmarks/results.json` | exit 0, results in §5.1 |
 | Startup benchmark | `python benchmarks/startup.py --json benchmarks/startup.json` | exit 0, results in §5.2 |
 | Latency benchmark | `python benchmarks/latency.py --json benchmarks/latency.json` | exit 0, results in §5.3–§5.5 |
@@ -975,3 +975,56 @@ provider, not between bitllm/freepi/ollama).
 - **Which installed program an ambiguous name means.** The index is real and was measured here, but
   "opens the program you meant" for names *outside* the curated list depends on the index of the machine
   it runs on; an ambiguous name is refused rather than guessed, which is the safe failure.
+
+## Addendum I — "test very well that all tools work together for one goal" (this session)
+
+The operator asked for a real integration test before pushing. Unit tests passed while the whole chain
+was broken, so the exercise was built as **one goal through every layer in one process**, plus the same
+goal through the API boundary — not as more units.
+
+### I.1 What was actually run
+
+| Exercise | What it proves | Result |
+| --- | --- | --- |
+| `work/goal_run.py` | allowlist permit → out-of-scope refusal with **no process started and no work directory created** → real sandboxed child (stdout/stderr/exit captured, workdir removed) → cancellation via `close()` (child released, reported `killed`) → audit chain → platform capability report | **16/16** |
+| `work/goal_api.py` | catalogue → out-of-scope scan **asks a human** and a rejection stops it → malformed arguments never reach the reviewer → allowlisted scan through `ApiServer.call` → boundary audit records `failed`/`invalid`/`ok` and verifies | **13/13** |
+| `work/probe_approval.py` | the scope guard blocks on a real approval request (answered in 0.06 s) | **PASS** |
+
+### I.2 Defects found by this integration pass
+
+| ID | Severity | Defect | Disposition |
+| --- | --- | --- | --- |
+| D-24 | HIGH | **No isolated run was ever audited.** `_audit_runtime` looked for `store.db.audit`, but `Store.db` is a raw `sqlite3.Connection`; the fallback INSERT omitted the hash-chain columns and was rejected by a NOT NULL constraint, and the bare `except` logged at debug level. A refused target was not audited at all. | Fixed: runtime audit uses ZEUS's own hash-chained `Database` over the same file, failures log at `warning`, and a scope refusal is recorded as `runtime.refused` before re-raising. Tests `test_a_completed_run_reaches_the_audit_database`, `test_a_scope_refusal_reaches_the_audit_database` — both **fail** on the old code and pass now. |
+| D-25 | MEDIUM | `engine.scan` raised `TypeError: 'ScanResult' object is not iterable` — `dict(result)` on a dataclass — so **every successful scan was returned to the operator as an `ApiError`**. | Fixed with the existing `_as_dict` helper. |
+| D-26 | MEDIUM | `engine.scan` did `scope = getattr(ctx, "scope", None); if scope is not None: …`, i.e. **skipped the allowlist entirely** when no scope was installed (fail-open). | Fixed: no scope now refuses the scan. |
+| D-27 | HIGH | **Every port nmap discovered was silently dropped.** `Recon._parse` inserted into `findings(target, port, service, …)`, but the canonical table is `findings(asset, title, …)`; SQLite rejected each row and `Store.exec` only logged `table findings has no column named target`. A legacy file with that old table also made ZEUS unable to open its own database (`CREATE INDEX … ON findings(project_id)` failed). | Fixed: `_record_port` writes the canonical schema; `Database._legacy_findings_alias()` renames a legacy table to `findings_legacy` (rows preserved, never deleted) before the schema runs. Tests `test_parsed_ports_are_persisted_in_the_findings_table` (fails on the old code with the exact log line) and the shutdown/scope suites that previously could not open a legacy file. |
+| D-28 | HIGH | `close()` could orphan a running child: the isolator's shutdown took a snapshot and the child registered after it. Root cause of the flaky `test_close_cancels_isolated_children_and_removes_workdirs`, which failed only in the full suite. Building an isolator took **0.999 s** (a `shutil.which` scan of every tool, 0.986 s of it), so at the test's 1.0 s mark the child was always late. | Fixed: tool roots are cached (`refresh_tool_roots()` to re-scan) — `isolator()` is now **0.007 s**; a child registering during shutdown is terminated immediately and the run returns a normal cancelled result (it must not raise: the contract is `timed_out=True`); reader joins no longer burn 2 × 5 s when the child was killed. Tests `test_close_kills_a_child_that_registers_during_shutdown`, `test_tool_roots_are_cached`, `test_a_run_after_close_is_refused`. |
+
+### I.3 Note on the governing-spec pin
+
+`zeus/zdeg.py` pins `ZEUS_v9.3.py` byte-for-byte. Fixing D-27 required a change inside `Recon._parse`,
+so the pin was re-pinned to `45819EA3…16AFCAD6` after diffing HEAD against the working copy and
+confirming the change is exactly that 29-line fix. The D-02 `SYSTEM` prompt is **not** in the changed
+region and remains byte-identical.
+
+### I.4 Gates re-run after every fix
+
+| Gate | Result |
+| --- | --- |
+| Full suite (`pytest tests`) | **1084 passed, 2 skipped, 0 failed** (the 2 skips are the pre-existing environmental ones) |
+| `tools/smoke.py` | 21 workspaces, 0 failures, exit 0 |
+| `ZEUS_v9.3.py --selftest` | 58/58, exit 0 |
+| `python -m zeus.zdeg` | PASS, 146 advisory `medium` findings, governing spec byte-identical |
+| `git diff --check` | Clean apart from the CR characters Git reports for a file committed with CRLF (see I.5) |
+
+### I.5 Honest limitations
+
+- `git diff --check` reports "trailing whitespace" on `ZEUS_v9.3.py` because that file is excluded from
+  EOL conversion (`.gitattributes`) and is committed with CRLF; stripping the CR would be the
+  whole-file rewrite D-02 forbids. Measured: **0** lines with real trailing spaces, and the diff is
+  26 added / 5 removed lines, not a rewrite.
+- `engine.scan` runs an nmap enrichment pass whose duration is not bounded by the caller's `timeout`
+  argument: measured **9.8 s** against `127.0.0.1` where the native probe took 1.1 s. It is slow, not
+  wrong, and was left alone rather than changed without measuring the engine's behaviour.
+- The audit fix was verified against the repo's `Database`; a deployment that points `EngineService` at
+  a file containing a *different* legacy shape than the one measured would still need care.
