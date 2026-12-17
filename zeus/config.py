@@ -108,6 +108,15 @@ DEFAULT_CONFIG: dict[str, Any] = {
         "auto_backup": True,
         "exclude_dirs": [".obsidian", ".git", ".trash"],
     },
+    "artex": {
+        # Optional second service: an ARTEX engagement engine. ZEUS runs
+        # exactly as before while this is off or no token is stored. The token
+        # lives in the encrypted secret store, never in this file.
+        "enabled": False,
+        "base_url": "",
+        "verify_tls": True,
+        "timeout_s": 15,
+    },
 }
 
 _HEX = re.compile(r"^#[0-9a-fA-F]{6}$")
@@ -246,6 +255,34 @@ class Config:
             self.data["network"]["request_timeout"] = max(3, min(180, int(timeout)))
         except (TypeError, ValueError):
             self.data["network"]["request_timeout"] = 20
+
+        # ARTEX is optional. An invalid value must not stop ZEUS starting: a bad
+        # flag is coerced, a bad URL is blanked, and the integration then simply
+        # reports itself as unconfigured.
+        artex = self.data.setdefault("artex", {})
+        if not isinstance(artex, dict):
+            self.data["artex"] = artex = copy.deepcopy(DEFAULT_CONFIG["artex"])
+            issues.append("invalid artex section; reset to defaults")
+        if "enabled" in artex and not isinstance(artex["enabled"], bool):
+            issues.append("invalid artex.enabled flag; reset to False")
+            artex["enabled"] = False
+        if not isinstance(artex.get("verify_tls", True), bool):
+            issues.append("invalid artex.verify_tls flag; reset to True")
+            artex["verify_tls"] = True
+        from .artex import normalise_base_url
+        raw_url = artex.get("base_url", "")
+        if not isinstance(raw_url, str):
+            issues.append("invalid artex.base_url; reset to empty")
+            artex["base_url"] = ""
+        elif raw_url.strip():
+            cleaned = normalise_base_url(raw_url)
+            if not cleaned:
+                issues.append("invalid artex.base_url (http/https required); reset to empty")
+            artex["base_url"] = cleaned
+        try:
+            artex["timeout_s"] = max(3, min(120, int(artex.get("timeout_s", 15))))
+        except (TypeError, ValueError):
+            artex["timeout_s"] = 15
         if issues:
             self.save()
         return issues

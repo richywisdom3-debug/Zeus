@@ -5,6 +5,7 @@ from PySide6.QtWidgets import QWidget
 
 from .analyst import AnalystWorkspace
 from .approvals import ApprovalsWorkspace
+from .artex import ArtexWorkspace
 from .assess import AssessWorkspace
 from .assistant import AssistantWorkspace
 from .base import Page, Workspace
@@ -46,6 +47,7 @@ WORKSPACES: dict[str, type[Workspace]] = {
     "control": ControlWorkspace,
     "terminal": TerminalWorkspace,
     "validation": ValidationWorkspace,
+    "artex": ArtexWorkspace,
 }
 
 LABELS = {key: cls.label for key, cls in WORKSPACES.items()}

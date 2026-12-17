@@ -26,8 +26,9 @@ def main() -> int:
     tmp = tempfile.mkdtemp(prefix="zeus-smoke-")
     os.environ["ZEUS_DATA_DIR"] = tmp
     os.environ["ZEUS_NO_INTRO"] = "1"
+    code = 1
     try:
-        return _run()
+        code = _run()
     finally:
         # Always remove the scratch data directory, including on failure, so a
         # smoke run never leaves a database behind in the temp folder. A failure
@@ -37,6 +38,7 @@ def main() -> int:
         if os.path.exists(tmp):
             print(f"WARNING: could not remove {tmp} (files still open)",
                   file=sys.stderr)
+    return code
 
 
 def _run() -> int:

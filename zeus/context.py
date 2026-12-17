@@ -49,6 +49,7 @@ class AppContext(QObject):
         self.vpn = self._bootstrap_vpn()
         self.scope = self._bootstrap_scope()
         self.approval_channel = self._bootstrap_approval_channel()
+        self.artex = self._bootstrap_artex()
         self.api = self._bootstrap_api()
 
         theme_manager.subscribe(self._on_theme)
@@ -151,6 +152,32 @@ class AppContext(QObject):
         audit = lambda event, detail: self.db.audit(  # noqa: E731
             self.operator(), event, detail)
         return VpnManager(root, audit=audit)
+
+    def _bootstrap_artex(self):
+        """Optional ARTEX client, ``None`` unless the operator enabled it.
+
+        Returning ``None`` is the normal case: ZEUS is a complete application on
+        its own. A configured but unreachable ARTEX is not an error at startup
+        either; the client reports it when first used.
+        """
+        try:
+            from .artex import TOKEN_SECRET, ArtexClient
+            if not self.config.get("artex.enabled", False):
+                return None
+            url = str(self.config.get("artex.base_url", "") or "")
+            token = ""
+            try:
+                token = self.secrets.get(TOKEN_SECRET, "")
+            except Exception:
+                token = ""
+            if not url:
+                return None
+            return ArtexClient(base_url=url, token=token,
+                               verify_tls=bool(self.config.get("artex.verify_tls", True)),
+                               timeout=float(self.config.get("artex.timeout_s", 15)))
+        except Exception as exc:  # pragma: no cover - surfaced in the UI
+            self.artex_error = f"{type(exc).__name__}: {exc}"
+            return None
 
     def _bootstrap_scope(self):
         """Fail-closed execution guard, installed on the engine service.
@@ -298,6 +325,45 @@ class AppContext(QObject):
             return self.secrets.get(key)
         except SecretError:
             return ""
+
+    def set_artex(self, *, base_url: str, token: str, verify_tls: bool = True) -> Any:
+        """Configure the optional ARTEX service, or switch it off.
+
+        An empty URL disables the integration and forgets the stored token. The
+        token is written to the encrypted secret store, never to ``config.json``,
+        and is never written to the log. Returns the new client (or ``None``).
+        """
+        from .artex import TOKEN_SECRET, ArtexClient, normalise_base_url
+
+        cleaned = normalise_base_url(base_url)
+        if not cleaned:
+            self.config.set("artex.enabled", False, save=False)
+            self.config.set("artex.base_url", "", save=False)
+            self.config.save()
+            try:
+                self.secrets.delete(TOKEN_SECRET)
+            except Exception as exc:  # noqa: BLE001 - the token stays, ARTEX is off
+                self.artex_error = (f"the stored ARTEX token could not be deleted "
+                                    f"({type(exc).__name__}); it is unused while "
+                                    "ARTEX is disabled")
+            self.artex = None
+            self.db.audit(self.operator(), "artex.disabled", {})
+            return None
+        if token:
+            try:
+                self.secrets.set(TOKEN_SECRET, token)
+            except Exception as exc:
+                raise ValueError(f"the token could not be stored securely: {exc}") from None
+        self.config.set("artex.base_url", cleaned, save=False)
+        self.config.set("artex.verify_tls", bool(verify_tls), save=False)
+        self.config.set("artex.enabled", True, save=True)
+        self.artex = ArtexClient(base_url=cleaned,
+                                 token=token or self.secrets.get(TOKEN_SECRET, ""),
+                                 verify_tls=bool(verify_tls),
+                                 timeout=float(self.config.get("artex.timeout_s", 15)))
+        self.db.audit(self.operator(), "artex.configured",
+                      {"base_url": cleaned, "verify_tls": bool(verify_tls)})
+        return self.artex
 
     def scope_summary(self) -> tuple[str, str]:
         project = self.project()

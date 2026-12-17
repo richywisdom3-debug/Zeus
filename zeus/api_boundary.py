@@ -94,6 +94,10 @@ DEFAULT_ROLES = {
         "desktop.control", "desktop.system",
         # Names and masks only; no capability exposes a secret value.
         "secrets.catalogue",
+        # Optional ARTEX service. The operator may read the connection state and
+        # mirrored tasks; creating or controlling an ARTEX engagement is
+        # requires_human, so the boundary parks it at the gate first.
+        "artex.status", "artex.read", "artex.tasks",
     }),
     # Anything that calls on behalf of an AI model or automation.
     "agent": Role("agent", {
@@ -107,7 +111,7 @@ DEFAULT_ROLES = {
     # Read-only observer: dashboards, exports, external viewers.
     "observer": Role("observer", {"system.status", "agent.status",
                                   "traffic.evidence", "campaign.read",
-                                  "coverage.graph"}),
+                                  "coverage.graph", "artex.status", "artex.read"}),
 }
 
 
@@ -319,6 +323,9 @@ class ApiServer:
         self._clock = clock
         # Memoised (permission, handler) per (actor, capability, method).
         self._resolved: dict[tuple[str, str, str], tuple] = {}
+        # (capability, method) -> pre-flight argument check. Per server, so two
+        # servers in one process cannot share one.
+        self._validators: dict[tuple[str, str], Callable[[dict[str, Any]], None]] = {}
 
     # ---- registration --------------------------------------------------
     def register(self, permission: Permission) -> None:
@@ -342,6 +349,21 @@ class ApiServer:
     def add_approvals(self, callback: Callable[[str], bool] | None) -> None:
         """Install or replace the human-approval callback after construction."""
         self._approvals = callback
+
+    def set_validator(self, capability: str, method: str,
+                      validator: Callable[[dict[str, Any]], None] | None) -> None:
+        """Install a pre-flight argument check for one capability method.
+
+        The check runs after the role check and before the rate limit and the
+        human gate, and must raise ``InvalidArguments`` (or ``ApiError``) for a
+        malformed request. ``None`` removes it. Capabilities that do not need a
+        check are unaffected.
+        """
+        key = (capability, method)
+        if validator is None:
+            self._validators.pop(key, None)
+        else:
+            self._validators[key] = validator
 
     def _ask_human(self, capability: str, who: str, role_name: str, method: str,
                    arguments: dict) -> Any:
@@ -467,6 +489,27 @@ class ApiServer:
                               detail="role does not hold this capability")
             raise CapabilityDenied(
                 f"{who!r} (role {role_name}) may not call {capability}.{method}")
+        # Arguments are rejected before a human is asked to decide on them: a
+        # malformed request must not consume a reviewer's attention, park a
+        # thread at the gate, or invite approval of a request that cannot run.
+        validator = self._validators.get((capability, method))
+        if validator is not None:
+            try:
+                validator(arguments)
+            except (InvalidArguments, ApiError):
+                self.audit.append(actor=who, role=role_name, capability=capability,
+                                  method=method, arguments=arguments,
+                                  outcome="invalid", detail="arguments rejected")
+                raise
+        try:
+            self._check_rate(who, capability, permission)
+        except RateLimited:
+            # Refuse before a human is asked: a call that cannot run must not
+            # sit in the APPROVALS queue waiting for a decision.
+            self.audit.append(actor=who, role=role_name, capability=capability,
+                              method=method, arguments=arguments,
+                              outcome="limited", detail="rate limit exceeded")
+            raise
         if permission.requires_human:
             approved = self._ask_human(capability, who, role_name, method, arguments)
             if approved is not True:
@@ -478,13 +521,7 @@ class ApiServer:
                     f"{capability}.{method} needs an explicit human approval; "
                     "the request was recorded and not executed")
         try:
-            self._check_rate(who, capability, permission)
             value = handler(**arguments)
-        except RateLimited as exc:
-            self.audit.append(actor=who, role=role_name, capability=capability,
-                              method=method, arguments=arguments, outcome="limited",
-                              detail=str(exc))
-            raise
         except (InvalidArguments, ApiError):
             self.audit.append(actor=who, role=role_name, capability=capability,
                               method=method, arguments=arguments, outcome="invalid",

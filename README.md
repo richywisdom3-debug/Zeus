@@ -19,7 +19,7 @@ Qt Widgets and QPainter; the standalone engine uses Tk.
 > **Verification status (this session — Windows 11, Python 3.14.5, PySide6 6.12.1):**
 > `911 passed, 1 skipped` of 912 pytest tests, exit 0 · feature audit `35/35 passed, 0 failed`
 > (`python -m work.audit_features`) · gated call hot path **median 0.015 ms, p99 0.047 ms** ·
-> 20 workspaces build headless · PQC self-test 13 primitives · audit chain verifies after every
+> 21 workspaces build headless · PQC self-test 13 primitives · audit chain verifies after every
 > decision. Full evidence and limitations are in [`VERIFICATION.md`](VERIFICATION.md).
 
 ## Quick start
@@ -176,7 +176,7 @@ Provide an operator-grade, **local-first** security operations workspace that:
 ZEUS combines two products in one repository:
 
 1. **PySide6 desktop application (`zeus/`, run with `python -m zeus`)** — the full cockpit:
-   20 workspaces (including CONTROL for the gated desktop operator and VALIDATION for campaigns,
+   21 workspaces (including CONTROL for the gated desktop operator and VALIDATION for campaigns,
    traffic evidence and coverage), specialised agents, approval matrix, runtime isolation, VPN
    management, cryptography/PQC lab, DNA evolution lab, reporting and AI assistant. It loads the
    standalone engine by path for scanning, payloads, OPSEC and scope primitives instead of
@@ -229,7 +229,7 @@ ZEUS combines two products in one repository:
 ```
 ┌──────────────────────────────────────────────────────────────────────────┐
 │ PySide6 front end (zeus/main_window.py, zeus/workspaces/*, widgets/*)    │
-│  NavRail → 20 workspaces (chat landing, ops dashboard, control, …)       │
+│  NavRail → 21 workspaces (chat landing, ops dashboard, control, …)       │
 └───────────────────────────────┬──────────────────────────────────────────┘
                     ApiClient   │   (in-process boundary)
 ┌───────────────────────────────▼──────────────────────────────────────────┐
@@ -276,7 +276,7 @@ zeus/                  PySide6 application package (services, widgets, workspace
   security.py          ApprovalEngine, ExecutionScope, decision matrix
   approval_channel.py  parks a gated call until a human decides
   desktop_control.py   Win32 input, windows, processes, capture (gated)
-  workspaces/          20 workspace views (chat, ops, control, validation, evolution, …)
+  workspaces/          21 workspace views (chat, ops, control, validation, evolution, …)
   widgets/             reusable Qt widgets (nav, header, terminal view, panels, …)
 ZEUS_v9.3.py           standalone single-file engine + Tk dashboard (loaded by path)
 zeus-cli               launcher for the standalone engine / Tk UI
@@ -574,10 +574,10 @@ reports. Evidence includes the audit trail, crypto verification reports and benc
 
 ## 19. API and frontend
 
-- **Frontend**: Qt Widgets + QPainter, built in `zeus/`; no web stack. 20 workspaces:
+- **Frontend**: Qt Widgets + QPainter, built in `zeus/`; no web stack. 21 workspaces:
   `chat` (AI ASSISTANT, landing view), `ops` (Dashboard), `analyst`, `payloads`, `evolution`,
   `crypto`, `opsec`, `system`, `assess`, `defense`, `reports`, `tasks`, `intel`, `knowledge`,
-  `graph`, `explorer`, `approvals`, `control`, `validation`.
+  `graph`, `explorer`, `approvals`, `control`, `validation`, `artex` (optional second service).
 - **API**: in-process boundary (`ApiClient` → `ApiServer`), exposed capability groups include
   `system.status`, `engine.scan`, `gating.*`, `agent.specialized`, `agent.invoke`, `vpn.*`,
   `secrets.catalogue/reveal`, `report.build`, `desktop.control`, `desktop.system`,
@@ -737,7 +737,7 @@ The v10 suites added or expanded:
 Other checks:
 
 ```bash
-python3 tools/smoke.py           # 20 workspaces built/refreshed, 0 failures
+python3 tools/smoke.py           # 21 workspaces built/refreshed, 0 failures
 python3 ZEUS_v9.3.py --selftest  # 58/58 passed
 python3 -m zeus.zdeg             # passes with no blocking findings
 python3 -m work.bench_stages     # %-ms percentiles for the hot path
@@ -840,7 +840,7 @@ executed here).
 - Tests: **911 passed, 1 skipped** (912 collected) on Windows 11 / Python 3.14.5 / PySide6 6.12.1.
 - Feature audit: **35/35 passed, 0 failed** against the real boundary, gate and desktop.
 - Hot path: **median 0.015 ms, p99 0.047 ms** for a gated machine-control call (budget 2 ms).
-- Shell smoke: **20 workspaces, 0 failures**. Standalone selftest: **58/58**. ZDEG gate: **PASS**.
+- Shell smoke: **21 workspaces, 0 failures**. Standalone selftest: **58/58**. ZDEG gate: **PASS**.
 - v10 additions: approval-gated machine control (`zeus/desktop_control.py`, CONTROL workspace,
   `ApprovalChannel`), durable gate consumers, traffic evidence proxy, planner campaign loop, dual
   asset/exploration graph with coverage anchors, authenticated network API server, Validation
@@ -965,6 +965,45 @@ page is served from the same validated payload; a cold scan of every asset is no
 - Machine control is Windows-only, and no live Linux isolation, external-tool or real-model-server
   verification was performed in this session. Latest suite and benchmark results are in
   [`VERIFICATION.md`](VERIFICATION.md), Addendum E.
+
+---
+
+### ARTEX — the optional second service
+
+ARTEX is a separate engagement service (Go server, Postgres, its own web UI on `:8787`). ZEUS
+**works fully without it**: nothing is dialled and no page changes until a base URL and token are
+configured. Once connected, the **ARTEX** workspace mirrors ARTEX engagements and findings
+(`source: artex`) and can hand it two kinds of work.
+
+| Step | Where |
+| --- | --- |
+| 1. Set the base URL (`https://artex-host:8787`) | ARTEX workspace → Connection |
+| 2. Paste the ARTEX API token — stored in the encrypted vault, never in `config.json` | ARTEX workspace → Connection |
+| 3. CONNECT, then TEST | the chip reads CONNECTED only after `/api/health` answers |
+
+| Capability | Methods | operator | observer | agent / analyst |
+| --- | --- | --- | --- | --- |
+| `artex.status` | status, ping, login | yes | yes | no |
+| `artex.read` | list, task, findings | yes | yes | no |
+| `artex.tasks` | create, control | **human approval per call** | no | no |
+
+Rules that hold on every call:
+
+- Create and control are gated like any other dangerous capability: the request lands in APPROVALS
+  and only a human decision lets it run. Nothing on the ARTEX page can approve itself, and ARTEX
+  approvals are never mirrored into ZEUS (or the reverse).
+- The target is checked against the project scope *before* any request is sent; an out-of-scope
+  target is refused locally, and the SHA-256 scope hash travels with every create and into the audit
+  chain (`artex.task.created`).
+- Writes are never retried, so one click can never start two engagements.
+- Only `http`/`https` URLs are accepted (no credentials, query or path in the URL), TLS verification
+  is on by default, and the token is never echoed by status, logs or the audit chain.
+- With no ARTEX configured, every `artex.*` call fails with a plain "not connected" message and the
+  rest of ZEUS is untouched.
+
+Not implemented: ARTEX calling *into* ZEUS (the reverse direction). The client was tested against a
+fake ARTEX on loopback, not a live deployment — see [`VERIFICATION.md`](VERIFICATION.md),
+Addendum G.5, for the exact unverified surface.
 
 ---
 

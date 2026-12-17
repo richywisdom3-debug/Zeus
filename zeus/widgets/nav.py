@@ -38,6 +38,9 @@ SECONDARY = [
     ("control", "CONTROL", "system"),
     ("terminal", "TERMINAL", "terminal"),
     ("validation", "VALIDATION", "graph"),
+    # Optional second service. The page opens without ARTEX and states that ZEUS
+    # runs normally until a connection is configured.
+    ("artex", "ARTEX", "globe"),
 ]
 
 GROUPS = [

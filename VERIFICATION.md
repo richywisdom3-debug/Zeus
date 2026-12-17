@@ -780,3 +780,80 @@ The governing specification asks for artefacts this repository did not have. The
 
 These are self-assessments. They make gaps inspectable; they do not convert any PARTIAL or NOT
 TESTED item into a PASS.
+
+## Addendum G — ARTEX bridge (optional second service)
+
+Scope: make ZEUS able to work with an ARTEX deployment when one is configured, and make it
+provably inert when one is not. ARTEX is a separate Go/Postgres service with its own web UI; it was
+**not** run in this pass (nothing was listening on `:8787`, the archives in `Downloads` were not
+extracted), so every ARTEX-dependent path below is exercised against a fake HTTP server on
+loopback, not against a live ARTEX.
+
+### G.1 What was added
+
+| File | Change |
+| --- | --- |
+| `zeus/artex.py` (new) | Optional HTTP client: `login`, `ping`, `tasks`, `task`, `findings`, `create_task`, `control`. Own `_Transport` on `urllib`, bounded body reads (4 MB), read/write timeouts (15 s / 30 s), TLS verification on by default, session token cached with expiry, exactly one re-login on a 401, **no retry on writes**. `normalise_base_url` accepts only `http`/`https` with no credentials, query or path. `scope_payload`/`scope_hash` (SHA-256 of the project scope) travel with every create so both services can prove they acted on the same authorisation. |
+| `zeus/config.py` | `artex` defaults (`enabled: false`, `base_url: ""`, `verify_tls: true`, `timeout_s: 15`); the validator coerces bad values instead of raising at startup, and blanks an invalid URL with an issue recorded. |
+| `zeus/api_boundary.py` | `set_validator(capability, method, fn)`: a per-server pre-flight argument check. The gate order is now **role → validator → rate limit → human approval → handler**. Moving the rate check ahead of the human gate was a defect fix, not a feature: previously a call that was going to be rate-limited still parked in the APPROVALS queue. The audit outcome for that path is unchanged (`limited`), so existing contract tests still pass. |
+| `zeus/api_backend.py` | `artex.status` (status, ping, login), `artex.read` (list, task, findings), `artex.tasks` (create, control; `requires_human`, `dangerous`, 12/60 s). All handlers refuse with a plain `ApiError` when no client is attached. A created engagement writes `artex.task.created` to the audit chain with the scope hash; the outcome is still reported if that write fails (`audit_warning`), never swallowed. |
+| `zeus/api_boundary.py` (roles) | operator gains all three ARTEX capabilities; observer gains `artex.status` and `artex.read`; agent and analyst gain none. |
+| `zeus/context.py` | `self.artex` is `None` unless `artex.enabled` **and** a URL are set — ZEUS starts identically with no ARTEX. `set_artex(base_url, token, verify_tls)` stores the token in the encrypted vault (never `config.json`), disables and deletes it on an empty URL, and audits `artex.configured` / `artex.disabled`. |
+| `zeus/workspaces/artex.py` (new) | The ARTEX page: connection panel (status chip, URL, password-masked token, CONNECT / DISCONNECT / TEST), mirrored engagements with pause/resume/stop, a create row, and a bridge log. Without a service it shows "No ARTEX connection" and a disabled CREATE. Polls every 10 s when connected, every 60 s when not. |
+| `zeus/workspaces/__init__.py`, `zeus/widgets/nav.py` | Registered as the 21st workspace, in the secondary navigation. |
+| `tools/smoke.py` | `main()` returned from inside `try/finally`, so the exit code was the `rmtree` result, not the smoke result — a green run reported `1`. Now the code is captured and returned after cleanup. |
+
+### G.2 The invariants this integration keeps
+
+1. **Absence is not an error.** No client → `artex.*` reads raise a plain "not connected" error; the
+   workspace shows an empty state; startup time and the other 20 workspaces are unchanged.
+2. **Every write is human-gated.** Create and control require a recorded approval; nothing on the
+   ARTEX page can approve itself, and no approval is mirrored or auto-granted in either direction.
+3. **Malformed requests never reach the gate.** The validator runs before the human is asked, so a
+   reviewer is never shown a request that cannot run, and the rate limiter no longer parks doomed
+   calls in the queue.
+4. **Writes are never retried.** A failed create or control is reported as a failure; the client
+   cannot accidentally start two engagements.
+5. **Scope travels with the request.** The out-of-scope target is refused locally, before any HTTP
+   call, and the scope hash is both sent and audited.
+6. **The token is never echoed.** It lives in the vault, `status()` reports only `token_present`, and
+   the test asserts no file under the data directory contains it in clear.
+
+### G.3 Commands actually run in this pass
+
+```
+QT_QPA_PLATFORM=offscreen python -m pytest tests/test_artex.py -p no:cacheprovider -o addopts='' -q
+QT_QPA_PLATFORM=offscreen python -m pytest -p no:cacheprovider -o addopts='' -q
+QT_QPA_PLATFORM=offscreen python tools/smoke.py
+python ZEUS_v9.3.py --selftest
+python -m zeus.zdeg
+git diff --check
+```
+
+Results: `tests/test_artex.py` **43 passed**; full suite **1013 passed, 2 skipped**; smoke
+**21 workspaces, 0 failures, exit 0**; self-test **58/58**; ZDEG **PASS**, 0 blocking, 149 advisory,
+digest `756d08fe…5b3c52`; `git diff --check` clean.
+
+### G.4 Defects found and fixed while writing the tests
+
+| ID | Severity | Defect | Disposition |
+| --- | --- | --- | --- |
+| D-07 | HIGH | The rate limiter ran *after* the human gate, so a rate-limited call still blocked in the APPROVALS queue (and the approval was spent on a request that could not run). | Fixed: role → validator → rate limit → approval → handler. Regression test `test_rate_limited_call_is_refused_before_a_human_is_asked` and the existing boundary contract test both pass. |
+| D-08 | MEDIUM | `_task_id` truncated a 200-character id to 128 characters and then accepted it, so an over-long id could be silently turned into a different, valid-looking id. | Fixed: length is checked before any truncation (`ArtexResponseError`). Covered by `test_task_id_validation_rejects_path_tricks`. |
+| D-09 | MEDIUM | Offline validation errors were masked: `task()`/`control()` validated the task id before checking configuration, so an unconfigured client reported "invalid task id" instead of "not configured". | Fixed: configuration is checked first. |
+| D-10 | LOW | A failed login left `last_error` empty, so the status panel said nothing after a bad token. | Fixed: every auth failure records `last_error`. |
+| D-11 | LOW | `tools/smoke.py` exited 1 on a fully green run (see G.1). | Fixed: exit code now reflects the smoke result. |
+| D-12 | LOW | Two `except …: pass` blocks in the new code hid failures (the local audit write, the token delete). | Fixed: the audit result is reported as `audit_warning`, the token-delete failure as `artex_error`. ZDEG advisories 151 → 149. |
+
+### G.5 What is NOT verified
+
+- **A live ARTEX deployment.** The client was written against the documented HTTP surface
+  (`/api/health`, `/api/login`, `/api/tasks`, `/api/tasks/{id}`, `/api/tasks/{id}/{action}`,
+  `/api/findings`) and tested against a fake server. The real ARTEX routes, token format,
+  CSRF requirements and payload field names are **UNVERIFIED**; the first real connection may need the
+  four route paths adjusted in `zeus/artex.py`.
+- **mTLS, proxied or self-signed deployments** — `verify_tls` exists, but `verify_tls: false` was not
+  exercised against a real certificate chain.
+- **The ARTEX page in a live GUI** — constructed and refreshed offscreen only.
+- **ARTEX → ZEUS calls.** This pass makes ZEUS a client of ARTEX. The reverse direction (ARTEX calling
+  ZEUS's MCP/HTTP tools, which still meet ZEUS's own gate) is not implemented.
