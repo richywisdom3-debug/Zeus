@@ -3,7 +3,7 @@
 The page is useful without ARTEX and says so plainly: until a URL and token are
 stored, it shows an empty state with the exact steps to connect. Once connected
 it mirrors ARTEX tasks and findings (labelled ``source: artex``) and offers the
-two write actions â€” create an engagement, pause/resume/stop one â€” each of which
+two write actions — create an engagement, pause/resume/stop one — each of which
 goes through the human-gated ``artex.tasks`` capability. Nothing on this page
 can approve itself, and a failed call is reported as a failure, never as a
 successful engagement.
@@ -42,7 +42,7 @@ class ArtexWorkspace(Workspace):
         root.setSpacing(SPACE["sm"])
 
         self.connection_panel = Panel("Connection", self.theme,
-                                      caption="optional Â· zeus runs without artEx")
+                                      caption="optional · zeus runs without artEx")
         self.connection_chip = Chip("NOT CONNECTED", self.theme, tone="warn")
         self.connection_panel.add_action(self.connection_chip)
         form = QFormLayout()
@@ -264,9 +264,9 @@ class ArtexWorkspace(Workspace):
             layout.setContentsMargins(0, 0, 0, 0)
             layout.setSpacing(SPACE["xs"])
             label = MicroLabel(
-                f"{html.escape(str(task.get('status') or 'unknown')):12} Â· "
-                f"{html.escape(str(task.get('target') or 'â€”'))} Â· "
-                f"{html.escape(str(task.get('id') or 'â€”'))}")
+                f"{html.escape(str(task.get('status') or 'unknown')):12} · "
+                f"{html.escape(str(task.get('target') or '—'))} · "
+                f"{html.escape(str(task.get('id') or '—'))}")
             layout.addWidget(label, 1)
             picker = QComboBox()
             for action in ACTIONS:

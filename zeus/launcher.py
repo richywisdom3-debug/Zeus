@@ -5,15 +5,53 @@ binaries and argv. Nothing the operator types is ever interpreted as a command,
 an argument or a path - an unknown name is refused, not guessed. Launching is
 audited like any other action, and no host/scope/approval applies because
 starting a local program reaches no network target.
+
+Two ways in, both exact:
+
+* the **curated table** (``APPS``) - short names with a fixed argv;
+* the **index** - programs that are actually installed, found by scanning the
+  Start Menu, ``PATH``, ``App Paths`` and the registry's uninstall entries. A
+  program is taken from the index only when the operator's words match it
+  unambiguously (one program, or the same program installed several ways), so
+  "open notepad" opens Notepad and "open edge" never opens something else.
+
+No program is started through a shell, and a program is never resolved from a
+partial match: ``open fi`` matches nothing until it matches one thing.
 """
 from __future__ import annotations
 
 import os
+import re
 import shutil
 import subprocess
 import sys
+import time
 from datetime import datetime, timezone
+from pathlib import Path
 from typing import Any, Iterable
+
+IS_WINDOWS = sys.platform.startswith("win")
+
+#: Extensions that are a program rather than a document or a shortcut to one.
+LAUNCHABLE_SUFFIXES = {".exe", ".com", ".bat", ".cmd", ".lnk", ".appref-ms"}
+
+#: Targets that would open a shell or a URL handler rather than a program.
+NEVER_LAUNCH = {
+    "cmd.exe", "powershell.exe", "pwsh.exe", "wscript.exe", "cscript.exe",
+    "mshta.exe", "rundll32.exe", "regsvr32.exe", "conhost.exe", "bash.exe",
+    "sh.exe", "wt.exe", "conemu64.exe",
+}
+
+#: Registry keys whose Name value is safe to put in front of the operator.
+SAFE_NAME_VALUES = ("DisplayName",)
+
+_UNINSTALL_KEYS = (
+    r"software\microsoft\windows\currentversion\uninstall",
+    r"software\wow6432node\microsoft\windows\currentversion\uninstall",
+)
+
+#: Registry hives an uninstall entry may live in, current user first.
+_HIVES = ("HKEY_CURRENT_USER", "HKEY_LOCAL_MACHINE")
 
 
 class LauncherError(RuntimeError):
@@ -50,7 +88,7 @@ APPS: dict[str, dict[str, Any]] = {
     "terminal": {
         "label": "Terminal",
         "candidates": ["x-terminal-emulator", "gnome-terminal", "konsole", "xterm",
-                       "wt", "cmd"],
+                       "wt", "powershell"],
         "args": [],
     },
     "files": {
@@ -63,9 +101,20 @@ APPS: dict[str, dict[str, Any]] = {
         "candidates": ["gedit", "kate", "mousepad", "notepad"],
         "args": [],
     },
+    "notepad": {
+        "label": "Notepad",
+        "candidates": [_win("Windows NT", "Accessories", "notepad.exe"), "notepad"],
+        "args": [],
+    },
     "calculator": {
         "label": "Calculator",
-        "candidates": ["gnome-calculator", "kcalc", "calc"],
+        "candidates": ["gnome-calculator", "kcalc", "calc", "calc.exe"],
+        "args": [],
+    },
+    "paint": {
+        "label": "Paint",
+        "candidates": [_win("Windows NT", "Accessories", "mspaint.exe"),
+                       "mspaint"],
         "args": [],
     },
     "screenshot": {
@@ -76,10 +125,239 @@ APPS: dict[str, dict[str, Any]] = {
     },
 }
 
+# Extra words a person uses for a curated entry. Only these aliases are
+# accepted, so an unknown word never reaches a program by accident.
+ALIASES: dict[str, str] = {
+    "chrome": "browser", "firefox": "browser", "edge": "browser", "msedge":
+    "browser", "brave": "browser",
+    "files": "files", "explorer": "files",
+    "notepad": "notepad", "textpad": "notepad",
+    "cmd": "terminal", "powershell": "terminal", "terminal": "terminal",
+    "shell": "terminal", "wt": "terminal",
+    "calc": "calculator", "mspaint": "paint", "paint": "paint",
+}
+
+_PROGRAM_DIRS = (
+    "APPDATA/Microsoft/Windows/Start Menu/Programs",
+    "PROGRAMDATA/Microsoft/Windows/Start Menu/Programs",
+    "LOCALAPPDATA/Microsoft/WindowsApps",
+    "PROGRAMFILES",
+    "PROGRAMFILES(X86)",
+)
+
+_INDEX: dict[str, dict[str, Any]] | None = None
+_INDEX_AT = 0.0
+_INDEX_TTL = 300.0
+
+#: Lower is better. A registry entry names a real executable; a Start Menu entry
+#: may be a folder of shortcuts with the same name.
+_SOURCE_RANK = {"registry": 0, "path": 1, "start menu": 2}
+
+
+def _program_dirs() -> list[Path]:
+    found = []
+    for raw in _PROGRAM_DIRS:
+        if "/" in raw:
+            root = os.environ.get(raw.split("/")[0]) or ""
+            if not root:
+                continue
+            path = Path(root, *raw.split("/")[1:])
+        else:
+            value = os.environ.get(raw) or ""
+            path = Path(value) if value else None
+        if path is not None and path.is_dir():
+            found.append(path)
+    return found
+
+
+def _clean_name(stem: str) -> str:
+    text = re.sub(r"^\d+\s*[-_.]\s*", "", stem)          # "1 - Program"
+    text = re.sub(r"\.(exe|com|bat|cmd|lnk|appref-ms)$", "", text, flags=re.I)
+    text = re.sub(r"\s*\(.*?\)\s*", " ", text)             # "Chrome (32-bit)"
+    return re.sub(r"\s+", " ", text).strip()
+
+
+def _walk_programs(limit: int = 4000) -> list[Path]:
+    seen: list[Path] = []
+    for folder in _program_dirs():
+        for root, dirs, files in os.walk(folder):
+            dirs[:] = [d for d in dirs if not d.startswith(".")]
+            for name in files:
+                if Path(name).suffix.lower() in LAUNCHABLE_SUFFIXES:
+                    seen.append(Path(root, name))
+            if len(seen) >= limit:
+                return seen
+    return seen
+
+
+def _registry_programs() -> list[dict[str, Any]]:
+    """Programs named in the uninstall registry, with their display icon path."""
+    if not IS_WINDOWS:
+        return []
+    try:
+        import winreg
+    except Exception:            # pragma: no cover - non-Windows
+        return []
+    rows: list[dict[str, Any]] = []
+    for hive_name in _HIVES:
+        hive = getattr(winreg, hive_name, None)
+        if hive is None:
+            continue
+        for key_path in _UNINSTALL_KEYS:
+            try:
+                key = winreg.OpenKey(hive, key_path)
+            except OSError:
+                continue
+            with key:
+                index = 0
+                while True:
+                    try:
+                        sub = winreg.EnumKey(key, index)
+                    except OSError:
+                        break
+                    index += 1
+                    try:
+                        with winreg.OpenKey(key, sub) as entry:
+                            def read(name):
+                                try:
+                                    return str(winreg.QueryValueEx(entry, name)[0])
+                                except OSError:
+                                    return ""
+                            display = read("DisplayName")
+                            icon = read("DisplayIcon")
+                            exe = read("InstallLocation")
+                            path = _exe_from_icon(icon)
+                            candidate = path or _exe_in_install(exe)
+                            if not candidate:
+                                continue
+                            rows.append({
+                                "name": _clean_name(display or Path(candidate).stem),
+                                "path": candidate, "source": "registry"})
+                    except OSError:
+                        continue
+    return rows
+
+
+def _exe_from_icon(icon: str) -> str:
+    text = (icon or "").strip().strip('"')
+    if not text:
+        return ""
+    if "," in text:
+        text = text.split(",", 1)[0].strip().strip('"')
+    return text if Path(text).suffix.lower() == ".exe" and os.path.exists(text) else ""
+
+
+def _exe_in_install(folder: str) -> str:
+    folder = (folder or "").strip().strip('"')
+    if not folder or not os.path.isdir(folder):
+        return ""
+    try:
+        names = sorted(os.listdir(folder))
+    except OSError:
+        return ""
+    for name in names:
+        if Path(name).suffix.lower() == ".exe":
+            return os.path.join(folder, name)
+    return ""
+
+
+def _norm(text: str) -> str:
+    return re.sub(r"[^a-z0-9]+", " ", str(text or "").lower()).strip()
+
+
+def programme_index(refresh: bool = False) -> list[dict[str, Any]]:
+    """Every program this machine can start, with the exact words that select it.
+
+    Cached for five minutes: a scan of the Start Menu and the registry is not
+    something to repeat for every keystroke, and a stale entry simply fails to
+    resolve on the next call.
+    """
+    global _INDEX, _INDEX_AT
+    now = time.monotonic()
+    if _INDEX is not None and not refresh and now - _INDEX_AT < _INDEX_TTL:
+        return list(_INDEX.values())
+    index: dict[str, dict[str, Any]] = {}
+
+    def add(name: str, path: str, source: str) -> None:
+        key = _norm(name)
+        if not key or not path:
+            return
+        if Path(path).name.lower() in NEVER_LAUNCH:
+            return
+        if not path.lower().endswith(tuple(LAUNCHABLE_SUFFIXES)):
+            return
+        row = index.get(key)
+        if row is None:
+            index[key] = {"name": name, "path": path, "source": source,
+                          "count": 1}
+        else:
+            row["count"] += 1
+            # A single program installed one way is clearer than a folder entry
+            # with the same name, and these sources list real executables first.
+            if _SOURCE_RANK.get(source, 9) < _SOURCE_RANK.get(row["source"], 9):
+                row.update(path=path, source=source)
+
+    for program in _walk_programs():
+        add(_clean_name(program.stem), str(program), "start menu")
+    # ``PATH`` is one level deep by design: walking every directory of a deep
+    # PATH takes seconds, and the Start Menu and registry already cover the
+    # programs a person launches by name.
+    for directory in (os.environ.get("PATH") or "").split(os.pathsep):
+        if not directory:
+            continue
+        try:
+            entries = os.listdir(directory)
+        except OSError:
+            continue
+        for name in entries:
+            if Path(name).suffix.lower() in (".exe", ".com", ".bat", ".cmd"):
+                add(_clean_name(Path(name).stem), os.path.join(directory, name), "path")
+    for row in _registry_programs():
+        add(row["name"], row["path"], row["source"])
+    _INDEX, _INDEX_AT = index, now
+    return list(index.values())
+
+
+def _exact_matches(words: str) -> list[dict[str, Any]]:
+    """Index entries whose name is exactly ``words`` (or ends a word run)."""
+    wanted = _norm(words)
+    if not wanted:
+        return []
+    hits = []
+    for row in programme_index():
+        name = _norm(row["name"])
+        if name == wanted:
+            hits.append((0, row))
+        elif name.startswith(wanted + " ") and len(name.split()) <= len(wanted.split()) + 2:
+            hits.append((1, row))
+    best = min((rank for rank, _ in hits), default=None)
+    return [row for rank, row in hits if rank == best] if best is not None else []
+
+
+def search(text: str) -> list[dict[str, Any]]:
+    """Programs whose name contains ``text``, best match first (for the UI)."""
+    wanted = _norm(text)
+    if not wanted:
+        return []
+    scored = []
+    for row in programme_index():
+        name = _norm(row["name"])
+        if name == wanted:
+            scored.append((0, row))
+        elif name.startswith(wanted):
+            scored.append((1, row))
+        elif wanted in name:
+            scored.append((2, row))
+    scored.sort(key=lambda pair: (pair[0], len(pair[1]["name"])))
+    return [dict(row, rank=rank) for rank, row in scored[:20]]
+
 
 def resolve(name: str) -> str:
     """Absolute path of the first installed candidate, or ``""``."""
-    entry = APPS.get(str(name or "").strip().lower())
+    text = str(name or "").strip()
+    key = text.lower()
+    key = ALIASES.get(key, key)
+    entry = APPS.get(key)
     if entry is None:
         raise LauncherError(f"unknown application {name!r}; known: {', '.join(sorted(APPS))}")
     for candidate in entry["candidates"]:
@@ -118,6 +396,10 @@ def _spawn(argv: list[str]) -> int:
     return subprocess.Popen(argv, **kwargs).pid
 
 
+def _looks_like_program(name: str) -> bool:
+    return Path(str(name)).suffix.lower() in LAUNCHABLE_SUFFIXES
+
+
 class Launcher:
     """Launch allowlisted apps, audited against the engagement database."""
 
@@ -136,18 +418,55 @@ class Launcher:
     def list(self) -> list[dict[str, Any]]:
         return catalogue()
 
+    def find(self, words: str) -> dict[str, Any]:
+        """Decide exactly which program ``words`` means, or refuse.
+
+        Order: curated alias, curated name, exact index name. Anything else -
+        two different programs, or a trailing instruction such as
+        ``open vlc; rm -rf /`` - is refused with the candidates listed, so ZEUS
+        never picks one on the operator's behalf.
+        """
+        text = str(words or "").strip()
+        if not text:
+            raise LauncherError("no program named")
+        key = text.lower()
+        alias = ALIASES.get(key, key)
+        if alias in APPS:
+            path = resolve(alias)
+            if not path:
+                raise LauncherError(
+                    f"{APPS[alias]['label']} is not installed on this machine "
+                    f"(looked for {', '.join(APPS[alias]['candidates'])})")
+            return {"app": alias, "label": APPS[alias]["label"], "source": "allowlist",
+                    "argv": [path, *APPS[alias]["args"]], "path": path}
+        hits = _exact_matches(text)
+        if len(hits) == 1:
+            row = hits[0]
+            return {"app": _norm(row["name"]).replace(" ", "-") or Path(row["path"]).stem,
+                    "label": row["name"], "source": row["source"],
+                    "argv": [row["path"]], "path": row["path"]}
+        if len(hits) > 1:
+            names = ", ".join(sorted({row["name"] for row in hits})[:6])
+            raise LauncherError(
+                f"{text!r} matches {len(hits)} programs ({names}); say which one")
+        if _looks_like_program(text):
+            raise LauncherError(f"{text!r} is not a program ZEUS will start")
+        raise LauncherError(
+            f"no installed program named {text!r} (known: "
+            f"{', '.join(sorted(APPS))})")
+
     def open(self, app: str) -> dict[str, Any]:
-        name = str(app or "").strip().lower()
-        path = resolve(name)          # raises for an unknown name
-        if not path:
-            raise LauncherError(f"{name} is not installed on this machine")
-        argv: Iterable[str] = [path, *APPS[name]["args"]]
+        target = self.find(app)
+        argv: Iterable[str] = list(target["argv"])
         try:
             pid = _spawn(list(argv))
         except OSError as exc:
-            self._audit("desktop.launch", {"app": name, "ok": False, "error": str(exc)})
-            raise LauncherError(f"could not start {name}: {exc}") from None
+            self._audit("desktop.launch", {"app": target["app"], "ok": False,
+                                           "error": str(exc)})
+            raise LauncherError(f"could not start {target['app']}: {exc}") from None
         self._audit("desktop.launch",
-                    {"app": name, "argv": list(argv), "pid": pid, "ok": True,
+                    {"app": target["app"], "argv": list(argv), "pid": pid, "ok": True,
+                     "source": target["source"],
                      "at": datetime.now(timezone.utc).isoformat(timespec="seconds")})
-        return {"app": name, "label": APPS[name]["label"], "argv": list(argv), "pid": pid}
+        return {"app": target["app"], "label": target["label"],
+                "argv": list(argv), "pid": pid}

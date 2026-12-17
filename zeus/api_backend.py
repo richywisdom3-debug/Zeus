@@ -39,11 +39,12 @@ from .api_boundary import (
     is_agent,
 )
 
-__all__ = ["build_backend", "PERMISSIONS", "validate_artex_task"]
+__all__ = ["build_backend", "PERMISSIONS", "validate_artex_task",
+           "validate_desktop_target", "TARGETED_CONTROL"]
 
-#: Argument shapes of the two gated ARTEX methods. A call is accepted only when
-#: its keys fit exactly one of them, so the gate never has to guess which action
-#: a reviewer is approving.
+# Argument shapes of the two gated ARTEX methods. A call is accepted only when
+# its keys fit exactly one of them, so the gate never has to guess which action
+# a reviewer is approving.
 _ARTEX_TASK_ARGS = {
     "create": {"target", "goal", "budget_seconds", "llm"},
     "control": {"task_id", "action"},
@@ -79,6 +80,38 @@ def validate_artex_task(arguments: dict[str, Any]) -> None:
         raise InvalidArguments("task_id must be a non-empty string under 129 characters")
     if arguments["action"] not in ("pause", "resume", "stop"):
         raise InvalidArguments("action must be pause, resume or stop")
+
+
+#: ``desktop.control`` methods that send input and therefore must name a window.
+TARGETED_CONTROL = (
+    "text", "key", "hotkey", "mouse_move", "mouse_click", "mouse_drag",
+    "mouse_scroll", "focus",
+)
+
+
+def validate_desktop_target(arguments: dict[str, Any]) -> None:
+    """Pre-flight check for a keyboard or pointer action.
+
+    Runs after the role check and before the rate limit and the human gate, so a
+    review is only ever asked for an action that names the window it will act
+    on, and the text a person types can never be aimed at "whatever is focused".
+    """
+    title = arguments.get("title", "")
+    if not isinstance(title, str) or len(title) > 256:
+        raise InvalidArguments("title must be a string of at most 256 characters")
+    pid = arguments.get("pid", 0)
+    if isinstance(pid, bool) or not isinstance(pid, int) or pid < 0:
+        raise InvalidArguments("pid must be a positive integer")
+    if not title.strip() and not pid:
+        raise InvalidArguments(
+            "a target window is required: pass title (part of the window title) "
+            "or pid, so ZEUS focuses and verifies it before sending input")
+    if "value" in arguments:
+        value = arguments["value"]
+        if not isinstance(value, str):
+            raise InvalidArguments("value must be text")
+        if len(value) > 20000:
+            raise InvalidArguments("text is limited to 20000 characters per action")
 
 
 PERMISSIONS = (
@@ -123,15 +156,18 @@ PERMISSIONS = (
                ("run",), requires_human=True, dangerous=True, rate_limit=(30, 60.0)),
     # Human-equivalent machine control. Every action is a separate method and
     # every one is gated: the boundary raises ApprovalRequired until a human
-    # approves that exact call with those exact arguments.
-    Permission("desktop.control", "Mouse, keyboard, window and screen control",
-               ("status", "mouse_move", "mouse_click", "mouse_drag", "mouse_scroll",
-                "mouse_position", "text", "key", "hotkey", "windows", "window_focus",
-                "window_minimize", "window_maximize", "window_move", "window_close",
-                "screenshot"), requires_human=True, dangerous=True,
-               rate_limit=(600, 60.0)),
-    Permission("desktop.system", "Process list, termination and program launch",
-               ("processes", "kill", "open_app", "status"),
+    # approves that exact call with those exact arguments. Keyboard and pointer
+    # actions also name their window, which the handler focuses and verifies.
+    Permission("desktop.control", "Mouse, keyboard, window and screen control "
+               "(targeted, verified window)",
+               ("status", "foreground", "focus", "mouse_move", "mouse_click",
+                "mouse_drag", "mouse_scroll", "mouse_position", "text", "key",
+                "hotkey", "windows", "window_focus", "window_minimize",
+                "window_maximize", "window_move", "window_close", "screenshot"),
+               requires_human=True, dangerous=True, rate_limit=(600, 60.0)),
+    Permission("desktop.system", "Process list, termination, program launch and "
+               "the installed-program index",
+               ("processes", "kill", "open_app", "status", "find_apps"),
                requires_human=True, dangerous=True, rate_limit=(60, 60.0)),
     # Optional second service (ARTEX). Reads need a connected service; creating
     # or controlling an engagement is gated because it starts work on a target
@@ -253,6 +289,8 @@ def build_backend(ctx: Any, *,
         server.register(permission)
     for method in ("create", "control"):
         server.set_validator("artex.tasks", method, validate_artex_task)
+    for method in TARGETED_CONTROL:
+        server.set_validator("desktop.control", method, validate_desktop_target)
 
     # ---- system -------------------------------------------------------
     @server.expose("system.status", "sample")
@@ -623,16 +661,53 @@ def build_backend(ctx: Any, *,
         return DesktopControl(getattr(ctx, "db", None), getattr(ctx, "config", None),
                               getattr(ctx, "project_id", "")), DesktopControlError
 
+    def _window_target(title: str, pid: int = 0):
+        """The window an action must act on, or ``InvalidArguments``.
+
+        Every keyboard and pointer action names its window; the handler then
+        focuses it and reads the title back before sending anything. A call
+        without a target is refused here, before the approval gate, so a
+        reviewer is never asked to approve input aimed at "whatever is focused".
+        """
+        from .desktop_control import Target
+        target = Target.parse(title)
+        if pid:
+            target = Target(target.title, int(pid))
+        if not target:
+            raise InvalidArguments(
+                "a target window is required (title, or title and pid); ZEUS will "
+                "focus it and verify it before typing, clicking or keying")
+        return target
+
     @server.expose("desktop.control", "status")
     def desktop_status() -> dict:
         control, _error = _desktop()
         return control.status()
 
-    @server.expose("desktop.control", "mouse_move")
-    def desktop_mouse_move(x: int, y: int, duration: float = 0.0) -> dict:
+    @server.expose("desktop.control", "foreground")
+    def desktop_foreground() -> dict:
         control, error = _desktop()
         try:
-            return control.mouse_move(int(x), int(y), duration=float(duration))
+            return control.foreground()
+        except error as exc:
+            raise InvalidArguments(str(exc)) from None
+
+    @server.expose("desktop.control", "focus")
+    def desktop_focus(title: str, pid: int = 0) -> dict:
+        control, error = _desktop()
+        try:
+            return control.focus(_window_target(title, pid))
+        except error as exc:
+            raise InvalidArguments(str(exc)) from None
+
+    @server.expose("desktop.control", "mouse_move")
+    def desktop_mouse_move(x: int, y: int, duration: float = 0.0,
+                           title: str = "", pid: int = 0) -> dict:
+        control, error = _desktop()
+        target = _window_target(title, pid)
+        try:
+            return control.mouse_move(int(x), int(y), duration=float(duration),
+                                      target=target)
         except error as exc:
             raise InvalidArguments(str(exc)) from None
 
@@ -646,50 +721,60 @@ def build_backend(ctx: Any, *,
 
     @server.expose("desktop.control", "mouse_click")
     def desktop_mouse_click(x: int | None = None, y: int | None = None,
-                            button: str = "left", clicks: int = 1) -> dict:
+                            button: str = "left", clicks: int = 1,
+                            title: str = "", pid: int = 0) -> dict:
         control, error = _desktop()
+        target = _window_target(title, pid)
         try:
-            return control.mouse_click(x, y, button=button, clicks=int(clicks))
+            return control.mouse_click(x, y, button=button, clicks=int(clicks),
+                                       target=target)
         except error as exc:
             raise InvalidArguments(str(exc)) from None
 
     @server.expose("desktop.control", "mouse_drag")
-    def desktop_mouse_drag(x1: int, y1: int, x2: int, y2: int) -> dict:
+    def desktop_mouse_drag(x1: int, y1: int, x2: int, y2: int,
+                           title: str = "", pid: int = 0) -> dict:
         control, error = _desktop()
+        target = _window_target(title, pid)
         try:
-            return control.mouse_drag(int(x1), int(y1), int(x2), int(y2))
+            return control.mouse_drag(int(x1), int(y1), int(x2), int(y2),
+                                      target=target)
         except error as exc:
             raise InvalidArguments(str(exc)) from None
 
     @server.expose("desktop.control", "mouse_scroll")
-    def desktop_mouse_scroll(amount: int) -> dict:
+    def desktop_mouse_scroll(amount: int, title: str = "", pid: int = 0) -> dict:
         control, error = _desktop()
+        target = _window_target(title, pid)
         try:
-            return control.mouse_scroll(int(amount))
+            return control.mouse_scroll(int(amount), target=target)
         except error as exc:
             raise InvalidArguments(str(exc)) from None
 
     @server.expose("desktop.control", "text")
-    def desktop_text(value: str) -> dict:
+    def desktop_text(value: str, title: str = "", pid: int = 0) -> dict:
         control, error = _desktop()
+        target = _window_target(title, pid)
         try:
-            return control.text(str(value))
+            return control.text(str(value), target=target)
         except error as exc:
             raise InvalidArguments(str(exc)) from None
 
     @server.expose("desktop.control", "key")
-    def desktop_key(name: str) -> dict:
+    def desktop_key(name: str, title: str = "", pid: int = 0) -> dict:
         control, error = _desktop()
+        target = _window_target(title, pid)
         try:
-            return control.key(str(name))
+            return control.key(str(name), target=target)
         except error as exc:
             raise InvalidArguments(str(exc)) from None
 
     @server.expose("desktop.control", "hotkey")
-    def desktop_hotkey(keys: list[str]) -> dict:
+    def desktop_hotkey(keys: list[str], title: str = "", pid: int = 0) -> dict:
         control, error = _desktop()
+        target = _window_target(title, pid)
         try:
-            return control.hotkey(*[str(key) for key in (keys or [])])
+            return control.hotkey(*[str(key) for key in (keys or [])], target=target)
         except error as exc:
             raise InvalidArguments(str(exc)) from None
 
@@ -702,10 +787,10 @@ def build_backend(ctx: Any, *,
             raise InvalidArguments(str(exc)) from None
 
     @server.expose("desktop.control", "window_focus")
-    def desktop_window_focus(title: str) -> dict:
+    def desktop_window_focus(title: str, pid: int = 0) -> dict:
         control, error = _desktop()
         try:
-            return control.window_focus(str(title))
+            return control.window_focus(_window_target(title, pid).title, pid=int(pid))
         except error as exc:
             raise InvalidArguments(str(exc)) from None
 
@@ -778,6 +863,17 @@ def build_backend(ctx: Any, *,
             return control.app_open(str(app))
         except error as exc:
             raise InvalidArguments(str(exc)) from None
+
+    @server.expose("desktop.system", "find_apps")
+    def desktop_find_apps(query: str = "", refresh: bool = False) -> list[dict]:
+        from . import launcher
+        try:
+            if query:
+                return launcher.search(str(query))
+            return launcher.programme_index(refresh=bool(refresh))
+        except Exception as exc:  # noqa: BLE001 - reported to the caller
+            raise ApiError(f"the program index could not be read: "
+                           f"{type(exc).__name__}: {exc}") from None
 
     # ---- optional ARTEX service ---------------------------------------
     def _artex_or_error():

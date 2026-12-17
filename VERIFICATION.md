@@ -857,3 +857,61 @@ digest `756d08fe…5b3c52`; `git diff --check` clean.
 - **The ARTEX page in a live GUI** — constructed and refreshed offscreen only.
 - **ARTEX → ZEUS calls.** This pass makes ZEUS a client of ARTEX. The reverse direction (ARTEX calling
   ZEUS's MCP/HTTP tools, which still meet ZEUS's own gate) is not implemented.
+
+## Addendum H — control accuracy: typing and launching hit the intended target (this session)
+
+Scope: the operator's requirement "I don't want my AI missing the intended target". Before this change
+`desktop.control` typed into *whatever window happened to be focused*, which is precisely how input
+lands in the wrong window. Now every keyboard and pointer action names a target, ZEUS focuses it,
+reads the title back from the OS, and only then sends input.
+
+### H.1 What changed
+
+| File | Change |
+| --- | --- |
+| `zeus/desktop_control.py` | New `Target` (`title`, optional `pid`/`handle`; parses a dict, `"title"` or `"title\|pid"`). `resolve()` finds the window afresh on every call; `focus()` restores it, polls `GetForegroundWindow` for 1.5 s and fails unless the target really came forward. `_prepare()` refuses before any input when the target is missing, ambiguous or uncooperative, and audits `*.refused`. `text`/`key`/`hotkey`/`mouse_move`/`mouse_click`/`mouse_scroll`/`mouse_drag` all take `target=`. `window_focus(title, pid)` and `foreground()` added; `app_open` now reports the window it started. |
+| `zeus/desktop_control.py` (typing) | `CONTROL_VK` (91 keys) and `MODIFIER_VK` for named keys and hotkeys. Capitals are sent as an explicit `Shift` + `VK`, so `"Hello"` is `Shift+H` then `e l l o`; everything else (punctuation, symbols, non-Latin text) is injected as `KEYEVENTF_UNICODE`, which no layout or dead key can reinterpret. Every pressed Shift is released. A Shift/Ctrl/Alt physically held by the operator refuses the action rather than inverting the case. |
+| `zeus/launcher.py` | Rewritten: curated `APPS` table with aliases, plus an installed-program index built from the Start Menu, `PATH` (one level deep) and the HKLM/HKCU uninstall keys. Exact-name matching only; an ambiguous or unknown name is refused; shells (`cmd.exe`, `powershell.exe`, …) are never launchable; nothing is run through a shell. |
+| `zeus/api_backend.py` | `TARGETED_CONTROL` and `validate_desktop_target`, installed as a server validator, so a target-less `text`/`click`/`key` is refused **before** a human is asked to approve it. Handlers accept `title`/`pid`; new `desktop.control` methods `foreground` and `focus`, and `desktop.system` method `find_apps`. |
+| `zeus/workspaces/control.py` | A target row (title, pid, window picker, LIST WINDOWS, READ FOREGROUND) applied to every pointer button, SEND KEY / SEND HOTKEY and a TYPE-into-target button; the system tab has an editable launcher with a filter and RESCAN PROGRAMS. |
+| `zeus/workspaces/assistant.py` | "open notepad and type X" and "type X into WINDOW" are parsed and routed through `desktop.control` with an explicit target. Text is kept verbatim, including quotes. |
+
+### H.2 Defects found and fixed while writing the tests
+
+| ID | Severity | Defect | Disposition |
+| --- | --- | --- | --- |
+| D-13 | CRITICAL | `resolve()` called `Target.matched_by` with the arguments reversed, so no window was ever found by title; every targeted action would have failed closed (safe, but the feature was unusable). | Fixed: a private `_titled()` compares the target's title against the window's, case-insensitively. Covered by `test_the_named_window_is_focused_before_typing`. |
+| D-14 | CRITICAL | `_physically_shifted` returned `True` for *every* letter, so lowercase letters were sent as Shift+key and were subject to the operator's cap state and the layout. | Fixed: only capitals and layout-sensitive punctuation need Shift; lowercase goes out as an exact character. Covered by `test_lowercase_letters_are_sent_unshifted`. |
+| D-15 | HIGH | `desktop_control.py` carried two stale, untargeted copies of `mouse_move`/`mouse_click`/`mouse_scroll`/`mouse_drag` and a duplicate `_matches_handle`, shadowed by the newer definitions. The live methods were correct, but the dead ones invited a future edit in the wrong place. | Removed; `work/`-side AST check now reports no duplicate method names. |
+| D-16 | MEDIUM | A refused focus (the window would not come forward) was not audited, so a near-miss left no record. | Fixed: `_prepare` audits `<action>.refused` with the reason and the target. |
+| D-17 | MEDIUM | Double-encoded text (`â€”` for `—`, `Â·` for `·`, `âœ“` for `✓`) had been written into `zeus/workspaces/control.py`, `zeus/workspaces/artex.py` and `zeus/api_backend.py` by earlier editing. | Repaired with exact-sequence replacements; only the intentional byte patterns documented inside the (now removed) repair scripts matched afterwards. All files are valid UTF-8, BOM-free. |
+
+### H.3 Commands actually run in this pass
+
+```
+QT_QPA_PLATFORM=offscreen python -m pytest tests/test_control_targeting.py -p no:cacheprovider -o addopts='' -q
+QT_QPA_PLATFORM=offscreen python -m pytest -p no:cacheprovider -o addopts='' -q
+QT_QPA_PLATFORM=offscreen python tools/smoke.py
+python ZEUS_v9.3.py --selftest
+QT_QPA_PLATFORM=offscreen python -m zeus.zdeg
+git diff --check
+```
+
+Results: `tests/test_control_targeting.py` **29 passed**; full suite **1042 passed, 2 skipped**; smoke
+**21 workspaces, 0 failures, exit 0**; self-test **58/58**; ZDEG **PASS**, 0 blocking, 147 advisory,
+digest `383f4bd4…3fae823`; `git diff --check` clean; every touched module parses and imports, no BOMs.
+
+Measured on this host: the installed-program index holds **1711** entries in ~1.9 s cold and 0.01 ms
+cached (300 s TTL); `notepad` → `C:\windows\system32\notepad.EXE`, `paint` → `WindowsApps\mspaint.EXE`,
+`chrome` → Chrome, `vlr`/`vlc` → refused (not installed).
+
+### H.4 What is NOT verified
+
+- **Driving a real desktop.** Every assertion here runs against a fake Win32 layer, because running
+  them for real would type into whatever is on the tester's screen. The `SendInput` records, focus
+  polling and window enumeration are exercised as *code paths*; that a real Notepad receives the text,
+  and that `SetForegroundWindow` is granted for a real window (Windows can refuse it when the caller is
+  not the foreground process), is **UNVERIFIED** — it needs one supervised manual run.
+- **Elevated targets.** Typing into a window owned by an administrator process requires ZEUS itself to
+  run elevated; this is refused/failed-closed by the focus check, not specially handled.
+- **The CONTROL workspace in a live GUI** — constructed and driven offscreen only.

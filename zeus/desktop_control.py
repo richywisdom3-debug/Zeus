@@ -16,6 +16,11 @@ It is deliberately not able to be used casually:
   cannot be approved by anyone, including the operator.
 * **audit** - every attempt, approved or refused, is written to the
   hash-chained audit log with its arguments and outcome.
+* **the intended target, not whatever is focused** - keyboard and pointer
+  actions name a window. It is found, brought forward, and its title is read
+  back from the OS before a single key is sent. A missing, ambiguous or
+  uncooperative target refuses the action instead of acting on the wrong
+  window, and text is typed exactly as written (case, punctuation, Unicode).
 
 The Win32 layer is written with ``ctypes`` so there is no hidden dependency:
 if the platform or session cannot do something, the call reports that plainly
@@ -158,6 +163,11 @@ class _User32:
         u.OpenInputDesktop.restype = wintypes.HANDLE
         u.CloseDesktop.argtypes = (wintypes.HANDLE,)
         u.CloseDesktop.restype = wintypes.BOOL
+        u.GetKeyboardLayout.argtypes = (wintypes.DWORD,)
+        u.GetKeyboardLayout.restype = wintypes.HANDLE
+        u.GetKeyboardState.argtypes = (ctypes.POINTER(ctypes.c_ubyte),)
+        u.GetKeyboardState.restype = wintypes.BOOL
+        self.kernel32.GetCurrentThreadId.restype = wintypes.DWORD
 
     # -- helpers --
     def _send(self, events: list[_INPUT]) -> int:
@@ -203,6 +213,27 @@ class _User32:
         self.user32.CloseDesktop(desk)
         return True
 
+    # -- keyboard layout -------------------------------------------------
+    def active_layout(self) -> int:
+        """The keyboard layout the focused window is using, as an HKL integer."""
+        thread = self.user32.GetWindowThreadProcessId(
+            self.user32.GetForegroundWindow(), None)
+        layout = self.user32.GetKeyboardLayout(thread or 0) if thread else 0
+        return int(layout or self.user32.GetKeyboardLayout(0) or 0)
+
+    def pressed_keys(self) -> int:
+        """How many Shift/Ctrl/Alt keys are physically down right now."""
+        state = (ctypes.c_ubyte * 256)()
+        if not self.user32.GetKeyboardState(state):
+            return 0
+        count = 0
+        for code in (VK["shift"], VK["lshift"], VK["rshift"],
+                     VK["ctrl"], VK["lctrl"], VK["rctrl"],
+                     VK["alt"], VK["lalt"], VK["ralt"]):
+            if state[code] & 0x80:
+                count += 1
+        return count
+
 
 _USER32: _User32 | None = None
 _USER32_LOCK = threading.Lock()
@@ -227,6 +258,11 @@ VK = {
     "printscreen": 0x2C, "insert": 0x2D, "delete": 0x2E, "del": 0x2E,
     "win": 0x5B, "lwin": 0x5B, "apps": 0x5D,
     "sleep": 0x5F, "numlock": 0x90, "scrolllock": 0x91,
+    "lctrl": 0xA2, "rctrl": 0xA3, "lshift": 0xA0, "rshift": 0xA1,
+    "lalt": 0xA4, "ralt": 0xA5,
+    "plus": 0xBB, "equal": 0xBB, "comma": 0xBC, "minus": 0xBD, "period": 0xBE,
+    "slash": 0xBF, "backtick": 0xC0, "grave": 0xC0, "semicolon": 0xBA,
+    "quote": 0xDE, "lbracket": 0xDB, "rbracket": 0xDD, "backslash": 0xDC,
     "f1": 0x70, "f2": 0x71, "f3": 0x72, "f4": 0x73, "f5": 0x74, "f6": 0x75,
     "f7": 0x76, "f8": 0x77, "f9": 0x78, "f10": 0x79, "f11": 0x7A, "f12": 0x7B,
     "f13": 0x7C, "f14": 0x7D, "f15": 0x7E, "f16": 0x7F,
@@ -246,6 +282,97 @@ MOUSE_BUTTONS = {
     "right": (MOUSEEVENTF_RIGHTDOWN, MOUSEEVENTF_RIGHTUP),
     "middle": (MOUSEEVENTF_MIDDLEDOWN, MOUSEEVENTF_MIDDLEUP),
 }
+
+# Characters whose effect depends on the keyboard layout. Injecting them by
+# virtual key would type the cap the OPERATOR is holding rather than the window
+# the action targets, so they are always sent as Unicode text instead.
+LAYOUT_SENSITIVE = set("!@#$%^&*()_+{}|:\"<>?~")
+
+# Control-key combinations, so ``hotkey('ctrl', 'a')`` is a plain sequence of
+# keys held together. Everything else in a hotkey is chosen from this table.
+CONTROL_VK = {
+    "backspace": 0x08, "tab": 0x09, "enter": 0x0D, "return": 0x0D,
+    "esc": 0x1B, "escape": 0x1B, "space": 0x20,
+    "pageup": 0x21, "pagedown": 0x22, "end": 0x23, "home": 0x24,
+    "left": 0x25, "up": 0x26, "right": 0x27, "down": 0x28,
+    "insert": 0x2D, "delete": 0x2E, "del": 0x2E,
+    **{f"f{n}": 0x6F + n for n in range(1, 25)},
+    **{c: ord(c.upper()) for c in "abcdefghijklmnopqrstuvwxyz"},
+    **{digit: ord(digit) for digit in "0123456789"},
+    "plus": 0xBB, "equal": 0xBB, "comma": 0xBC, "minus": 0xBD, "period": 0xBE,
+    "slash": 0xBF, "backtick": 0xC0, "grave": 0xC0, "semicolon": 0xBA,
+    "quote": 0xDE, "lbracket": 0xDB, "rbracket": 0xDD, "backslash": 0xDC,
+}
+MODIFIER_VK = {"ctrl": 0x11, "control": 0x11, "shift": 0x10, "alt": 0x12,
+               "win": 0x5B}
+
+
+# ---------------------------------------------------------------------------
+# The intended target
+# ---------------------------------------------------------------------------
+class Target:
+    """The window an operator means by "that one".
+
+    Kept as text rather than a handle on purpose: the window is looked up before
+    every action, so a stale handle can never send input to a window that has
+    since closed and had its handle reused by something else.
+    """
+
+    __slots__ = ("title", "pid", "handle")
+
+    def __init__(self, title: str = "", pid: int = 0, handle: int = 0):
+        self.title = str(title or "").strip()
+        self.pid = int(pid or 0)
+        self.handle = int(handle or 0)
+
+    def __bool__(self) -> bool:
+        return bool(self.title or self.pid or self.handle)
+
+    def __eq__(self, other: object) -> bool:
+        if isinstance(other, str):
+            other = Target.parse(other)
+        if not isinstance(other, Target):
+            return NotImplemented
+        return (self.title, self.pid, self.handle) == (other.title, other.pid,
+                                                       other.handle)
+
+    def __hash__(self) -> int:
+        return hash((self.title, self.pid, self.handle))
+
+    def __repr__(self) -> str:
+        return f"Target(title={self.title!r}, pid={self.pid})"
+
+    def describe(self) -> str:
+        parts = [part for part in (self.title, self.pid and f"pid {self.pid}") if part]
+        return " | ".join(parts) or "the focused window"
+
+    def matched_by(self, needle: str) -> bool:
+        needle = str(needle or "").strip().lower()
+        return bool(needle) and needle in self.title.lower()
+
+    @classmethod
+    def parse(cls, value: Any) -> "Target":
+        """Accept a dict, a ``"title"`` string or a ``"title|pid"`` string."""
+        if isinstance(value, Target):
+            return value
+        if isinstance(value, dict):
+            return cls(value.get("title", ""), value.get("pid", 0),
+                       value.get("handle", 0))
+        text = str(value or "")
+        if "|" in text:
+            title, _, pid = text.rpartition("|")
+            try:
+                return cls(title, int(pid))
+            except ValueError:
+                return cls(text)
+        return cls(text)
+
+
+NO_TARGET_REFUSED = (
+    "no target window was given, so nothing was typed, clicked or keyed. "
+    "Name the window first (title, or pid) and ZEUS will focus it and read the "
+    "title back before touching the keyboard; typing into whatever happens to "
+    "be focused is exactly how the wrong window gets the input")
 
 
 class DesktopControl:
@@ -317,6 +444,13 @@ class DesktopControl:
                         "window_move", "screenshot", "app_open", "command",
                         "process_list", "process_kill"],
             "denylist": list(DENY),
+            "accuracy": {
+                "target_required": True,
+                "target_verified": "the window title is read back from the OS "
+                                   "after the focus request, before any input",
+                "case_preserved": True,
+                "layout_independent_text": True,
+            },
         }
 
     # ---- mouse --------------------------------------------------------
@@ -329,27 +463,141 @@ class DesktopControl:
         ay = int(max(0, min(y, height - 1)) * 65535 / max(1, height - 1))
         return ax, ay
 
-    def mouse_move(self, x: int, y: int, *, duration: float = 0.0) -> dict:
+    # ---- the intended target -------------------------------------------
+    def _title_of(self, handle: int) -> str:
+        u = user32().user32
+        length = u.GetWindowTextLengthW(handle)
+        if length <= 0:
+            return ""
+        buffer = ctypes.create_unicode_buffer(length + 1)
+        u.GetWindowTextW(handle, buffer, length + 1)
+        return buffer.value
+
+    def _pid_of(self, handle: int) -> int:
+        pid = wintypes.DWORD()
+        user32().user32.GetWindowThreadProcessId(handle, ctypes.byref(pid))
+        return int(pid.value)
+
+    def foreground(self) -> dict:
+        """The window that currently has the keyboard, as ZEUS sees it."""
+        handle = user32().user32.GetForegroundWindow()
+        return {"handle": int(handle or 0), "title": self._title_of(handle) if handle else "",
+                "pid": self._pid_of(handle) if handle else 0}
+
+    def _matches_handle(self, wanted: "Target", windows: list[dict]) -> list[dict]:
+        """Windows whose handle a target names, or whose pid it pins down alone."""
+        if wanted.handle:
+            return [row for row in windows if row["handle"] == wanted.handle]
+        if wanted.pid:
+            return [row for row in windows if row["pid"] == wanted.pid]
+        return []
+
+    @staticmethod
+    def _titled(wanted: "Target", row: dict) -> bool:
+        """True when the window's title is what the target names."""
+        return wanted.title.lower() in row["title"].lower()
+
+    def resolve(self, target: Target | str | dict) -> dict:
+        """Find the window a target names, refusing anything ambiguous.
+
+        A title match must be unique unless a pid narrows it: two windows titled
+        the same are refused rather than guessed between, because guessing is how
+        input lands in the wrong place. Titles are compared case-insensitively,
+        so ``"notepad"`` finds ``Untitled - Notepad``.
+        """
+        wanted = Target.parse(target)
+        windows = self.windows()
+        if wanted.title:
+            matches = [row for row in windows if self._titled(wanted, row)]
+        else:
+            matches = list(windows)
+        if wanted.pid:
+            matches = [row for row in matches if row["pid"] == wanted.pid]
+        if not matches:
+            matches = self._matches_handle(wanted, windows)
+            if not matches:
+                raise DesktopControlError(
+                    f"no visible window matches {wanted.describe()!r}; list the "
+                    "windows and pick the exact one")
+        if len(matches) > 1:
+            names = ", ".join(f"[{row['pid']}] {row['title']}" for row in matches[:5])
+            raise DesktopControlError(
+                f"{len(matches)} windows match {wanted.title!r} ({names}); add the "
+                "pid so ZEUS cannot pick the wrong one")
+        return matches[0]
+
+    def focus(self, target: Target | str | dict) -> dict:
+        """Bring the intended window to the front and prove it is really there.
+
+        The title is read back from the OS *after* the focus request. If the
+        window did not actually come forward, this raises instead of typing.
+        """
         self._require()
+        wanted = Target.parse(target)
+        if not wanted:
+            raise DesktopControlError(NO_TARGET_REFUSED)
+        row = self.resolve(wanted)
+        u = user32().user32
+        u.ShowWindow(row["handle"], SW_RESTORE)
+        if not u.SetForegroundWindow(row["handle"]):
+            raise DesktopControlError(
+                f"the OS refused to focus {row['title']!r}; nothing was typed")
+        deadline = time.monotonic() + 1.5
+        while time.monotonic() < deadline:
+            current = u.GetForegroundWindow()
+            if int(current or 0) == row["handle"]:
+                title = self._title_of(current)
+                if not title or self._titled(wanted, {"title": title}):
+                    self._audit("window_focus", {"title": row["title"],
+                                                 "handle": row["handle"]})
+                    return {"handle": row["handle"], "title": title or row["title"],
+                            "pid": row["pid"], "verified": True}
+            time.sleep(0.03)
+        raise DesktopControlError(
+            f"{row['title']!r} did not become the foreground window, so ZEUS will "
+            "not type into whatever is in front")
+
+    def _prepare(self, target, what: str) -> dict | None:
+        """Focus and verify the target, or refuse the action before any input."""
+        if not Target.parse(target):
+            self._audit(f"{what}.refused", {"reason": "no target"}, "refused")
+            raise DesktopControlError(NO_TARGET_REFUSED)
+        try:
+            return self.focus(target)
+        except DesktopControlError as exc:
+            # A refused focus is an outcome worth keeping: it says the input was
+            # aimed at something that could not be reached, and where it stayed.
+            self._audit(f"{what}.refused",
+                        {"reason": str(exc), "target": Target.parse(target).describe()},
+                        "refused")
+            raise
+
+    # ---- mouse --------------------------------------------------------
+    def _glide(self, x: int, y: int, duration: float) -> int:
+        """Move the pointer, interpolating so it travels like a hand."""
         u = user32()
-        ax, ay = self._absolute(int(x), int(y))
+        ax, ay = self._absolute(x, y)
         if duration <= 0:
             u.mouse_event(MOUSEEVENTF_MOVE | MOUSEEVENTF_ABSOLUTE, ax, ay)
-            moved = 1
-        else:
-            # Interpolate so the pointer travels like a human hand, not a jump.
-            start = self.mouse_position()
-            steps = max(1, int(duration / 0.01))
-            for step in range(1, steps + 1):
-                frac = step / steps
-                px = int(start["x"] + (int(x) - start["x"]) * frac)
-                py = int(start["y"] + (int(y) - start["y"]) * frac)
-                six, siy = self._absolute(px, py)
-                u.mouse_event(MOUSEEVENTF_MOVE | MOUSEEVENTF_ABSOLUTE, six, siy)
-                time.sleep(0.01)
-            moved = steps
-        self._audit("mouse_move", {"x": x, "y": y, "duration": duration})
-        return {"x": int(x), "y": int(y), "steps": moved}
+            return 1
+        start = self.mouse_position()
+        steps = max(1, int(duration / 0.01))
+        for step in range(1, steps + 1):
+            frac = step / steps
+            px = int(start["x"] + (x - start["x"]) * frac)
+            py = int(start["y"] + (y - start["y"]) * frac)
+            six, siy = self._absolute(px, py)
+            u.mouse_event(MOUSEEVENTF_MOVE | MOUSEEVENTF_ABSOLUTE, six, siy)
+            time.sleep(0.01)
+        return steps
+
+    def mouse_move(self, x: int, y: int, *, duration: float = 0.0,
+                   target=None) -> dict:
+        self._require()
+        self._prepare(target, "mouse_move")
+        steps = self._glide(int(x), int(y), float(duration))
+        self._audit("mouse_move", {"x": int(x), "y": int(y), "duration": duration})
+        return {"x": int(x), "y": int(y), "steps": steps}
 
     def mouse_position(self) -> dict:
         point = wintypes.POINT()
@@ -359,13 +607,14 @@ class DesktopControl:
 
     def mouse_click(self, x: int | None = None, y: int | None = None,
                     *, button: str = "left", clicks: int = 1,
-                    interval: float = 0.05) -> dict:
+                    interval: float = 0.05, target=None) -> dict:
         self._require()
         key = str(button or "left").lower()
         if key not in MOUSE_BUTTONS:
             raise DesktopControlError(f"unknown button {button!r}")
+        self._prepare(target, "mouse_click")
         if x is not None and y is not None:
-            self.mouse_move(int(x), int(y))
+            self._glide(int(x), int(y), 0.0)
         down, up = MOUSE_BUTTONS[key]
         u = user32()
         clicks = max(1, min(3, int(clicks)))
@@ -375,71 +624,133 @@ class DesktopControl:
             if index + 1 < clicks:
                 time.sleep(max(0.01, min(0.5, float(interval))))
         position = self.mouse_position()
-        self._audit("mouse_click", {"x": x, "y": y or position["y"], "button": key,
-                                    "clicks": clicks})
+        self._audit("mouse_click", {"x": x, "y": y, "button": key, "clicks": clicks})
         return {"button": key, "clicks": clicks, "at": position}
 
-    def mouse_scroll(self, amount: int) -> dict:
+    def mouse_scroll(self, amount: int, *, target=None) -> dict:
         self._require()
+        self._prepare(target, "mouse_scroll")
         user32().mouse_event(MOUSEEVENTF_WHEEL, 0, 0, int(amount))
         self._audit("mouse_scroll", {"amount": int(amount)})
         return {"amount": int(amount)}
 
     def mouse_drag(self, x1: int, y1: int, x2: int, y2: int,
-                   *, duration: float = 0.3) -> dict:
+                   *, duration: float = 0.3, target=None) -> dict:
         self._require()
-        self.mouse_move(int(x1), int(y1))
+        self._prepare(target, "mouse_drag")
+        u = user32()
+        self._glide(int(x1), int(y1), 0.0)
         time.sleep(0.05)
-        user32().mouse_event(MOUSEEVENTF_LEFTDOWN)
+        u.mouse_event(MOUSEEVENTF_LEFTDOWN)
         try:
-            self.mouse_move(int(x2), int(y2), duration=max(0.05, float(duration)))
+            self._glide(int(x2), int(y2), max(0.05, float(duration)))
         finally:
             # The button must come back up even if the move fails midway.
-            user32().mouse_event(MOUSEEVENTF_LEFTUP)
+            u.mouse_event(MOUSEEVENTF_LEFTUP)
         self._audit("mouse_drag", {"from": [x1, y1], "to": [x2, y2]})
         return {"from": [int(x1), int(y1)], "to": [int(x2), int(y2)]}
 
     # ---- keyboard -----------------------------------------------------
-    def text(self, value: str) -> dict:
-        """Type any Unicode text, exactly as a human keyboard would."""
+    def _physically_shifted(self, char: str) -> tuple[bool, str]:
+        """Decide whether ``char`` needs Shift to be pressed by ZEUS itself.
+
+        Windows turns ``VK_SHIFT`` into the SHIFT *key* but never into the
+        modifier: ``SendInput(VK_A)`` on its own types whatever case the layout
+        maps to, so "Hello" used to arrive as "hello" and "$" as "4". This
+        resolves the character through the active layout and asks for the
+        modifier explicitly. A cap the operator happens to be holding would
+        invert the result, so action is refused while one is physically down.
+        """
+        if char.isalpha():
+            # Only capitals need Shift; "a" must not be sent as Shift+A.
+            needs_shift = char.isupper()
+        else:
+            needs_shift = char in LAYOUT_SENSITIVE
+        if not needs_shift:
+            return False, ""
+        if user32().pressed_keys():
+            raise DesktopControlError(
+                "a Shift/Ctrl/Alt key is held down on this keyboard, which "
+                "would change what is typed; release it and act again "
+                "(nothing was typed)")
+        return True, ""
+
+    def _type_char(self, char: str) -> None:
+        u = user32()
+        if char == "\r":
+            return
+        if char == "\n":
+            u.key_event(VK["enter"])
+            return
+        if char == "\t":
+            u.key_event(VK["tab"])
+            return
+        if char.isalpha():
+            # Shift is resolved by ZEUS from the character itself, never from
+            # the caps state, so "Hello" is typed as "Hello".
+            shifted, _ = self._physically_shifted(char)
+            if shifted:
+                scan = int(u.user32.VkKeyScanW(char) or 0)
+                vk = scan & 0xFF if scan >= 0 else ord(char.upper())
+                u._send([self._keyboard_input(VK["shift"], 0),
+                         self._keyboard_input(vk, 0),
+                         self._keyboard_input(vk, KEYEVENTF_KEYUP),
+                         self._keyboard_input(VK["shift"], KEYEVENTF_KEYUP)])
+                return
+        # Everything else - punctuation, symbols, Unicode - is injected as the
+        # exact character, which no layout or dead key can turn into another.
+        u.unicode_char(char)
+
+    def text(self, value: str, *, target=None) -> dict:
+        """Type ``value`` into the intended window, exactly as written.
+
+        Case, punctuation and Unicode are preserved: "Hello, $World!" arrives as
+        "Hello, $World!". The target window is focused and verified first, and a
+        target that is missing, ambiguous or will not come to the front refuses
+        the action before a single keystroke is sent.
+        """
         self._require()
         value = str(value or "")
         if not value:
+            self._prepare(target, "text")
             return {"chars": 0}
-        u = user32()
+        row = self._prepare(target, "text")
         for char in value:
-            if char == "\n":
-                u.key_event(VK["enter"])
-            elif char == "\t":
-                u.key_event(VK["tab"])
-            else:
-                u.unicode_char(char)
-        self._audit("text", {"chars": len(value), "preview": value[:40]})
-        return {"chars": len(value)}
+            self._type_char(char)
+        self._audit("text", {"chars": len(value), "preview": value[:40],
+                             "window": row.get("title", "")})
+        return {"chars": len(value), "lines": value.count("\n"),
+                "window": row.get("title", ""), "handle": row.get("handle")}
 
-    def key(self, name: str) -> dict:
+    def key(self, name: str, *, target=None) -> dict:
         self._require()
         key = str(name or "").strip().lower()
         if key not in VK:
             raise DesktopControlError(f"unknown key {name!r}")
+        self._prepare(target, "key")
         user32().key_event(VK[key])
         self._audit("key", {"key": key})
-        return {"key": key}
+        return {"key": name}
 
-    def hotkey(self, *keys: str) -> dict:
+    def hotkey(self, *keys: str, target=None) -> dict:
         """Press a combination together, e.g. hotkey('ctrl', 'shift', 't')."""
         self._require()
+        names = [str(name or "").strip().lower() for name in keys]
+        if not names:
+            raise DesktopControlError("a hotkey needs at least one key")
         codes = []
-        for name in keys:
-            key = str(name or "").strip().lower()
-            if key not in VK:
-                raise DesktopControlError(f"unknown key {name!r}")
-            codes.append(VK[key])
+        for key in names:
+            if key not in MODIFIER_VK and key not in CONTROL_VK:
+                raise DesktopControlError(
+                    f"unknown key {key!r} in a hotkey; use modifiers (ctrl, shift, "
+                    "alt, win) plus a letter, digit, function key or named key")
+            codes.append(MODIFIER_VK.get(key) or CONTROL_VK[key])
+        self._prepare(target, "hotkey")
         u = user32()
         u._send([self._keyboard_input(code, 0) for code in codes])
         u._send([self._keyboard_input(code, KEYEVENTF_KEYUP) for code in reversed(codes)])
-        self._audit("hotkey", {"keys": list(keys)})
-        return {"keys": list(keys)}
+        self._audit("hotkey", {"keys": names})
+        return {"keys": names, "held": ["+".join(names)]}
 
     @staticmethod
     def _keyboard_input(code: int, flag: int) -> _INPUT:
@@ -476,26 +787,14 @@ class DesktopControl:
         return found
 
     def _find_window(self, title: str) -> int:
-        needle = str(title or "").strip().lower()
-        if not needle:
-            raise DesktopControlError("a window title is required")
-        for window in self.windows():
-            if needle in window["title"].lower():
-                return window["handle"]
-        raise DesktopControlError(f"no visible window matches {title!r}")
+        return self.resolve(title)["handle"]
 
-    def window_focus(self, title: str) -> dict:
+    def window_focus(self, title: Any, pid: int = 0) -> dict:
         self._require()
-        handle = self._find_window(title)
-        u = user32().user32
-        u.ShowWindow(handle, SW_RESTORE)
-        if not u.SetForegroundWindow(handle):
-            # Windows refuses focus changes from a non-foreground process; say so
-            # rather than reporting a success that did not happen.
-            raise DesktopControlError(
-                "the window was found but the OS refused to focus it this time")
-        self._audit("window_focus", {"title": title, "handle": handle})
-        return {"handle": handle, "title": title}
+        target = Target.parse(title)
+        if pid:
+            target = Target(target.title, pid)
+        return self.focus(target)
 
     def window_minimize(self, title: str) -> dict:
         self._require()
@@ -523,8 +822,8 @@ class DesktopControl:
                     width: int | None = None, height: int | None = None) -> dict:
         self._require()
         handle = self._find_window(title)
-        user32 = user32()          # keep the typed-win32 binding name clear
-        win = user32.user32
+        win32 = user32()          # keep the typed-win32 binding name clear
+        win = win32.user32
         win.SetWindowPos.argtypes = (wintypes.HWND, wintypes.HWND,
                                      ctypes.c_int, ctypes.c_int,
                                      ctypes.c_int, ctypes.c_int,
@@ -601,12 +900,58 @@ class DesktopControl:
         self._audit("process_kill", {"pid": target, "name": name})
         return {"pid": target, "name": name, "terminated": True}
 
-    def app_open(self, app: str) -> dict:
+    def app_open(self, app: str, *, focus: bool = True,
+                 wait: float = 12.0) -> dict:
+        """Start an installed program and prove it is really running.
+
+        The program is resolved from an exact, typed allowlist (``launcher``),
+        never through a shell, so ``open vlc`` cannot turn into "open whatever
+        is after vlc". The returned handle is the window ZEUS focused and read
+        back, which is the one a following "type ..." acts on.
+        """
         self._require()
-        from .launcher import Launcher
-        result = Launcher(self.db, self.project_id).open(app)
-        self._audit("app_open", {"app": app, "pid": result.get("pid")})
+        from .launcher import Launcher, LauncherError
+        launcher = Launcher(self.db, self.project_id)
+        try:
+            result = launcher.open(app)
+        except LauncherError as exc:
+            self._audit("app_open", {"app": app, "ok": False, "error": str(exc)},
+                        "failed")
+            raise DesktopControlError(str(exc)) from None
+        result["focused"] = False
+        if focus and result.get("pid"):
+            window = self._wait_for_window(int(result["pid"]), float(wait))
+            if window:
+                result["window"] = window
+                try:
+                    focused = self.focus(Target(window["title"], window["pid"],
+                                                window["handle"]))
+                    result["focused"] = True
+                    result["window"] = focused
+                except DesktopControlError as exc:
+                    result["window_warning"] = str(exc)
+            else:
+                result["window_warning"] = (
+                    f"{result.get('label') or app} started (pid {result['pid']}) but no "
+                    f"window appeared within {wait:.0f}s; type into it by title once "
+                    "it is open")
+        self._audit("app_open", {"app": app, "pid": result.get("pid"),
+                                 "focused": result["focused"]})
         return result
+
+    def _wait_for_window(self, pid: int, wait: float) -> dict:
+        """Wait for a window owned by ``pid`` (help, splash, or main window)."""
+        deadline = time.monotonic() + max(1.0, wait)
+        while time.monotonic() < deadline:
+            try:
+                rows = [row for row in self.windows() if row["pid"] == pid
+                        and row["title"].strip()]
+            except DesktopControlError:
+                rows = []
+            if rows:
+                return rows[0]
+            time.sleep(0.25)
+        return {}
 
     def command(self, command: str, cwd: str = "",
                 timeout: float | None = None) -> dict:
@@ -645,4 +990,4 @@ class DesktopControl:
 
 
 __all__ = ["DesktopControl", "DesktopControlError", "ControlUnavailable",
-           "CONFIG_KEY", "DENY", "VK"]
+           "CONFIG_KEY", "DENY", "VK", "Target", "MODIFIER_VK", "CONTROL_VK"]

@@ -30,11 +30,11 @@ class _FakeDesktop:
     def status(self):
         return self._log("status")
 
-    def mouse_move(self, x, y, duration=0.0):
-        return self._log("mouse_move", x=x, y=y)
+    def mouse_move(self, x, y, duration=0.0, target=None):
+        return self._log("mouse_move", x=x, y=y, target=str(target))
 
-    def text(self, value):
-        return self._log("text", value=value)
+    def text(self, value, target=None):
+        return self._log("text", value=value, target=str(target))
 
     def command(self, command, cwd="", timeout=None):
         return self._log("command", command=command)
@@ -91,12 +91,13 @@ def test_every_control_method_requires_a_human(rig):
         assert catalogue[name]["granted"] is True
         assert catalogue[name]["requires_human"] is True
         assert catalogue[name]["dangerous"] is True
-    assert len(catalogue["desktop.control"]["methods"]) == 16
+    assert len(catalogue["desktop.control"]["methods"]) == 18
 
 
 def test_the_call_waits_then_runs_once_after_approval(rig):
     api, approvals = rig["api"], rig["approvals"]
-    box, thread = _call_in_thread(api, "desktop.control", "mouse_move", x=40, y=50)
+    box, thread = _call_in_thread(api, "desktop.control", "mouse_move", x=40, y=50,
+                            title="Notepad")
     raised = _pending(approvals, "desktop.control")
     assert raised, "a gated call must put a request in front of the human"
     assert raised[0].tier == "T3", "machine control is never a low-risk tier"
@@ -105,13 +106,15 @@ def test_the_call_waits_then_runs_once_after_approval(rig):
 
     approvals.approve(raised[0].id, "human", "yes")
     thread.join(10)
-    assert box.get("value") == {"action": "mouse_move", "x": 40, "y": 50}
+    assert box.get("value") == {"action": "mouse_move", "x": 40, "y": 50,
+                                  "target": "Target(title='Notepad', pid=0)"}
     assert "error" not in box
 
 
 def test_a_rejection_never_runs_the_action(rig):
     api, approvals = rig["api"], rig["approvals"]
-    box, thread = _call_in_thread(api, "desktop.control", "text", value="hello")
+    box, thread = _call_in_thread(api, "desktop.control", "text", value="hello",
+                            title="Notepad")
     raised = _pending(approvals, "desktop.control")
     assert raised
     approvals.reject(raised[0].id, "human", "no")
@@ -122,13 +125,15 @@ def test_a_rejection_never_runs_the_action(rig):
 
 def test_a_grant_cannot_be_replayed_for_the_next_call(rig):
     api, approvals = rig["api"], rig["approvals"]
-    box, thread = _call_in_thread(api, "desktop.control", "mouse_move", x=1, y=2)
+    box, thread = _call_in_thread(api, "desktop.control", "mouse_move", x=1, y=2,
+                            title="Notepad")
     raised = _pending(approvals, "desktop.control")
     approvals.approve(raised[0].id, "human", "yes")
     thread.join(10)
     assert "value" in box
     # Same call again: it must raise its own request, not inherit the last one.
-    box2, thread2 = _call_in_thread(api, "desktop.control", "mouse_move", x=1, y=2)
+    box2, thread2 = _call_in_thread(api, "desktop.control", "mouse_move", x=1, y=2,
+                            title="Notepad")
     thread2.join(0.3)
     assert thread2.is_alive()
     raised2 = [r for r in approvals.pending() if r.target == "desktop.control"]
@@ -140,7 +145,8 @@ def test_a_grant_cannot_be_replayed_for_the_next_call(rig):
 
 def test_the_request_shows_the_exact_arguments(rig):
     api, approvals = rig["api"], rig["approvals"]
-    box, thread = _call_in_thread(api, "desktop.control", "text", value="rm -rf /tmp/x")
+    box, thread = _call_in_thread(api, "desktop.control", "text", value="rm -rf /tmp/x",
+                            title="Notepad")
     raised = _pending(approvals, "desktop.control")
     assert "rm -rf /tmp/x" in raised[0].reason
     assert "rm -rf /tmp/x" in raised[0].action
@@ -154,7 +160,7 @@ def test_an_agent_cannot_hold_or_use_control(rig):
              rig["workspace"]["project_id"]), actor="agent:desktop",
         approvals=rig["channel"])
     with pytest.raises(CapabilityDenied):
-        agent.call("desktop.control", "mouse_move", x=0, y=0)
+        agent.call("desktop.control", "mouse_move", x=0, y=0, title="Notepad")
 
 
 def test_no_callback_means_no_action(workspace):
@@ -163,7 +169,7 @@ def test_no_callback_means_no_action(workspace):
         _Ctx(workspace["db"], workspace["config"], workspace["project_id"]),
         actor="operator")
     with pytest.raises(ApprovalRequired):
-        api.call("desktop.control", "text", value="x")
+        api.call("desktop.control", "text", value="x", title="Notepad")
 
 
 def test_an_auto_approved_policy_verdict_is_not_a_human_approval(workspace):
@@ -181,7 +187,7 @@ def test_an_auto_approved_policy_verdict_is_not_a_human_approval(workspace):
         _Ctx(workspace["db"], workspace["config"], workspace["project_id"]),
         approvals=channel, actor="operator")
     with pytest.raises(ApprovalRequired):
-        api.call("desktop.control", "mouse_move", x=5, y=5)
+        api.call("desktop.control", "mouse_move", x=5, y=5, title="Notepad")
     assert channel.snapshot()["granted"] == 0
 
 

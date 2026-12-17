@@ -56,11 +56,11 @@ class _CallRunner(QObject):
 
 CAPABILITIES = (
     ("desktop.control", (
-        "status", "mouse_position", "mouse_move", "mouse_click", "mouse_drag",
-        "mouse_scroll", "text", "key", "hotkey", "windows", "window_focus",
-        "window_minimize", "window_maximize", "window_move", "window_close",
-        "screenshot")),
-    ("desktop.system", ("status", "processes", "kill", "open_app")),
+        "status", "foreground", "focus", "mouse_position", "mouse_move",
+        "mouse_click", "mouse_drag", "mouse_scroll", "text", "key", "hotkey",
+        "windows", "window_focus", "window_minimize", "window_maximize",
+        "window_move", "window_close", "screenshot")),
+    ("desktop.system", ("status", "processes", "kill", "open_app", "find_apps")),
     ("desktop.command", ("run",)),
 )
 
@@ -75,6 +75,8 @@ class ControlWorkspace(Workspace):
         root.setContentsMargins(12, 12, 12, 12)
         self._exchanges = []
         self._runners: list[_CallRunner] = []
+        self._apps: list[dict] = []
+        self._windows: list[dict] = []
         self.tabs = QTabWidget(self)
         root.addWidget(self.tabs)
         self._input_tab()
@@ -97,6 +99,37 @@ class ControlWorkspace(Workspace):
 
     def _input_tab(self):
         page = self._tab("POINTER / KEYBOARD")
+        target_row = QHBoxLayout()
+        target_row.addWidget(QLabel("Target window"))
+        self.target_title = QLineEdit()
+        self.target_title.setPlaceholderText(
+            "part of the window title, e.g. Notepad — ZEUS focuses it and verifies "
+            "the title before typing")
+        target_row.addWidget(self.target_title, 2)
+        self.target_pid = QSpinBox()
+        self.target_pid.setRange(0, 999999)
+        self.target_pid.setSpecialValueText("any pid")
+        self.target_pid.setMaximumWidth(120)
+        target_row.addWidget(QLabel("pid"))
+        target_row.addWidget(self.target_pid)
+        self.target_pick = QComboBox()
+        self.target_pick.setMinimumWidth(220)
+        self.target_pick.addItem("pick a window…", None)
+        self.target_pick.activated.connect(self._pick_target)
+        target_row.addWidget(self.target_pick)
+        target_row.addWidget(QPushButton(
+            "LIST WINDOWS", clicked=lambda: self._call("desktop.control", "windows")))
+        target_row.addWidget(QPushButton(
+            "READ FOREGROUND",
+            clicked=lambda: self._call("desktop.control", "foreground")))
+        page.layout().addLayout(target_row)
+        note = QLabel(
+            "Every key and click goes to the target above: it is focused, its title "
+            "is read back, and the action is refused if the window is missing, "
+            "ambiguous or does not come forward.")
+        note.setWordWrap(True)
+        page.layout().addWidget(note)
+
         grid = QGridLayout()
         form = QFormLayout()
         self.pointer_x = QSpinBox()
@@ -129,8 +162,9 @@ class ControlWorkspace(Workspace):
         )):
             button = QPushButton(label)
             button.clicked.connect(
-                lambda _=False, c=capability, m=method, e=extra: self._call(c, m, **(
-                    e() if callable(e) else e)))
+                lambda _=False, c=capability, m=method, e=extra: self._call(
+                    c, m, **{**(e() if callable(e) else dict(e)),
+                             **self._target_args()}))
             buttons.addWidget(button, column // 2, column % 2)
         grid.addLayout(buttons, 0, 1)
         page.layout().addLayout(grid)
@@ -140,14 +174,17 @@ class ControlWorkspace(Workspace):
         self.key_name.setMaximumWidth(160)
         key_button = QPushButton("SEND KEY")
         key_button.clicked.connect(
-            lambda: self._call("desktop.control", "key", name=self.key_name.text()))
-        hotkey_button = QPushButton("SEND HOTKEY (ctrl+alt+t)")
-        hotkey_button.clicked.connect(
-            lambda: self._call("desktop.control", "hotkey",
-                               keys=["ctrl", "alt", "t"]))
+            lambda: self._call("desktop.control", "key", name=self.key_name.text(),
+                               **self._target_args()))
+        self.hotkey_text = QLineEdit("ctrl+alt+t")
+        self.hotkey_text.setMaximumWidth(160)
+        hotkey_button = QPushButton("SEND HOTKEY")
+        hotkey_button.clicked.connect(self._send_hotkey)
         keys.addWidget(QLabel("Key"))
         keys.addWidget(self.key_name)
         keys.addWidget(key_button)
+        keys.addWidget(QLabel("Hotkey"))
+        keys.addWidget(self.hotkey_text)
         keys.addWidget(hotkey_button)
         keys.addStretch(1)
         page.layout().addLayout(keys)
@@ -155,15 +192,64 @@ class ControlWorkspace(Workspace):
         typing = QVBoxLayout()
         self.text_payload = QPlainTextEdit()
         self.text_payload.setPlaceholderText(
-            "Text typed into the focused window. It goes nowhere until you approve it.")
+            "Text typed into the TARGET window above, exactly as written (case, "
+            "punctuation and Unicode are preserved). Nothing is typed until you "
+            "approve it.")
         self.text_payload.setMaximumHeight(120)
-        send = QPushButton("TYPE THIS TEXT (FOCUS THE TARGET WINDOW FIRST)")
-        send.clicked.connect(
-            lambda: self._call("desktop.control", "text",
-                               value=self.text_payload.toPlainText()))
+        send = QPushButton("TYPE THIS TEXT INTO THE TARGET WINDOW")
+        send.clicked.connect(self._send_text)
         typing.addWidget(self.text_payload)
         typing.addWidget(send)
         page.layout().addLayout(typing)
+
+    def _target_args(self) -> dict:
+        """The window arguments every keyboard and pointer action carries."""
+        return {"title": self.target_title.text().strip(),
+                "pid": int(self.target_pid.value())}
+
+    def _filter_apps(self, *_args):
+        """Show the installed programs that match the filter, newest index first."""
+        text = self.app_filter.text().strip().lower()
+        current = self.app_name.currentText()
+        self.app_name.blockSignals(True)
+        self.app_name.clear()
+        rows = getattr(self, "_apps", []) or []
+        shown = 0
+        for row in rows:
+            name = str(row.get("name", ""))
+            if text and text not in name.lower():
+                continue
+            self.app_name.addItem(name)
+            shown += 1
+            if shown >= 400:
+                break
+        self.app_name.setEditText(current)
+        self.app_name.blockSignals(False)
+
+    def _launch_app(self):
+        name = self.app_name.currentText().strip()
+        if not name:
+            self.notify("Name a program to launch", "warn")
+            return
+        self._call("desktop.system", "open_app", app=name)
+
+    def _pick_target(self, index: int):
+        data = self.target_pick.itemData(index)
+        if isinstance(data, dict):
+            self.target_title.setText(str(data.get("title", "")))
+            self.target_pid.setValue(int(data.get("pid") or 0))
+
+    def _send_text(self):
+        self._call("desktop.control", "text", value=self.text_payload.toPlainText(),
+                   **self._target_args())
+
+    def _send_hotkey(self):
+        keys = [part.strip() for part in
+                self.hotkey_text.text().replace(" ", "").split("+") if part.strip()]
+        if not keys:
+            self.notify("Give a hotkey such as ctrl+alt+t", "warn")
+            return
+        self._call("desktop.control", "hotkey", keys=keys, **self._target_args())
 
     def _system_tab(self):
         page = self._tab("WINDOWS / PROCESSES")
@@ -216,13 +302,33 @@ class ControlWorkspace(Workspace):
         self.process_list = QListWidget()
         processes_layout.addWidget(self.process_list)
         launcher = QFormLayout()
-        self.app_name = QLineEdit()
-        self.app_name.setPlaceholderText("notepad.exe")
+        self.app_name = QComboBox()
+        self.app_name.setEditable(True)
+        self.app_name.setInsertPolicy(QComboBox.InsertPolicy.NoInsert)
+        self.app_name.setMinimumWidth(260)
+        self.app_name.lineEdit().setPlaceholderText(
+            "type a program name, e.g. notepad, vlc, chrome")
+        self.app_filter = QLineEdit()
+        self.app_filter.setPlaceholderText("filter installed programs")
+        self.app_filter.textChanged.connect(self._filter_apps)
         launcher.addRow("Launch", self.app_name)
+        launcher.addRow("Filter", self.app_filter)
+        self.app_note = QLabel(
+            "Programs come from the Start Menu, PATH and the registry. ZEUS starts "
+            "exactly one match, never a shell, and focuses the window it opened.")
+        self.app_note.setWordWrap(True)
+        launcher.addRow(self.app_note)
+        launch_row = QHBoxLayout()
         launch = QPushButton("LAUNCH PROGRAM")
-        launch.clicked.connect(
-            lambda: self._call("desktop.system", "open_app", app=self.app_name.text()))
-        processes_layout.addWidget(launch)
+        launch.clicked.connect(self._launch_app)
+        rescan = QPushButton("RESCAN PROGRAMS")
+        rescan.clicked.connect(lambda: self._call("desktop.system", "find_apps",
+                                                  refresh=True))
+        launch_row.addWidget(launch)
+        launch_row.addWidget(rescan)
+        launch_row.addStretch(1)
+        launcher.addRow(launch_row)
+        processes_layout.addLayout(launcher)
         command_row = QHBoxLayout()
         self.command_text = QLineEdit()
         self.command_text.setPlaceholderText("one local command, refused if irreversible")
@@ -315,10 +421,35 @@ class ControlWorkspace(Workspace):
         if method == "windows" and isinstance(value, list):
             self._windows = value
             self.window_list.clear()
+            self.target_pick.clear()
+            self.target_pick.addItem("pick a window…", None)
             for row in value:
                 item = QListWidgetItem(f"[{row.get('pid')}] {row.get('title')}")
                 item.setData(Qt.ItemDataRole.UserRole, row.get("title", ""))
                 self.window_list.addItem(item)
+                self.target_pick.addItem(f"[{row.get('pid')}] {row.get('title')}",
+                                         {"title": row.get("title", ""),
+                                          "pid": row.get("pid", 0)})
+        elif method == "foreground" and isinstance(value, dict):
+            self._record(f"foreground: [{value.get('pid')}] {value.get('title')}")
+            if value.get("title"):
+                self.target_title.setText(str(value["title"]))
+                self.target_pid.setValue(int(value.get("pid") or 0))
+        elif method == "find_apps" and isinstance(value, list):
+            self._apps = value
+            self._filter_apps()
+        elif method == "open_app" and isinstance(value, dict):
+            window = value.get("window") or {}
+            if window.get("title"):
+                self.target_title.setText(str(window["title"]))
+                self.target_pid.setValue(int(window.get("pid") or 0))
+            warning = value.get("window_warning")
+            if warning:
+                self._record(f"launch warning: {warning}")
+                self.ctx.notify(str(warning), "warn")
+            else:
+                self._record(f"launched {value.get('label')} (pid {value.get('pid')}), "
+                             f"target set to {value.get('window', {}).get('title')}")
         elif method == "processes" and isinstance(value, list):
             self._processes = value
             self.process_list.clear()

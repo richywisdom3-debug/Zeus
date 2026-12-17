@@ -10,6 +10,7 @@ a recorded suggestion; actions still run through the approved controller.
 """
 from __future__ import annotations
 
+import re
 import threading
 from urllib.parse import urlsplit
 
@@ -93,6 +94,7 @@ def _host_of(target: str) -> str:
 
 
 _LOCAL_WORDS = frozenset({"open", "start", "launch", "run"})
+_TYPE_WORDS = frozenset({"type", "type:", "write", "paste", "enter", "send", "put"})
 
 
 def _local_app(text: str) -> str:
@@ -102,14 +104,71 @@ def _local_app(text: str) -> str:
     as a scoped campaign - that is what used to turn "open vlc" into a request
     for a host.
     """
-    from ..launcher import APPS
+    from ..launcher import ALIASES, APPS
     words = [w.strip(" ,.!?") for w in (text or "").lower().split()]
     if not words or words[0] not in _LOCAL_WORDS:
         return ""
     for word in words[1:]:
-        if word in APPS:
+        if word in APPS or word in ALIASES:
             return word
     return ""
+
+
+#: Verbs that introduce the text to type for a window.
+_TYPING_VERBS = ("type", "write", "paste", "enter", "send", "put")
+
+
+def _typing_plan(text: str) -> dict | None:
+    """Work out "type X into WINDOW" / "open APP and type X" from one sentence.
+
+    Returns ``{"app": ..., "window": ..., "text": ...}`` when the message is a
+    typing instruction, else ``None``. The text is taken **verbatim** from the
+    operator's message (quoted if quoted), and the destination is either an app
+    to open first or a window to target. No destination means no plan: ZEUS never
+    types into whatever happens to be focused.
+    """
+    raw = str(text or "").strip()
+    if not raw:
+        return None
+    # "open notepad and type X": the destination is the program to start first.
+    and_match = re.match(
+        r"^(?:open|start|launch)\s+(?P<app>.+?)\s+(?:and|then)\s+(?:type|write|paste)"
+        r"\s*:?\s*(?P<text>.+)$", raw, flags=re.IGNORECASE | re.DOTALL)
+    if and_match:
+        return {"app": and_match.group("app").strip().strip('"\''),
+                "window": "", "text": and_match.group("text").strip()}
+    lowered = raw.lower()
+    verb = ""
+    for candidate in _TYPING_VERBS:
+        for prefix in (f"{candidate} ", f"{candidate}: "):
+            if lowered.startswith(prefix):
+                verb = candidate
+                break
+        if verb:
+            break
+    if not verb:
+        return None
+    body = raw[len(verb):].lstrip(": ").strip()
+    if not body:
+        return None
+    plan = {"app": "", "window": "", "text": body}
+    # "type X into notepad" / "type X in the notepad window". rpartition takes
+    # the LAST " into ", so text that itself says "into" survives intact.
+    match = re.search(r"\s+(?:into|in|to)\s+(?:the\s+)?(.+)$", body, flags=re.IGNORECASE)
+    if match:
+        plan["text"] = body[: match.start()].strip()
+        plan["window"] = match.group(1).strip()
+    # "open notepad and type X"
+    # "open notepad and type X" is handled above, before the verb is required.
+    window = plan["window"].strip().strip('" \'')
+    if window.lower().startswith("the "):
+        window = window[4:]
+    if window.lower().endswith(" window"):
+        window = window[: -len(" window")]
+    plan["window"] = window.strip()
+    if not plan["window"]:
+        return None
+    return plan
 
 
 class AssistantWorkspace(QWidget):
@@ -429,27 +488,101 @@ class AssistantWorkspace(QWidget):
         return {"mode": mode, "target": target,
                 "verb": "run" if mode == "run" else "plan"}
 
-    def _open_app(self, app: str) -> None:
-        """Open an allowlisted desktop app through the boundary, and say so."""
+    def _open_app(self, app: str, *, then_type: str = "") -> None:
+        """Open a program through the boundary, then (optionally) type into it."""
         client = getattr(self.ctx, "api", None)
         try:
             if client is not None:
-                result = client.call("desktop.launch", "open", app=app)
+                result = client.call("desktop.system", "open_app", app=app)
             else:
                 from ..launcher import Launcher
                 result = Launcher(getattr(self.ctx, "db", None),
                                   getattr(self.ctx, "project_id", "")).open(app)
         except Exception as exc:
             self.view.append_line(f"Could not open {app}: {exc}", "warn", timestamp=False)
-            self._busy = False
-            self.send_button.setEnabled(True)
+            self._set_busy(False)
             return
         self.view.append_line(f"OPENED · {result.get('label', app)} "
                               f"(pid {result.get('pid', '?')})", "accent", timestamp=False)
+        if result.get("window_warning"):
+            self.view.append_line(f"{result['window_warning']}", "warn", timestamp=False)
         self.ctx.play("submit")
-        self._busy = False
-        self.send_button.setEnabled(True)
+        window = result.get("window") or {}
+        if then_type and window.get("title"):
+            self.view.append_line(
+                f"TYPING INTO · {window.get('title')} - approval needed", "dim",
+                timestamp=False)
+            self._type_into(window, then_type)
+            return
+        self._set_busy(False)
 
+    def _type_into(self, window: dict, text: str) -> None:
+        """Type ``text`` into an exact window, through the approval gate."""
+        client = getattr(self.ctx, "api", None)
+        if client is None:
+            self.view.append_line("Type it by hand: the ability boundary is "
+                                  "unavailable.", "warn", timestamp=False)
+            self._set_busy(False)
+            return
+        title = str(window.get("title", ""))
+        pid = int(window.get("pid") or 0)
+
+        def work():
+            return client.call("desktop.control", "text", value=text,
+                               title=title, pid=pid)
+
+        def done(value: dict):
+            chars = int(value.get("chars", 0)) if isinstance(value, dict) else 0
+            typed_into = value.get("window") if isinstance(value, dict) else title
+            self.view.append_line(
+                f"TYPED · {chars} characters into {typed_into or title}",
+                "accent", timestamp=False)
+            self.ctx.play("complete")
+            self._set_busy(False)
+
+        def failed(message: str):
+            self.view.append_line(f"Not typed: {message}", "danger", timestamp=False)
+            self.ctx.notify(f"typing refused: {message}", "warn")
+            self._set_busy(False)
+
+        from ..widgets.tasks import run_async
+        self._set_busy(True)
+        run_async(self, work, done, failed, name="zeus-chat-type")
+
+    def _type_plan(self, plan: dict) -> None:
+        """Act on "type X into WINDOW": the window is focused and verified first."""
+        client = getattr(self.ctx, "api", None)
+        window_name = str(plan.get("window") or "").strip()
+        text = str(plan.get("text") or "")
+        if client is None:
+            self.view.append_line("The ability boundary is unavailable; nothing was "
+                                  "typed.", "warn", timestamp=False)
+            self._set_busy(False)
+            return
+        self.view.append_line(f"TYPING INTO · {window_name} - approval needed",
+                              "dim", timestamp=False)
+
+        def work():
+            return client.call("desktop.control", "text", value=text,
+                               title=window_name)
+
+        def done(value: dict):
+            chars = int(value.get("chars", 0)) if isinstance(value, dict) else 0
+            typed_into = value.get("window") if isinstance(value, dict) else window_name
+            self.view.append_line(
+                f"TYPED · {chars} characters into {typed_into or window_name}",
+                "accent", timestamp=False)
+            self.ctx.play("complete")
+            self._set_busy(False)
+
+        def failed(message: str):
+            self.view.append_line(f"Not typed: {message}", "danger", timestamp=False)
+            self.ctx.notify(f"typing refused: {message}", "warn")
+            self._set_busy(False)
+
+        from ..widgets.tasks import run_async
+        self._set_busy(True)
+        run_async(self, work, done, failed, name="zeus-chat-type")
     def _agent_route(self, text: str) -> dict | None:
         """Ask the agent registry who owns this task (read-only, no execution).
 
@@ -600,8 +733,28 @@ class AssistantWorkspace(QWidget):
         self.view.append_line("", "dim", timestamp=False)
         self.view.append_line(f"YOU   {text}", "accent", timestamp=False)
 
+        # "open notepad and type X" / "type X into Notepad": the destination is
+        # named, so the input is aimed, never typed into whatever is focused.
+        typing_plan = _typing_plan(text)
+        if typing_plan is not None:
+            app = _local_app("open " + typing_plan["app"]) if typing_plan["app"] else ""
+            if typing_plan["app"] and not app:
+                self.view.append_line(
+                    f"I could not match {typing_plan['app']!r} to an installed "
+                    "program, so nothing was typed. Say the program name exactly "
+                    "as it appears in the Start Menu.", "warn", timestamp=False)
+                self._set_busy(False)
+                return
+            self._set_busy(True)
+            if app:
+                self._open_app(app, then_type=typing_plan["text"])
+            else:
+                self._type_plan(typing_plan)
+            return
+
         app = _local_app(text)
         if app:
+            self._set_busy(True)
             self._open_app(app)
             return
 

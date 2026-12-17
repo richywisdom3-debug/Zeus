@@ -304,7 +304,7 @@ Runtime files written by the standalone engine (`ai_config.json`, `zeus_memory.d
 | App shell | `app.py`, `main_window.py`, `context.py`, `theme.py`, `icons.py`, `audio.py`, `startup.py` | bootstrap, window/nav, context wiring, theming, audio cues |
 | API boundary | `api_boundary.py`, `api_backend.py` | capabilities, roles, rate limits, validation, audit, backend registration |
 | Approvals | `security.py`, `approval_channel.py`, workspace `approvals.py` | decision matrix, parked calls, single-use grants, consumer fan-out |
-| Machine control | `desktop_control.py`, workspace `control.py` | Win32 input/window/process/capture/command, every action gated |
+| Machine control | `desktop_control.py`, `launcher.py`, workspace `control.py` | Win32 input/window/process/capture/command, every action gated; each keyboard/pointer action names a **target window** that is focused and verified first (see §17.4), and programs launch from a curated list plus an installed-program index — never a shell |
 | Network API server | `api_server.py` | authenticated loopback HTTP adapter over the same boundary: bearer tokens (SHA-256 digests), roles, rate limits, body caps, per-request audit, `--serve` headless mode |
 | Traffic evidence | `traffic.py` | recording HTTP/HTTPS proxy, local CA, header redaction, body caps/truncation, SQLite evidence store, evidence links, JSON/HAR export |
 | Planner loop | `planner_loop.py` | durable campaigns/goals/intents/attempts/events, lease-claimed workers, dependencies, budgets, pause/resume/stop, restart recovery, scope+approval gating |
@@ -565,6 +565,29 @@ manager is built and re-probes only when dispatched with `{"refresh": true}`.
   honestly per platform.
 - **Integrity**: `ZEUS_v9.3.py` SHA-256 pinned in `zdeg.py`; self-protection baseline checks.
 
+### 17.4 Control accuracy — input reaches the intended window
+
+Typing into "whatever is focused" is how an assistant types into the wrong window. Every keyboard and
+pointer action therefore carries a **target**:
+
+- The target names a window by **title** (a case-insensitive substring) plus an optional **pid** or
+  handle. It is looked up afresh on every call, so a closed window can never have its recycled handle
+  addressed.
+- The window is restored and brought forward; ZEUS then waits for `GetForegroundWindow` to report it and
+  reads the title back from the OS. Only then is a key sent.
+- **No match, several matches, a refused focus, or a target that never reaches the front ⇒ the action
+  is refused** and audited as `<action>.refused`. ZEUS never falls back to the focused window.
+- A request without a target is rejected by the API boundary **before** a human is asked to approve it.
+- Text is typed exactly as written: capitals use an explicit `Shift`, lowercase letters and all
+  punctuation/symbols/Unicode are injected as the character itself (layout- and dead-key-proof), and a
+  Shift/Ctrl/Alt physically held by the operator is refused rather than silently inverting the case.
+- Programs launch from a curated table (with aliases) or from the installed-program index, matched by
+  exact name; an ambiguous name is refused, shells are never launchable, and nothing goes through a
+  shell.
+
+In the CONTROL workspace the target row supplies the window for every pointer button; in chat,
+"open notepad and type X" and "type X into WINDOW" resolve to an explicit target.
+
 ## 18. Reporting
 
 `zeus/reporting.py` builds reports **only from recorded state** (findings, operations, approvals
@@ -789,6 +812,11 @@ executed here).
 - **CONTROL reports "Windows only"**: `desktop_control` binds `user32.dll`; on other platforms it
   reports its error instead of pretending to work.
 - **A request looks wrong in APPROVALS**: reject it. The arguments shown are exactly what will run.
+- **"no target window" / "N windows match"**: pick the window with LIST WINDOWS and give the exact title
+  (add the pid when two windows share one). Typing without a target is refused by design (§17.4).
+- **"did not become the foreground window"**: Windows can withhold the foreground from a background
+  process. Click the window once and retry, or start ZEUS from the session you are driving; ZEUS will
+  not type into whatever is in front instead.
 - **Qt fails headless** (CI/SSH): `export QT_QPA_PLATFORM=offscreen` (or `set` on Windows cmd).
 - **AI offline / BitLLM errors**: ensure the BitLLM gateway is listening on `127.0.0.1:7778` or
   switch provider/model in Settings (`ai.provider`, `BITLLM_BASE_URL`). ZEUS keeps working
@@ -812,6 +840,10 @@ executed here).
 
 - **Machine control is Windows-only today.** `zeus/desktop_control.py` binds `user32.dll` through
   `ctypes`. On Linux/macOS the capability reports its error instead of pretending to work.
+- **Desktop control accuracy is verified against a fake Win32 layer, not a live desktop.** Typing
+  exactness, target resolution, focus verification and every refusal path are covered by tests; that a
+  real application receives the text, and that Windows grants the foreground to a real window, has not
+  been exercised here — it needs one supervised manual run.
 - **`desktop.command` and the engine deny-commands are pattern-based refusals, not a sandbox.**
   They stop the obvious destructive verbs; they are not a substitute for not approving something
   you do not want.
