@@ -1058,9 +1058,13 @@ class LiveHttpAssessor:
         # address we resolved ourselves (no second lookup, no rebinding window).
         hostname = parts.hostname or target.host
         if target.scheme == "https":
+            # The OS/bundled root set, not Python's incomplete default store:
+            # the live assessor was skipping every host whose issuer is absent
+            # there (example.com, 1.1.1.1) as "unverifiable".
+            from .trust import client_context
             connection = http.client.HTTPSConnection(
                 hostname, target.port, timeout=self.timeout,
-                context=ssl.create_default_context())
+                context=client_context())
             connection._create_connection = (  # type: ignore[attr-defined]
                 lambda _addr, _timeout=None, _source=None: (
                     socket.create_connection((address, target.port), self.timeout)))

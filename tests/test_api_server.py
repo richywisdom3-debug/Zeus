@@ -14,14 +14,14 @@ from zeus.api_server import NetworkApiServer, TokenStore
 
 def boundary():
     roles = {
-        "operator": ab.Role("operator", {"data.read", "data.write", "system.status.sample"}),
+        "operator": ab.Role("operator", {"data.read", "data.write", "system.status"}),
         "analyst": ab.Role("analyst", {"data.read"}),
         "agent": ab.Role("agent", {"data.read"}),
     }
     server = ab.ApiServer(roles=roles)
     server.register(ab.Permission("data.read", "read", ("get",)))
     server.register(ab.Permission("data.write", "write", ("put",), rate_limit=(2, 60.0)))
-    server.register(ab.Permission("system.status.sample", "status", ("sample",)))
+    server.register(ab.Permission("system.status", "status", ("sample",)))
 
     @server.expose("data.read", "get")
     def _get(key: str) -> str:
@@ -31,7 +31,7 @@ def boundary():
     def _put(key: str, value: str) -> dict:
         return {"key": key, "value": value}
 
-    @server.expose("system.status.sample", "sample")
+    @server.expose("system.status", "sample")
     def _sample() -> dict:
         return {"ok": True, "mode": "loopback"}
 
@@ -277,6 +277,29 @@ def test_http_results_match_the_in_process_boundary(workspace):
         status, body = call(server, "/api/v1/call", read("zz"), token=token)
         assert status == 200
         assert body["result"] == in_process
+    finally:
+        server.stop()
+
+
+def test_production_get_status_supports_issued_analyst_tokens(workspace):
+    from types import SimpleNamespace
+    from zeus.api_backend import build_backend
+
+    ctx = SimpleNamespace(
+        db=workspace["db"], config=workspace["config"],
+        telemetry=SimpleNamespace(
+            sample=lambda: SimpleNamespace(as_dict=lambda: {"hostname": "test-host"})))
+    production = build_backend(ctx, actor="operator",
+                               approvals=lambda *args: False).server
+    tokens = TokenStore(workspace["db"])
+    server = NetworkApiServer(production, tokens, db=workspace["db"])
+    server.start()
+    try:
+        token = tokens.issue("analyst")
+        status, body = call(server, "/api/v1/status", token=token, method="GET")
+        assert status == 200
+        assert body["capability"] == "system.status"
+        assert body["result"]["hostname"] == "test-host"
     finally:
         server.stop()
 

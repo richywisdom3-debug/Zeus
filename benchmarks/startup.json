@@ -1,22 +1,22 @@
 {
   "platform": "win32",
-  "qt_init_ms": 50.0,
-  "services_ms": 2079.4,
-  "window_ms": 3560.1,
-  "first_frame_ms": 5689.5,
-  "rss_mb_first": 135.0,
-  "rss_mb_last": 135.0,
-  "rss_mb_max": 135.0,
-  "growth_mb": 0.0,
+  "qt_init_ms": 10.4,
+  "services_ms": 561.0,
+  "window_ms": 1036.8,
+  "first_frame_ms": 1608.1,
+  "rss_mb_first": 137.7,
+  "rss_mb_last": 137.9,
+  "rss_mb_max": 137.9,
+  "growth_mb": 0.2,
   "samples": 12,
-  "close_ms": 3971.2,
+  "close_ms": 3331.8,
   "intelligence": {
-    "registry_ms": 0.196,
-    "evolution_lab_ms": 0.093,
-    "crypto_lab_ms": 0.006,
+    "registry_ms": 0.094,
+    "evolution_lab_ms": 0.047,
+    "crypto_lab_ms": 0.003,
     "genes": 37,
-    "promotion_ms": 6.719,
-    "workspace_refresh_ms": 229.837
+    "promotion_ms": 2.291,
+    "workspace_refresh_ms": 64.389
   },
   "note": "offscreen platform; software rasterisation"
 }

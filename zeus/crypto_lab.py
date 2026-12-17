@@ -62,7 +62,16 @@ def english_score(text: str) -> float:
     printable = sum(1 for ch in text if ch.isprintable() or ch in "\r\n\t") / len(text)
     punct = sum(1 for ch in text if not ch.isalnum() and ch not in " \r\n\t.,;:'\"-!?()") \
         / len(text)
-    score = frequency * 0.45 + word_bonus * 0.35 + printable * 0.2 - min(punct, 0.3)
+    # Normal prose almost never capitalises mid-word. A wrong XOR key byte
+    # that differs from the true one by a case bit flips capitals in and out
+    # of words while leaving every frequency count unchanged, so without this
+    # term those keys are indistinguishable from the right one.
+    flips = sum(1 for i in range(1, len(text))
+                if text[i].isupper() and text[i - 1].isalpha()
+                and not text[i - 1].isupper())
+    case_penalty = min(0.3, flips / max(1, len(text)) * 3.0)
+    score = (frequency * 0.45 + word_bonus * 0.35 + printable * 0.2
+             - min(punct, 0.3) - case_penalty)
     return round(max(0.0, min(1.0, score)), 4)
 
 
@@ -181,56 +190,197 @@ def _hamming(a: bytes, b: bytes) -> int:
     return sum(bin(x ^ y).count("1") for x, y in zip(a, b))
 
 
-def repeating_key_xor(data: bytes, max_key: int = 32) -> list[Candidate]:
-    """Recover the key length by normalised Hamming distance, then the key.
+def key_lengths(data: bytes, max_key: int = 32) -> list[tuple[float, int]]:
+    """Rank candidate repeating-XOR key lengths by coincidence evidence.
 
-    Normalised Hamming distance tends to pick a *divisor* of the true key length
-    when the key itself is periodic (``SECRET`` reports length 3). Each strong
-    candidate length is therefore also tested at 2× and 3×, and the winner is
-    chosen by the score of the fully decrypted text, not by the distance alone.
+    The statistic that separates a real period is the index of coincidence.
+    XOR with a repeated key preserves each plaintext column exactly, so for the
+    true period every column looks like English (IoC ~0.066) while other
+    alignments drift toward the random expectation (~0.038). Normalised Hamming
+    distance - the textbook first move - puts the true length below a hundred
+    wrong ones on short English samples, so it is only kept as a tie-breaker.
+
+    Multiples of the true length inherit the period exactly, so they are ranked
+    by the evidence *per key byte*: two periods that both explain the data are
+    the same amount of evidence, and the shorter key is the one to report.
     """
-    out: list[Candidate] = []
-    ranking: list[tuple[float, int]] = []
-    limit = min(max_key, max(2, len(data) // 4))
+    out: list[tuple[float, int]] = []
+    limit = min(int(max_key), max(2, len(data) // 6))
+    if limit < 1:
+        return out
     for size in range(1, limit + 1):
-        blocks = [data[i:i + size] for i in range(0, len(data) - size * 2 + 1, size)][:4]
-        if len(blocks) < 2:
+        columns = [data[column::size] for column in range(size)]
+        if min(len(column) for column in columns) < 4:
+            # Too few rows per column: the estimate would be noise, not evidence.
             continue
-        distances = [_hamming(blocks[i], blocks[i + 1]) / size
-                     for i in range(len(blocks) - 1)]
-        ranking.append((sum(distances) / len(distances), size))
-    sizes: list[int] = []
-    for _distance, size in sorted(ranking)[:4]:
-        for multiple in (1, 2, 3):
-            candidate_size = size * multiple
-            if candidate_size <= limit and candidate_size not in sizes:
-                sizes.append(candidate_size)
-    for size in sizes:
-        key = bytearray()
-        for column in range(size):
-            chunk = data[column::size]
-            scores = []
-            for candidate in range(256):
-                decoded = xor_bytes(chunk, bytes([candidate]))
-                scores.append((frequency_score(decoded), candidate))
-            key.append(max(scores)[1])
-        decoded = xor_bytes(data, bytes(key))
-        ok, score = looks_like_text(decoded)
-        printable = decoded.decode("utf-8", "replace")
-        # Canonicalise a key that is itself periodic (KEYKEY -> KEY): the
-        # shortest equivalent key is what an analyst wants to see.
-        canon = bytes(key)
-        for period in range(1, len(canon) // 2 + 1):
-            if len(canon) % period == 0 and \
-                    canon == canon[:period] * (len(canon) // period):
-                canon = canon[:period]
-                break
+        coincidence = sum(ce.index_of_coincidence(column) for column in columns)
+        coincidence /= size
+        out.append((round(coincidence, 6), size))
+    return sorted(out, key=lambda item: (-item[0], item[1]))
+
+
+#: Column IoC margin below the best estimate inside which a shorter key
+#: length is considered equally explanatory (noise between a true period and
+#: its multiples is a few thousandths; a wrong period sits ~0.02+ lower).
+_SPECIFICITY = 0.01
+
+
+def order_by_specificity(ranking: list[tuple[float, int]],
+                         cap: int = 10) -> list[int]:
+    """Best evidence first, but only accept short keys in second place.
+
+    "SECRET" and "SECRETSECRET" decrypt identically, so a multiple is never
+    more correct - yet a multiple can score marginally higher on a noisy
+    estimate. Raw column coincidence settles it: a divisor of the true period
+    explains only one key byte, so it collapses to noise and scores far lower.
+    """
+    raw = sorted(ranking, key=lambda item: (-item[0], item[1]))
+    if not raw:
+        return []
+    best = raw[0][0]
+    # The primary key length is the *smallest* one whose columns are as
+    # English-like as the best estimate. A wrong short length scores clearly
+    # below the true period, so the margin - not a divisor guess - is what
+    # keeps "SECRET" from being reported as "SECRETSECRET".
+    primary = raw[0][1]
+    for _evidence, size in sorted(ranking, key=lambda item: item[1]):
+        if _evidence >= best - _SPECIFICITY:
+            primary = size
+            break
+    order = [primary]
+    for evidence, size in raw:
+        if size in order or len(order) >= cap:
+            continue
+        shorter = [s for s in order if size % s == 0 and s < size]
+        if shorter:
+            # A multiple: only if it clearly explains more than its divisor.
+            divisor = max((e for e, s in raw if s == shorter[0]), default=0.0)
+            if evidence < divisor + _SPECIFICITY:
+                continue
+        order.append(size)
+    return order
+
+
+def _key_for_length(data: bytes, size: int) -> bytes:
+    """Recover one key byte per column, using the byte-level frequency model."""
+    key = bytearray()
+    for column in range(size):
+        chunk = data[column::size]
+        scores = []
+        for candidate in range(256):
+            decoded = xor_bytes(chunk, bytes([candidate]))
+            scores.append((frequency_score(decoded), -candidate, candidate))
+        key.append(max(scores)[2])
+        if len(key) >= len(data):
+            break
+    return bytes(key)
+
+
+def _canonical(key: bytes) -> bytes:
+    """The shortest key that produces the same keystream."""
+    canon = bytes(key)
+    for period in range(1, len(canon) // 2 + 1):
+        if len(canon) % period == 0 and canon == canon[:period] * (len(canon) // period):
+            return canon[:period]
+    return canon
+
+
+def _refine_key(data: bytes, key: bytes) -> bytes:
+    """Greedy per-column polish, judged on the whole decrypted text.
+
+    ``frequency_score`` picks each key byte from its column alone, where
+    equally common letters (t/u, e/a) are hard to separate. Re-deciding one
+    column at a time against the readability of the *full* plaintext lets a
+    whole word's evidence break the tie that a short column cannot.
+    """
+    if not data:
+        return key
+    best_key, best_score = key, looks_like_text(xor_bytes(data, key))[1]
+    # Greedy passes: deciding one column changes the context of the others
+    # (the first column is judged while the rest is still wrong), so repeat
+    # until a pass changes nothing.
+    for _pass in range(3):
+        changed = False
+        for position in range(len(key)):
+            chunk = data[position::len(key)]
+            if len(chunk) < 4:
+                continue
+            ranked = sorted(((frequency_score(xor_bytes(chunk, bytes([c]))), c)
+                             for c in range(256)), reverse=True)[:3]
+            for _score, candidate in ranked:
+                if candidate == best_key[position]:
+                    continue
+                trial = best_key[:position] + bytes([candidate]) + best_key[position + 1:]
+                score = looks_like_text(xor_bytes(data, trial))[1]
+                if score > best_score:
+                    best_key, best_score = trial, score
+                    changed = True
+        if not changed:
+            break
+    return best_key
+
+
+def best_key(data: bytes, size: int) -> tuple[bytes, float]:
+    """Recover and score one key of ``size`` bytes, trying merged columns too.
+
+    A period may be a multiple of the true key; when the size is not right the
+    per-column recovery still tends to produce a *periodic* key (a wrong byte
+    repeating every few columns). Decrypting with the shortest equivalent form
+    is then scored the same way, so a shorter candidate can win on merit rather
+    than on a length guess.
+    """
+    key = _key_for_length(data, size)
+    key = _refine_key(data, key)
+    candidates: list[bytes] = [key]
+    canon = _canonical(key)
+    if canon != key:
+        candidates.append(canon)
+    scored: list[tuple[bytes, float]] = []
+    for candidate in candidates:
+        decoded = xor_bytes(data, candidate)
+        readable, score = looks_like_text(decoded)
+        scored.append((candidate, score if readable else score * 0.5))
+    # Prefer more readable plaintext, then the shorter key, then the score.
+    scored.sort(key=lambda item: (ce.printable_ratio(xor_bytes(data, item[0])),
+                                  -len(item[0]), item[1]), reverse=True)
+    return scored[0]
+
+
+def repeating_key_xor(data: bytes, max_key: int = 32) -> list[Candidate]:
+    """Recover a repeating XOR key: rank periods, decrypt, then keep what reads.
+
+    Candidates are ranked by a blend of the plausibility of the *decrypted
+    text* and the period evidence for the key length: a wrong length still
+    decrypts to noise, but a near-periodic key (one byte off the true period)
+    decrypts to almost-readable text, and only the column coincidence of its
+    length tells the two apart.
+    """
+    ranking = key_lengths(data, max_key)
+    if not ranking:
+        return []
+    evidence = {size: coincidence for coincidence, size in ranking}
+    tried: list[int] = []
+    for size in order_by_specificity(ranking):
+        if size not in tried:
+            tried.append(size)
+    out: list[Candidate] = []
+    for size in tried:
+        key, score = best_key(data, size)
+        decoded = xor_bytes(data, key)
+        # English-like column IoC is ~0.066; scale the period evidence to 0..1.
+        period_score = min(1.0, evidence.get(size, 0.0) / 0.066)
+        blended = round(0.75 * score + 0.25 * period_score, 4)
         out.append(Candidate("repeating-key XOR",
-                             printable, score if ok else score * 0.5, "hypothesis",
-                             f"key length {len(canon)}, printable "
+                             decoded.decode("utf-8", "replace"),
+                             blended, "hypothesis",
+                             f"key length {len(key)}, printable "
                              f"{ce.printable_ratio(decoded):.2f}",
-                             key=canon.hex()))
-    return sorted(out, key=lambda c: c.score, reverse=True)[:4]
+                             key=key.hex()))
+    # Near-periodic keys differ from the true one in one byte and decrypt to
+    # almost the same text, so their scores tie at rounding precision; the
+    # shortest equivalent key is the meaningful answer.
+    out.sort(key=lambda c: (round(c.score, 2), -len(c.key) // 2), reverse=True)
+    return out[:4]
 
 
 def caesar(data: bytes) -> list[Candidate]:

@@ -30,6 +30,22 @@ def test_in_scope_target_is_permitted_without_a_prompt(scope, workspace):
     assert workspace["approvals"].pending() == []
 
 
+def test_a_bare_ip_target_matches_a_cidr_rule_without_resolution(scope, workspace):
+    # When the target already is an IP literal it is also the resolved evidence:
+    # requiring a separate ips=[...] made a /16 allowlist reject its own hosts.
+    for target in ("10.10.4.4", "https://10.10.4.4/one"):
+        decision = scope.authorise(workspace["project_id"], target, "scan", "T1")
+        assert decision.decision == PERMIT, target
+        assert decision.classification == "ALLOWLISTED", target
+    assert workspace["approvals"].pending() == []
+
+
+def test_a_denylisted_ip_still_blocks_without_an_explicit_ips_list(scope, workspace):
+    decision = scope.authorise(workspace["project_id"], "10.10.9.9", "scan", "T0")
+    assert decision.decision == BLOCK
+    assert decision.classification == "DENYLISTED"
+
+
 def test_out_of_scope_target_requires_human_approval(scope, workspace):
     decision = scope.authorise(workspace["project_id"], "192.0.2.10", "scan", "T1",
                                ips=["192.0.2.10"])

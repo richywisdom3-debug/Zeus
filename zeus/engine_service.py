@@ -609,9 +609,39 @@ class EngineService:
             return cached
         with Timer(self.metrics, "cert_probe"):
             result = self.engine.cert_probe(host, port)
+            if not result.get("ok") and "cert verify failed" in str(result.get("error", "")):
+                # The engine builds its own context from Python's default store,
+                # which is incomplete on this host (example.com and 1.1.1.1 both
+                # fail while Google and PyPI verify). Retry once against the
+                # operating system's roots: still verified, never CERT_NONE.
+                result = self._cert_probe_with_trust(host, port, result)
         if result.get("ok"):
             self._probe_cache.set(cache_key, result)
         return result
+
+    @staticmethod
+    def _cert_probe_with_trust(host: str, port: int, original: dict) -> dict:
+        import socket
+
+        from .trust import client_context
+        out = dict(original)
+        try:
+            context = client_context()
+            with socket.create_connection((host, port), timeout=8.0) as raw:
+                with context.wrap_socket(raw, server_hostname=host) as tls:
+                    cert = tls.getpeercert() or {}
+                    out.update({
+                        "ok": True, "version": tls.version() or "",
+                        "subject": str(cert.get("subject", "")),
+                        "issuer": str(cert.get("issuer", "")),
+                        "expires": cert.get("notAfter", ""),
+                        "error": "",
+                        "verified_against": "os-or-bundled-roots",
+                    })
+        except Exception as exc:
+            out["error"] = (f"{original.get('error') or 'cert verify failed'}; "
+                            f"retry with ZEUS trust store: {exc}")
+        return out
 
     def performance(self) -> dict[str, Any]:
         """Live metrics for the SYSTEM workspace and the benchmark harness."""

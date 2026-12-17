@@ -10,11 +10,12 @@ import argparse
 import logging
 import os
 import sys
+import threading
 import traceback
 from contextlib import suppress
 from pathlib import Path
 
-from PySide6.QtCore import Qt, QTimer
+from PySide6.QtCore import Qt, QtMsgType, QTimer, qInstallMessageHandler
 from PySide6.QtGui import QIcon
 from PySide6.QtWidgets import QApplication, QMessageBox
 
@@ -61,7 +62,11 @@ def _parse(argv: list[str]) -> tuple[argparse.Namespace, list[str]]:
     parser.add_argument("--host", default="127.0.0.1", help="API bind address (default loopback)")
     parser.add_argument("--port", type=int, default=8765, help="API port")
     parser.add_argument("--remote", action="store_true",
-                        help="explicitly permit non-loopback plaintext HTTP")
+                        help="explicitly permit non-loopback HTTP")
+    parser.add_argument("--api-tls", action="store_true",
+                        help="serve the network API over TLS (self-signed certificate "
+                             "provisioned under the data directory unless api.tls_cert/"
+                             "api.tls_key are set)")
     parser.add_argument("--settings", action="store_true",
                         help="open the settings dialog after startup")
     parser.add_argument("--enable-operator-shell", action="store_true",
@@ -87,6 +92,58 @@ def _configure_logging() -> None:
     root_logger.setLevel(logging.INFO)
     if not any(isinstance(h, logging.FileHandler) for h in root_logger.handlers):
         root_logger.addHandler(handler)
+    install_crash_reporting()
+
+
+def install_crash_reporting(log_file: Path | None = None) -> None:
+    """Record uncaught exceptions instead of losing them.
+
+    Tomorrow's failure mode: the launchers start ZEUS with ``pythonw``, which
+    has no console, so an exception during start-up used to kill the process
+    with nothing on screen and nothing on disk - the window simply never
+    appeared. Every uncaught exception and every Qt slot exception is now
+    written to ``zeus-crash.log`` and the same line is logged.
+    """
+    target = Path(log_file) if log_file else data_dir() / "zeus-crash.log"
+    crash_log = logging.getLogger("zeus.crash")
+    if getattr(crash_log, "_installed", False):
+        return
+    crash_log.setLevel(logging.ERROR)
+    crash_log.propagate = False
+    try:
+        target.parent.mkdir(parents=True, exist_ok=True)
+        handler = logging.FileHandler(target, encoding="utf-8")
+        handler.setFormatter(logging.Formatter("%(asctime)s %(message)s"))
+        crash_log.addHandler(handler)
+    except Exception:  # a read-only data directory must not block start-up
+        handler = logging.StreamHandler(sys.stderr)
+        crash_log.addHandler(handler)
+
+    def _excepthook(kind, value, tb) -> None:
+        detail = "".join(traceback.format_exception(kind, value, tb))
+        if issubclass(kind, KeyboardInterrupt):
+            return
+        crash_log.error("uncaught exception\n%s", detail)
+        log.error("uncaught exception\n%s", detail)
+
+    def _thread_hook(args) -> None:
+        detail = "".join(traceback.format_exception(args.exc_type, args.exc_value,
+                                                    args.exc_traceback))
+        crash_log.error("uncaught exception in thread %s\n%s",
+                        getattr(args.thread, "name", "?"), detail)
+
+    def _qt_hook(mode, context, message) -> None:
+        # Handled/recursed WARNINGs are Qt's own chatter; only fatal messages
+        # (which would terminate the process silently under pythonw) are kept.
+        if mode == QtMsgType.QtFatalMsg:
+            crash_log.error("Qt fatal: %s", message)
+
+    sys.excepthook = _excepthook
+    qInstallMessageHandler(_qt_hook)
+    if hasattr(threading, "excepthook"):
+        threading.excepthook = _thread_hook
+    crash_log._installed = True
+    log.info("crash reporting writes uncaught exceptions to %s", target)
 
 
 def _forward_to_engine(argv: list[str]) -> int:
@@ -141,7 +198,22 @@ def build_context(app: QApplication) -> tuple[AppContext, OperationController]:
                      telemetry=telemetry, audio=audio, secrets=secrets, ai=ai,
                      theme_manager=theme_manager)
     from .validation import ValidationService
-    ctx.validation = ValidationService(db, ctx.scope, ctx.project_id, engine=ctx.engine)
+    # Campaign planning uses the loaded local model when one is reachable, and
+    # the deterministic link follower when it is not. Either way the model can
+    # only *propose* steps: ExecutionScope still adjudicates every request, so
+    # this changes planning quality, never authority.
+    planner = None
+    if cfg_bool(ctx, "ai.planning", True):
+        try:
+            from .ai_planner import AIPlanner
+            planner = AIPlanner(
+                ai, max_steps=int(config.get("ai.plan_steps", 4) or 4),
+                call_budget=int(config.get("ai.plan_calls", 3) or 3))
+        except Exception:
+            log.warning("AI campaign planning unavailable; using the deterministic planner",
+                        exc_info=True)
+    ctx.validation = ValidationService(db, ctx.scope, ctx.project_id, engine=ctx.engine,
+                                       planner=planner)
     # The gate must reach the engine: a decision taken in APPROVALS resumes the
     # campaign it authorised even when no worker thread was waiting for it.
     # The desktop approval channel is installed beside it, not instead of it.
@@ -221,21 +293,41 @@ def main(argv: list[str] | None = None) -> int:
         app.setWindowIcon(QIcon(str(icon_path)))
 
     _configure_logging()
+    # One instance per data directory, enforced here rather than only in the
+    # launcher: a second ``python -m zeus`` would otherwise open the same
+    # database and compete for the same API port. The lock is a kernel lock, so
+    # it dies with the process and never needs cleaning up by hand.
+    from .single_instance import AlreadyRunning, acquire as acquire_instance
+    try:
+        instance = acquire_instance(data_dir())
+    except AlreadyRunning as exc:
+        log.warning("not starting: %s", exc)
+        print(f"ZEUS is already running: {exc}", file=sys.stderr, flush=True)
+        with suppress(Exception):
+            QMessageBox(QMessageBox.Icon.Information, "ZEUS is already running",
+                        str(exc), parent=None).exec()
+        return 3
     try:
         ctx, controller = build_context(app)
+        # One-machine switch for the approved command shell (Tier B) was handled
+        # before QApplication above; a data setting, never a code default.
+        if args.serve:
+            code = _serve(ctx, args)
+            instance.release()
+            return code
+        window = MainWindow(ctx, controller)
     except Exception as exc:
+        # A start-up failure must be visible. Started from the desktop launcher
+        # there is no console, so the dialog and the crash log are the only
+        # report the operator gets; silently returning 1 looked like "it does
+        # not open".
         log.exception("startup failed")
-        QMessageBox.critical(None, "ZEUS failed to start",
-                            f"{type(exc).__name__}: {exc}\n\n"
-                            f"Logs: {data_dir() / 'zeus-app.log'}")
+        _report_startup_failure(app, exc)
+        with suppress(Exception):
+            shutdown(locals().get("ctx"))
+        instance.release()
         return 1
 
-    # One-machine switch for the approved command shell (Tier B) was handled
-    # before QApplication above; a data setting, never a code default.
-    if args.serve:
-        return _serve(ctx, args)
-
-    window = MainWindow(ctx, controller)
     window.show()
     if args.settings:
         QTimer.singleShot(0, window.open_settings)
@@ -272,7 +364,63 @@ def main(argv: list[str] | None = None) -> int:
     try:
         return app.exec()
     finally:
+        # Rolls back EVERY object the launch built (window, overlays, timers)
+        # before the services are released, so a failed run leaves nothing
+        # holding the database or racing the next one.
+        with suppress(Exception):
+            app.processEvents()
         shutdown(ctx)
+        instance.release()
+
+
+def _report_startup_failure(app: QApplication, exc: BaseException) -> None:
+    """Show the start-up error and keep it on disk, even without a console."""
+    detail = "".join(traceback.format_exception(type(exc), exc, exc.__traceback__))
+    with suppress(Exception):
+        logging.getLogger("zeus.crash").error("start-up failed\n%s", detail)
+    lines = [line for line in detail.strip().splitlines() if line.strip()]
+    tail = "\n".join(lines[-6:]) if lines else f"{type(exc).__name__}: {exc}"
+    message = (f"{type(exc).__name__}: {exc}\n\n"
+               f"Logs: {data_dir() / 'zeus-app.log'}\n"
+               f"       {data_dir() / 'zeus-crash.log'}")
+    try:
+        from PySide6.QtCore import QThread
+        if QThread.currentThread() is app.thread():
+            box = QMessageBox(QMessageBox.Icon.Critical, "ZEUS failed to start",
+                              message, parent=None)
+            box.setDetailedText(tail)
+            box.setWindowFlag(Qt.WindowType.WindowStaysOnTopHint, True)
+            box.setModal(True)
+            box.show()
+            box.raise_()
+            app.processEvents()
+            box.exec()
+            return
+    except Exception:
+        log.warning("could not show the start-up error dialog", exc_info=True)
+    print(message, file=sys.stderr, flush=True)
+
+
+def _api_tls(ctx, args) -> tuple[str, str]:
+    """Cert/key for the API listener, or ``("", "")`` for plaintext loopback.
+
+    ``--api-tls`` or ``api.tls = true`` turns encryption on. An explicit
+    ``api.tls_cert``/``api.tls_key`` pair is used as-is; otherwise ZEUS
+    provisions its own self-signed pair under the data directory, so the switch
+    never needs a certificate authority to already exist.
+    """
+    from .tls import ensure_self_signed
+
+    enabled = bool(getattr(args, "api_tls", False)) or cfg_bool(ctx, "api.tls", False)
+    if not enabled:
+        return "", ""
+    cert = str(ctx.config.get("api.tls_cert", "") or "")
+    key = str(ctx.config.get("api.tls_key", "") or "")
+    if cert and key:
+        return cert, key
+    cert_path, key_path = ensure_self_signed(data_dir() / "api",
+                                             hosts=(getattr(args, "host", "") or "",))
+    return str(cert_path), str(key_path)
 
 
 def _serve(ctx, args) -> int:
@@ -287,8 +435,10 @@ def _serve(ctx, args) -> int:
         return 1
     store = TokenStore(ctx.db)
     token = _api_token(store)
+    tls_cert, tls_key = _api_tls(ctx, args)
     server = NetworkApiServer(client.server, store, host=args.host, port=args.port,
-                              allow_remote=args.remote, db=ctx.db)
+                              allow_remote=args.remote, db=ctx.db,
+                              tls_cert=tls_cert, tls_key=tls_key)
     stopped = threading.Event()
     previous = signal.getsignal(signal.SIGINT)
     signal.signal(signal.SIGINT, lambda *_: stopped.set())
@@ -299,6 +449,10 @@ def _serve(ctx, args) -> int:
         print(f"ZEUS API bearer token: {token}", flush=True)
         print(f"ZEUS API token file: {data_dir() / 'api-token.txt'}", flush=True)
         print(f"ZEUS API listening on {server.url}", flush=True)
+        if server.ssl_context is not None:
+            from .tls import fingerprint
+            print(f"ZEUS API TLS certificate: {tls_cert} "
+                  f"(sha256 {fingerprint(tls_cert)})", flush=True)
         while not stopped.wait(0.25):
             pass
         return 0
@@ -355,9 +509,11 @@ def _start_embedded_api(ctx, args) -> None:
     try:
         store = TokenStore(ctx.db)
         _api_token(store)
+        tls_cert, tls_key = _api_tls(ctx, args)
         server = NetworkApiServer(client.server, store,
                                   host=args.host, port=args.port,
-                                  allow_remote=args.remote, db=ctx.db)
+                                  allow_remote=args.remote, db=ctx.db,
+                                  tls_cert=tls_cert, tls_key=tls_key)
         server.start()
     except Exception as exc:
         log.warning("network API failed to start: %s", exc, exc_info=True)

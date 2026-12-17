@@ -108,7 +108,9 @@ def v10_measurements(ctx, project_id: str, client) -> list[dict]:
         ctx.db, scope, project_id,
         sender=lambda url, timeout, limit: {"url": url, "status": 200,
                                             "headers": {}, "body_bytes": b""})
-    campaign = campaigns.create("Benchmark campaign", "https://lab.example.test/one",
+    # An allowlisted target keeps the campaign in ``pending``: goals may only be
+    # enqueued before a run starts, and the benchmark measures enqueue itself.
+    campaign = campaigns.create("Benchmark campaign", "https://10.10.4.4/one",
                                 budget_seconds=30)
     counter = {"n": 0}
 
@@ -131,7 +133,8 @@ def v10_measurements(ctx, project_id: str, client) -> list[dict]:
                 warmup=50, samples=500),
         measure("coverage_query_indexed", "durable-sqlite",
                 lambda: graph.coverage(project_id=project_id), warmup=10, samples=100,
-                notes="counters via indexed aggregates + bounded 200-asset page"),
+                notes="repeat refresh: validated coverage cache (three index counts) "
+                      "plus bounded 200-asset page; a cold scan is not claimed here"),
         measure("traffic_metadata_insert", "durable-sqlite",
                 lambda: traffic.record("GET", unique("traffic"), status=200),
                 warmup=20, samples=200, notes="evidence row insert, empty bodies"),

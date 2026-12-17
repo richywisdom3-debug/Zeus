@@ -44,6 +44,20 @@ def _fmt(value) -> str:
     return str(value)
 
 
+def _severity(value) -> str:
+    """Canonical severity bucket. Unknown or blank values fall back to info so every
+    finding is counted in exactly one bucket and the summaries always add up."""
+    key = str(value or "").strip().lower()
+    return key if key in SEVERITY_ORDER else "info"
+
+
+def _csv_cell(value) -> str:
+    """Neutralise spreadsheet formula injection. Target-controlled text beginning with
+    a formula trigger is prefixed so Excel/LibreOffice show it as text, not code."""
+    text = "" if value is None else str(value)
+    return "'" + text if text[:1] in ("=", "+", "-", "@", "\t", "\r") else text
+
+
 def collect(db, project_id: str, report_id: str | None = None) -> dict:
     with db.transaction() as conn:
         project = conn.execute("SELECT * FROM projects WHERE id=?",
@@ -67,6 +81,7 @@ def collect(db, project_id: str, report_id: str | None = None) -> dict:
         project_data["deny"] = project_data.get("deny_json") or "[]"
     findings = [dict(row) for row in findings]
     for finding in findings:
+        finding["severity"] = _severity(finding.get("severity"))
         if "created" not in finding:
             finding["created"] = finding.get("ts", "")
         if "status" not in finding:
@@ -362,9 +377,9 @@ def render_pdf(data: dict, kind: str, subtitle: str = "") -> bytes:
         rows = [["Recorded", "Kind", "Reference", "SHA-256"]]
         for item in evidence[:200]:
             rows.append([_fmt(item.get("created"))[:19], _fmt(item.get("kind")),
-                         Paragraph(html.escape(str(item.get("reference") or ""))[:90],
+                         Paragraph(html.escape(str(item.get("reference") or "")[:90]),
                                    styles["cell"]),
-                         Paragraph(html.escape(str(item.get("sha256") or ""))[:32],
+                         Paragraph(html.escape(str(item.get("sha256") or "")[:32]),
                                    styles["cellm"])])
         table = Table(rows, colWidths=[30 * mm, 20 * mm, doc.width - 82 * mm, 32 * mm],
                       repeatRows=1)
@@ -399,7 +414,7 @@ def render_html(data: dict, kind: str, subtitle: str = "") -> str:
             f"<div class=\"note\">{html.escape(finding.get('description') or '')}</div>"
             f"<div class=\"fix\">{html.escape(finding.get('remediation') or '')}</div></td>"
             f"<td>{html.escape(str(finding.get('asset') or '—'))}</td>"
-            f"<td>{html.escape(str(finding.get('confidence') or '—'))}</td>"
+            f"<td>{html.escape(_fmt(finding.get('confidence')))}</td>"
             f"<td>{html.escape(str(finding.get('created') or '—'))[:19]}</td>"
             "</tr>")
     chips = "".join(
@@ -501,7 +516,7 @@ def render_markdown(data: dict, kind: str, subtitle: str = "") -> str:
                      f"{finding.get('title', '')}")
         lines.append("")
         lines.append(f"- Asset: {finding.get('asset') or '—'}")
-        lines.append(f"- Confidence: {finding.get('confidence') or '—'}")
+        lines.append(f"- Confidence: {_fmt(finding.get('confidence'))}")
         lines.append(f"- Recorded: {finding.get('created') or '—'}")
         if finding.get("description"):
             lines += ["", str(finding["description"]).strip()]
@@ -528,12 +543,12 @@ def render_csv(data: dict) -> str:
     writer.writerow(["severity", "title", "asset", "confidence", "status",
                      "created", "description", "remediation", "reference"])
     for finding in data.get("findings", []):
-        writer.writerow([finding.get("severity"), finding.get("title"),
-                         finding.get("asset"), finding.get("confidence"),
-                         finding.get("status"), finding.get("created"),
-                         (finding.get("description") or "").replace("\n", " "),
-                         (finding.get("remediation") or "").replace("\n", " "),
-                         finding.get("reference")])
+        writer.writerow([_csv_cell(finding.get("severity")), _csv_cell(finding.get("title")),
+                         _csv_cell(finding.get("asset")), _csv_cell(finding.get("confidence")),
+                         _csv_cell(finding.get("status")), _csv_cell(finding.get("created")),
+                         _csv_cell((finding.get("description") or "").replace("\n", " ")),
+                         _csv_cell((finding.get("remediation") or "").replace("\n", " ")),
+                         _csv_cell(finding.get("reference"))])
     return buffer.getvalue()
 
 

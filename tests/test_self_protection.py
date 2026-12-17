@@ -21,10 +21,37 @@ def tree(tmp_path):
 
 @pytest.fixture()
 def db():
+    """The real audit table, columns and all.
+
+    This fixture used to invent a table named ``audit_log``. The application
+    has never created one - ``Database.audit`` writes ``audit`` - so the tests
+    were green while every real posture report said "audit log cannot be read".
+    """
     connection = sqlite3.connect(":memory:")
-    connection.execute("CREATE TABLE audit_log (id INTEGER PRIMARY KEY, entry TEXT)")
+    connection.row_factory = sqlite3.Row
+    connection.execute(
+        "CREATE TABLE audit(id INTEGER PRIMARY KEY AUTOINCREMENT, ts TEXT NOT NULL,"
+        " actor TEXT NOT NULL, event TEXT NOT NULL, detail TEXT NOT NULL,"
+        " prev_hash TEXT NOT NULL, hash TEXT NOT NULL)")
     yield connection
     connection.close()
+
+
+def _append_audit(connection, actor="tester", event="test.event", detail="{}"):
+    """Append one correctly chained row, the way Database.audit does."""
+    import hashlib
+
+    from zeus.database import utcnow
+
+    row = connection.execute("SELECT hash FROM audit ORDER BY id DESC LIMIT 1").fetchone()
+    previous = row["hash"] if row else "GENESIS"
+    stamp = utcnow()
+    digest = hashlib.sha256(
+        f"{previous}|{stamp}|{actor}|{event}|{detail}".encode("utf-8")).hexdigest()
+    connection.execute(
+        "INSERT INTO audit(ts,actor,event,detail,prev_hash,hash) VALUES(?,?,?,?,?,?)",
+        (stamp, actor, event, detail, previous, digest))
+    connection.commit()
 
 
 # ---------------------------------------------------------------- integrity
@@ -174,15 +201,45 @@ def test_empty_audit_log_is_reported(db):
 
 
 def test_broken_chain_is_critical(db):
-    db.execute("INSERT INTO audit_log (entry) VALUES ('x')")
+    _append_audit(db)
     findings = sp.audit_audit_chain(db, lambda _db: (False, "link 4 mismatch"))
     assert findings[0].code == "audit-chain-broken"
     assert findings[0].severity == "critical"
 
 
 def test_intact_chain_is_accepted(db):
-    db.execute("INSERT INTO audit_log (entry) VALUES ('x')")
+    _append_audit(db)
     assert sp.audit_audit_chain(db, lambda _db: (True, "ok")) == []
+
+
+def test_the_real_table_is_verified_without_a_verifier(db):
+    """The chain is checked from the rows themselves, not just counted."""
+    _append_audit(db, event="one")
+    _append_audit(db, event="two")
+    assert sp.audit_audit_chain(db) == []
+
+
+def test_tampering_with_a_real_row_is_detected(db):
+    _append_audit(db, event="one")
+    _append_audit(db, event="two")
+    db.execute("UPDATE audit SET event='rewritten' WHERE id=1")
+    db.commit()
+    findings = sp.audit_audit_chain(db)
+    assert [f.code for f in findings] == ["audit-chain-broken"]
+    assert findings[0].severity == "critical"
+
+
+def test_the_application_database_is_read_through_its_own_table(tmp_path):
+    """Regression: posture must read ``audit``, the table ZEUS actually writes."""
+    from zeus.database import Database
+
+    database = Database(tmp_path / "zeus.db")
+    try:
+        database.audit("tester", "posture.probe", {"ok": True})
+        findings = sp.audit_audit_chain(database.conn)
+        assert [f.code for f in findings] == [], [f.code for f in findings]
+    finally:
+        database.close()
 
 
 def test_missing_audit_table_is_critical():
@@ -199,7 +256,7 @@ def test_missing_audit_table_is_critical():
 def test_clean_installation_scores_hardened(tree, db):
     monitor = sp.IntegrityMonitor(db, tree)
     monitor.record_baseline()
-    db.execute("INSERT INTO audit_log (entry) VALUES ('x')")
+    _append_audit(db)
     report = sp.assess(db, tree, {}, chain_verifier=lambda _db: (True, "ok"))
     assert report.score() == 1.0
     assert report.verdict() == "hardened"

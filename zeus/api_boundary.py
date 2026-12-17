@@ -100,6 +100,10 @@ DEFAULT_ROLES = {
         "engine.scope", "gating.pending", "agent.status", "system.status",
         "agent.specialized",
     }),
+    # Read-only HTTP observer for tokens explicitly issued with the analyst role.
+    # This is a capability grant, so its sample and process-list methods share
+    # the same read-only boundary as the operator. No execution is granted.
+    "analyst": Role("analyst", {"system.status"}),
     # Read-only observer: dashboards, exports, external viewers.
     "observer": Role("observer", {"system.status", "agent.status",
                                   "traffic.evidence", "campaign.read",
@@ -309,12 +313,10 @@ class ApiServer:
         self._handlers: dict[str, dict[str, Callable[..., Any]]] = {}
         self._permissions: dict[str, Permission] = {}
         self._rate: dict[tuple[str, str], _RateState] = {}
+        # Rate decisions are atomic in _check_rate; no stale decision cache.
         self._lock = threading.RLock()
         self._approvals = approvals
         self._clock = clock
-        # (key, second, window_start, count) of the most recent rate decision,
-        # so a burst of identical calls does not take the lock every time.
-        self._rate_quick: tuple | None = None
         # Memoised (permission, handler) per (actor, capability, method).
         self._resolved: dict[tuple[str, str, str], tuple] = {}
 
@@ -423,30 +425,19 @@ class ApiServer:
         limit, window = permission.rate_limit
         key = (actor, capability)
         now = self._clock()
-        quick = self._rate_quick
-        if quick is not None and quick[0] == key:
-            _, seen, start, count = quick
-            # Fast path: the last decision was about this exact key, inside the
-            # same window, and left room for one more. ``seen <= now`` proves the
-            # window it opened is still open, so the count simply advances.
-            if start <= now < start + window and seen <= now and count < limit:
-                self._rate_quick = (key, now, start, count + 1)
-                with self._lock:
-                    self._rate[key] = _RateState(start, count + 1)
-                return
+        # Check and increment under one lock. A cached "last decision" cannot
+        # be the authority: another caller may consume the remaining allowance
+        # between that decision and this call.
         with self._lock:
             state = self._rate.get(key)
             if state is None or now - state.window_start >= window:
                 self._rate[key] = _RateState(now, 1)
-                self._rate_quick = (key, now, now, 1)
                 return
             if state.count >= limit:
                 raise RateLimited(
                     f"{capability} allows {limit} calls per {window:.0f}s; "
                     f"{state.count} already made")
-            count = state.count + 1
-            self._rate[key] = _RateState(state.window_start, count)
-            self._rate_quick = (key, now, state.window_start, count)
+            self._rate[key] = _RateState(state.window_start, state.count + 1)
 
     def call(self, actor: str, capability: str, method: str,
              arguments: dict[str, Any] | None = None,

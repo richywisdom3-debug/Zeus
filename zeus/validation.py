@@ -19,12 +19,15 @@ log = logging.getLogger("zeus.validation")
 
 class ValidationService:
     def __init__(self, db: Database, scope, project_id: str, *, engine=None,
-                 approvals=None):
+                 approvals=None, planner=None):
         self.db, self.scope, self.project_id = db, scope, project_id
         self.engine = engine
         self.approvals = approvals if approvals is not None else getattr(scope, "approvals", None)
         self.recorder = TrafficRecorder(db, project_id, scope=scope)
-        self.manager = CampaignManager(db, scope, project_id, engine=engine)
+        # ``planner`` is the campaign planner: the deterministic one by default,
+        # or a model-assisted planner that can only propose, never permit.
+        self.manager = CampaignManager(db, scope, project_id, engine=engine,
+                                       planner=planner)
 
     def install(self) -> None:
         """Make this service a consumer of every resolved approval."""
@@ -54,7 +57,8 @@ class ValidationService:
         if not project_id or project_id == self.project_id:
             return self
         service = ValidationService(self.db, self.scope, project_id, engine=self.engine,
-                                    approvals=self.approvals)
+                                    approvals=self.approvals,
+                                    planner=self.manager.planner)
         for callback in list(self.manager.finding_hooks):
             service.on_finding_recorded(callback)
         return service

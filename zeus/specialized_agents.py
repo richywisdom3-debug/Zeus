@@ -1530,13 +1530,22 @@ def _opsec_handlers(ctx: Any, manager: "AgentManager") -> dict[str, Callable]:
 # --------------------------------------------------------------------------- handlers: qa
 
 def _qa_handlers(ctx: Any, manager: "AgentManager") -> dict[str, Callable]:
-    def status(params: dict[str, Any]) -> dict[str, Any]:
-        root = _repo_root()
+    root = _repo_root()
+
+    def _snapshot() -> dict[str, Any]:
         return {"root": str(root),
                 "python": sys.version.split()[0],
                 "package": (root / "zeus").is_dir(),
                 "engine": (root / "ZEUS_v9.3.py").is_file(),
                 "pytest": (root / "tests").is_dir()}
+
+    status_snapshot = _snapshot()
+
+    def status(params: dict[str, Any]) -> dict[str, Any]:
+        nonlocal status_snapshot
+        if params.get("refresh"):
+            status_snapshot = _snapshot()
+        return dict(status_snapshot)
 
     def zdeg(params: dict[str, Any]) -> dict[str, Any]:
         root = _package_root(_text(params, "root") or ".")

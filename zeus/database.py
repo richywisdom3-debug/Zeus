@@ -297,6 +297,13 @@ class Database:
         self.path = Path(path)
         self.path.parent.mkdir(parents=True, exist_ok=True)
         self.lock = threading.RLock()
+        # Batch depth is per thread: a batch holds the connection lock for its
+        # whole duration, so another thread's writes must never be folded into
+        # (and possibly rolled back with) someone else's unit of work.
+        self._batch_local = threading.local()
+        # Process-unique identity. ``id(self)`` is reused after collection and
+        # must not key a cache that outlives a database.
+        self.uid = uuid.uuid4().hex
         self.close_error = ""
         self.conn = sqlite3.connect(str(self.path), check_same_thread=False, timeout=30)
         self.conn.row_factory = sqlite3.Row
@@ -394,18 +401,18 @@ class Database:
         one batch and made durable once. Nesting is safe: only the outermost
         batch commits, and an inner failure propagates to it and rolls back.
         """
-        depth = getattr(self, "_batch_depth", 0)
+        depth = getattr(self._batch_local, "depth", 0)
         with self.lock:
-            self._batch_depth = depth + 1
+            self._batch_local.depth = depth + 1
             try:
                 yield self.conn
             except Exception:
-                self._batch_depth = depth
+                self._batch_local.depth = depth
                 if depth == 0:
                     self.conn.rollback()
                 raise
             else:
-                self._batch_depth = depth
+                self._batch_local.depth = depth
                 if depth == 0:
                     self.conn.commit()
 
@@ -430,7 +437,7 @@ class Database:
         and its flush boundary is respected.
         """
         with self.lock:
-            if getattr(self, "_batch_depth", 0):
+            if getattr(self._batch_local, "depth", 0):
                 yield self.conn
                 return
             conn = self.conn
@@ -446,7 +453,7 @@ class Database:
 
     @contextmanager
     def transaction(self) -> Iterator[sqlite3.Connection]:
-        if getattr(self, "_batch_depth", 0):
+        if getattr(self._batch_local, "depth", 0):
             # Inside a batch the work is committed once, by the outer scope.
             yield self.conn
             return

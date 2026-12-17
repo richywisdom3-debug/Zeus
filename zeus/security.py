@@ -237,6 +237,11 @@ class ApprovalEngine:
         try:
             host = normalise_host(target)
             ips = [str(i) for i in (ips or []) if i]
+            # A bare IP target needs no resolution to match a CIDR rule. Without
+            # this the common "allowlist a /16, scan an address inside it" case
+            # was misreported as UNLISTED and forced a needless approval.
+            if _is_ip(host) and host not in ips:
+                ips.append(host)
             verdict = self._decide(self._rules(project_id), host, ips)
             if verdict == "DENYLISTED":
                 return verdict, f"denylist rule matched {host}"

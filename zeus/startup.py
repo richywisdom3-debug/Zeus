@@ -39,12 +39,15 @@ class _Column:
 
     def step(self, rows: int) -> None:
         self.y += self.speed
-        if random.random() < 0.25:
-            self.chars[random.randrange(self.length)] = random.choice(ALPHABET)
+        if self.chars and random.random() < 0.25:
+            self.chars[random.randrange(len(self.chars))] = random.choice(ALPHABET)
         if self.y - self.length > rows:
             self.y = random.uniform(-rows * 0.4, 0)
             self.speed = random.uniform(0.35, 1.9)
+            # The glyph buffer is rebuilt with the new length: keeping a longer
+            # or shorter tail made every later write raise IndexError.
             self.length = random.randint(6, 26)
+            self.chars = [random.choice(ALPHABET) for _ in range(self.length)]
 
 
 class StartupOverlay(QWidget):

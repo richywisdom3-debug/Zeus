@@ -110,6 +110,10 @@ class CampaignManager:
                  lease_seconds=120, engine=None):
         self.db, self.scope, self.project_id = db, scope, project_id
         self.planner = planner or Planner()
+        # A model-assisted planner advertises how many model calls one campaign
+        # may spend. A deterministic planner has no such budget and is never
+        # budgeted, so its behaviour is unchanged.
+        self.ai_plan_calls = max(0, int(getattr(self.planner, "call_budget", 0) or 0))
         self.sender = sender or self._send
         # The engine that actually touches a target. When present it re-checks
         # scope and permissions immediately before execution, so an approved
@@ -298,6 +302,62 @@ class CampaignManager:
             # The approval row is the gate's ledger; losing the status note must
             # never abort an execution that is otherwise healthy.
             pass
+
+    def _planned_hosts_allowed(self, host: str) -> bool:
+        """Whether a planner may propose this host beyond the campaign target.
+
+        Fail-closed: no approval engine, no project, a denylist hit or any error
+        all mean "no". Only a positively allowlisted host is accepted, and the
+        worker still raises its own per-host approval before touching it.
+        """
+        try:
+            approvals = getattr(self.scope, "approvals", None)
+            if approvals is None:
+                return False
+            return bool(approvals.within_allowlist(self.project_id, host, None, self.db))
+        except Exception:
+            return False
+
+    def _plan_extra(self, cid: str, campaign: dict, target: str, seen: set,
+                    *, remaining: int, observations: list[dict]) -> list[tuple]:
+        """Ask a model-assisted planner for extra steps; never fail the campaign.
+
+        Runs in the campaign worker thread only. A planner that is unavailable,
+        slow, or answers with something policy forbids simply contributes
+        nothing, leaving the deterministic plan exactly as it was.
+        """
+        plan = getattr(self.planner, "plan", None)
+        if not callable(plan) or remaining <= 0:
+            return []
+        try:
+            steps = plan(goal=campaign.get("goal") or "", target=target,
+                         seen=tuple(seen), observations=observations,
+                         remaining=remaining, permit_host=self._planned_hosts_allowed)
+        except Exception as exc:
+            try:
+                self.db.audit("agent:planner", "campaign.plan.failed",
+                              {"campaign_id": cid,
+                               "error": f"{type(exc).__name__}: {exc}"[:300]})
+            except Exception:
+                pass
+            return []
+        accepted: list[tuple] = []
+        for action, url, dependencies in steps or []:
+            if action != "observe_http" or not url or url in seen:
+                continue
+            seen.add(url)
+            accepted.append((action, url, list(dependencies or [])))
+            if len(accepted) >= remaining:
+                break
+        if accepted:
+            try:
+                with self.db.transaction() as conn:
+                    self._event(conn, cid, "planned",
+                                {"steps": [url for _a, url, _d in accepted],
+                                 "by": "ai-planner"}, "agent:planner")
+            except Exception:
+                pass
+        return accepted
 
     def _ensure_approval(self, cid: str, host: str) -> dict | None:
         """Reuse the campaign's own decision, or raise one exactly once.
@@ -600,6 +660,7 @@ class CampaignManager:
         worker = f"worker-{uuid.uuid4().hex[:12]}"
         seen = {i["target"] for i in campaign["intents"]}
         used = 0
+        ai_calls = 0
         while used < int(budget.get("max_steps", 4)):
             if stop.is_set() or time.monotonic() >= deadline:
                 self._finish_intents(cid, "stopped")
@@ -664,11 +725,23 @@ class CampaignManager:
             used += 1
             try:
                 result = self._execute(intent, worker, grant)
-                next_steps = self.planner.follow_up(result["url"], result["content_type"],
-                                                    result["body"], seen,
-                                                    int(budget.get("max_steps", 4)) - used)
-                for action, target, dependencies in next_steps:
-                    self._enqueue(cid, intent["goal_id"], action, target, [intent["id"]])
+                next_steps = list(self.planner.follow_up(
+                    result["url"], result["content_type"], result["body"], seen,
+                    int(budget.get("max_steps", 4)) - used))
+                # A model-assisted planner may add paths the literal link walker
+                # cannot judge. Every proposed URL is re-validated here and then
+                # again by ExecutionScope when this worker executes it.
+                if ai_calls < self.ai_plan_calls:
+                    extra = self._plan_extra(
+                        cid, campaign, target, seen,
+                        remaining=int(budget.get("max_steps", 4)) - used,
+                        observations=[{"url": result["url"],
+                                       "status": result["status"]}])
+                    if extra:
+                        ai_calls += 1
+                    next_steps.extend(extra)
+                for action, target_url, dependencies in next_steps:
+                    self._enqueue(cid, intent["goal_id"], action, target_url, [intent["id"]])
                 stamp = utcnow()
                 with self.db.transaction() as conn:
                     conn.execute("UPDATE campaign_intents SET status='succeeded',result_json=?,"

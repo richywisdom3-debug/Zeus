@@ -603,8 +603,8 @@ class DesktopControl:
 
     def app_open(self, app: str) -> dict:
         self._require()
-        from .launcher import open_app
-        result = open_app(app)
+        from .launcher import Launcher
+        result = Launcher(self.db, self.project_id).open(app)
         self._audit("app_open", {"app": app, "pid": result.get("pid")})
         return result
 

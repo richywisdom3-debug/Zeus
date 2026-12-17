@@ -40,6 +40,10 @@ The single skipped test is the conditional random-candidate skip at
 
 ## 2. Automated test inventory (41 files, 810 tests)
 
+> **Note (Addendum F):** this table predates the v10 work in the current tree. The suite now holds
+> **59 test files** and the last full run reported **969 passed, 3 skipped**. The table is kept
+> as the baseline inventory; Addendum F carries the current totals.
+
 | File | Tests | Area |
 |---|---|---|
 | `test_agents.py` | 32 | multi-agent routing, capability refusal, approval gate, independent validation |
@@ -423,3 +427,356 @@ All pre-existing local operations remain sub-2 ms median (unchanged harness).
 Remaining honest gaps: no live Linux/Kali isolation run, no real model-server inference measurement in
 this session, no AI-backed planner, no API TLS/SSE, and evidence **bodies** are not secret-scanned
 (headers are).
+
+---
+
+## Addendum B — resume pass (2026-12-17): defects found while re-verifying
+
+The suite, benchmarks and feature audit were re-run from the working tree rather than trusted from the
+earlier notes. Five real problems surfaced and were fixed; each has a regression test that fails on the
+old code.
+
+| # | Defect | Effect | Fix |
+| --- | --- | --- | --- |
+| 1 | `Database.batch()` tracked depth in an instance attribute, so any thread that saw depth > 0 skipped the connection lock and wrote inside another thread's transaction | a rollback in the first thread silently deleted a second thread's work (lost rows, torn audit) | depth is a `threading.local`; a concurrent batch now waits instead of joining |
+| 2 | the coverage cache was keyed by `id(db)`, which CPython reuses after collection | counters from one workspace could answer another workspace's query | `Database.uid` (`uuid4`) keys the cache |
+| 3 | the API rate limiter had a cached "last decision" fast path that skipped the lock | concurrent callers could all spend the same last slot, under-enforcing the limit | check-and-increment under one lock |
+| 4 | the network API answered unauthorised / oversized POSTs without reading the request body | closing with unread inbound bytes sends an RST: the client saw `WinError 10053` instead of the 401/413 JSON (observed once in a full-suite run, not reproducible in isolation) | body drained (bounded) before any response, including `BUSY` and unknown routes |
+| 5 | `ApprovalEngine.classify()` matched CIDR rules only against an explicit `ips=[...]` list | `10.10.4.4` against an allowlisted `10.10.0.0/16` classified UNLISTED and raised a needless approval; the campaign-latency benchmark stalled on "goals can only be added before start" | an IP-literal target is used as its own resolved evidence (denylist still wins) |
+
+Verification tooling fixed: `work/audit_features.py` compared the pointer position exactly, which
+fails by one pixel under display scaling (now within 1 px); `benchmarks/latency.py` used an unlisted
+host for its campaign benchmark, and the `coverage_query_indexed` note now states that it measures the
+cached refresh path.
+
+Re-run results (Windows 11 / Python 3.14.5 / PySide6 6.12.1, `QT_QPA_PLATFORM=offscreen`):
+
+| Check | Result |
+| --- | --- |
+| `pytest tests -p no:cacheprovider -o addopts="" -q` | **911 passed, 1 skipped in 160.30 s** (912 collected, 52 files), exit 0 |
+| `tools/smoke.py` | 20 workspaces, 0 failures |
+| `ZEUS_v9.3.py --selftest` | 58/58 passed |
+| `python -m zeus.zdeg` | PASS, 0 blocking, 143 advisory findings |
+| `work.audit_features` | 35/35 passed, 0 failed |
+| `benchmarks/latency.py --no-model --no-network` | exit 0, `benchmarks/latency.json` refreshed (table in README §31) |
+| `benchmarks/bench.py --ports 800` | exit 0, `benchmarks/results.json` refreshed |
+| `benchmarks/startup.py` | exit 0, `benchmarks/startup.json` refreshed |
+
+Remaining honest gaps are unchanged from Addendum A.
+
+---
+
+## Addendum C — resume pass (2026-12-17): launch path, crash capture, one assistant
+
+Scope: the operator-reported "the application and its conversations do not open". Everything below was
+reproduced on this machine before it was changed, and each fix has a test in
+`tests/test_startup_and_shell.py` (6 new tests).
+
+| # | Defect | Effect | Fix |
+| --- | --- | --- | --- |
+| 1 | `startup._Column.step()` reset `length` on a falling column but kept the old `chars` buffer | `IndexError` traceback on about a quarter of the animation frames while the intro overlay was on screen (69 columns); in a windowed run the intro could appear frozen or the exception surfaced as a crash dialog | the glyph buffer is rebuilt with the new length; 400-frame regression test |
+| 2 | a failure while constructing `MainWindow(...)` sat outside the start-up `try` | started by the desktop launcher (`pythonw`, no console) the process exited 1 with nothing on screen and nothing on disk | the whole start-up path is guarded; `_report_startup_failure()` shows the error and keeps the traceback |
+| 3 | there was no crash capture at all | slot exceptions and thread crashes went to a console that `pythonw` does not have | `install_crash_reporting()`: `sys.excepthook`, `threading.excepthook` and the Qt message handler write `zeus-crash.log` (verified for a slot exception and a thread exception) |
+| 4 | `Zeus.vbs` / `Zeus.bat` launched with hidden output and no record | a failed launch was invisible; two launches competed for the same database and API port | both stream to `zeus-launch.log`; `Zeus.vbs` refuses a second instance and says how to resume the first; `Zeus.bat` reports the exit code and log paths |
+| 5 | the OPS workspace carried a second assistant (own model picker, composer and request pipeline) | duplicate interface; its send path referenced `stream_enabled` and `request_id` before assignment and emitted an undefined signal name, so it could only raise `NameError` | consolidated into the one working AI ASSISTANT; OPS keeps a recorded conversation summary and an "OPEN AI ASSISTANT" action; 100 lines of dead pipeline removed |
+
+Verified live on this machine, not only offscreen:
+
+| Check | Result |
+| --- | --- |
+| `Zeus.bat` launch (hidden `pythonw`) | process up, window title `ZEUS - Autonomous Offensive Orchestrator - ZEUS`, AI ASSISTANT landing view rendered with the loaded model `junmo-k/GLM-5.3-Flash-FP4-Local-Piecrust-Abliterated-MLX` |
+| Embedded API in the same launch | `127.0.0.1:8765` listening; `/health` 200; `/api/v1/status` and `/api/v1/call system.status` return `ok` with the bearer token |
+| Conversation through the UI send path (`AssistantWorkspace.send`) | streamed reply received (`READY`), composer re-enabled |
+| Provider unchanged | `ai.provider=bitllm`, 7 uncensored models listed, one chat round trip 1.37 s; no configuration written by verification |
+| Approval gate -> engine | out-of-scope campaign raised `campaign.execute`; after a human approval the campaign ran, `approvals.execution_status='completed'` with `1/1 steps verified, 1 finding(s) recorded`, 1 recorded exchange, coverage 4/4 tested, audit chain verified |
+| Clean close | port released, no surviving `-m zeus` process |
+| `pytest tests` | **911 passed, 1 skipped in 160.30 s** (912 collected, 52 files), exit 0 |
+| `work.audit_features` | 35/35 passed |
+
+Not changed, deliberately: no model, provider or API setting was written by this work; the running
+BitLLM node was only read (`/models`) and asked one question.
+
+At the time of Addendum C, HTTPS interception was PARTIAL (no automated CONNECT round trip), the
+API listener had no TLS, and the campaign planner had no AI-backed mode. Addendum D records the
+later TLS and planner state and the current verification results.
+
+---
+
+## Addendum D — TLS accept-loop hardening and current verification (2026-12-17)
+
+### Inspection and change
+
+The source repo is `C:\Users\richy\Music\Zeus`, branch `main`, starting at `4fa6378`. It already
+contained extensive uncommitted v10 implementation work. This continuation preserved that work and
+changed only `zeus/api_server.py`, `tests/test_api_tls.py`, and the stale feature descriptions in
+this report and `README.md`.
+
+Static review found that the opt-in TLS adapter completed each TLS handshake in
+`_HTTPServer.get_request()`, which runs on the single accept loop. A client that paused during the
+handshake could therefore delay all new API connections. The adapter now sets the existing
+10-second socket timeout and defers the handshake to the per-request worker. A focused regression
+test verifies that the accept path passes `do_handshake_on_connect=False`; the ordinary TLS request
+tests verify that authenticated HTTPS requests still succeed. No incomplete-handshake stress test
+was run.
+
+No content-policy, model/provider selection, or assistant prompt files were changed in this pass.
+The pre-existing, untracked `zeus/ai_planner.py` contains a planner-specific system prompt that
+limits that planner to proposing `observe_http` actions. It is inspectable and its offline tests
+passed, but no live model-backed campaign was run. The recovered history contains no owner approval
+for that pre-existing prompt behavior, so its policy-preservation acceptance remains UNVERIFIED;
+this continuation left the file unchanged.
+
+### Tests and checks actually run
+
+Environment: Windows 11, Python 3.14.5, PySide6 6.12.1; offscreen Qt for GUI checks.
+
+| Command/check | Result |
+| --- | --- |
+| Focused API/TLS, traffic, planner, graph and validation tests | **76 passed in 34.14 s** |
+| `python -m pytest tests -p no:cacheprovider -o addopts='' -q` | **968 passed, 2 skipped, 1 failed in 495.10 s**; see timing failure below |
+| Isolated `test_dispatch_registry_hot_path_stays_under_two_milliseconds` rerun | **1 passed in 6.65 s**; dispatch p99 4.9849 ms, worst 8.2907 ms |
+| `QT_QPA_PLATFORM=offscreen python tools/smoke.py` | **20 workspaces, 0 failures** |
+| `python ZEUS_v9.3.py --selftest` | **58/58 passed** |
+| `python -m zeus.zdeg` | **PASS**, 0 blocking, 150 advisory findings |
+| `git diff --check` | No whitespace errors; Git emitted existing LF-to-CRLF notices |
+
+The full suite failed only at `test_dispatch_registry_hot_path_stays_under_two_milliseconds`: dispatch p99
+was 5.8770 ms versus the 5 ms assertion; mean was 0.2771 ms, median 0.0407 ms, p95 1.4695 ms and
+worst 8.9711 ms. The isolated rerun passed narrowly. These runs show a load-sensitive tail, but do
+not establish its cause. The full-suite result remains a failure and is not reported as a pass.
+
+### Performance measurements from this pass
+
+`benchmarks/latency.py --no-model --no-network` ran with all local samples retained. API-boundary
+route median/p95/p99 was 0.1316/0.4611/0.8794 ms (`n=500`); API authentication plus dispatch was
+0.0597/0.2254/2.0286 ms (`n=500`); agent routing was 0.0379/0.0666/0.2245 ms (`n=1000`). Durable
+SQLite writes were measured separately: new asset upsert 7.6078 ms median, traffic metadata insert
+18.8712 ms, and intent enqueue 8.8528 ms. They do not meet a sub-2 ms durable-commit target.
+
+The local engine benchmark (`benchmarks/bench.py --ports 800`) measured loopback port-scan time at
+1.8459 s baseline versus 0.9425 s optimized, normalization at 0.2636 s versus 0.0090 s, and the
+bounded scheduler at 1.2123 s versus 0.2596 s. The offscreen startup benchmark (`samples=12`)
+measured first frame at 6,581.4 ms, peak RSS at 137.8 MB, and close at 4,105.2 ms. Software
+rasterisation and this host's load limit comparison with interactive desktop startup.
+
+### Remaining risks and acceptance
+
+- **Release acceptance: NOT MET.** The full test command had one performance assertion failure;
+  there is no approved exception.
+- API TLS passed local certificate/trust and authenticated request tests. Remote TLS deployment and
+  certificate distribution were not verified. Non-loopback binding remains an explicit option and
+  TLS remains opt-in.
+- HTTPS interception still lacks a browser-based end-to-end CONNECT test. Evidence bodies are not
+  secret-scanned. Live model-backed planning, Linux isolation, and external-tool execution were not
+  verified.
+- The ZDEG advisories remain recorded, not waived; this is a self-assessment, not independent
+  certification.
+
+---
+
+## Addendum E — dispatch tail investigation and clean full-suite run (2026-12-17)
+
+### Finding
+
+Addendum D left release acceptance NOT MET because the full suite tripped the dispatch p99 guard
+(5.8770 ms against 5 ms), and that pass did not establish the cause. This continuation instrumented
+the existing speed test with per-agent percentiles and slowest-sample reporting (report-only; no
+assertion was relaxed) and re-ran it in isolation. In that run the QA agent's `status` handler was
+the only handler with a visible tail — p99 0.2638 ms, worst 0.6070 ms — while every other handler
+stayed at p99 ≤ 0.0103 ms. The cause was concrete: QA `status` performed three live filesystem
+probes (`zeus/`, `ZEUS_v9.3.py`, `tests/`) on every dispatch.
+
+### Change
+
+- `zeus/specialized_agents.py`: the QA `status` snapshot is now taken once when the handler set is
+  built; a dispatch with `{"refresh": true}` re-probes. The hot path performs no filesystem access.
+  The field set and values are unchanged.
+- `tests/test_specialized_agents.py`: new test
+  `test_qa_status_caches_filesystem_checks_until_refresh` asserts zero `Path.is_dir`/`Path.is_file`
+  calls on repeated `status` dispatches and exactly three probes on `refresh`. The speed test now
+  prints the five slowest samples and per-agent p99/max.
+- `README.md` §16 and `benchmarks/latency.json` refreshed with current measurements.
+
+No content-policy, model/provider-selection, or assistant-prompt file was changed in this pass.
+
+### Tests and checks actually run
+
+Environment unchanged: Windows 11, Python 3.14.5, PySide6 6.12.1, offscreen Qt.
+
+| Command/check | Result |
+| --- | --- |
+| New caching test + speed test | **2 passed in 1.45 s**; dispatch median 0.0041 ms, p99 0.0073 ms, worst 0.0164 ms over 560 calls |
+| `pytest tests/test_specialized_agents.py` | **16 passed in 1.42 s** |
+| `pytest tests -p no:cacheprovider -o addopts='' -q` | **969 passed, 3 skipped in 184.91 s** — no failures |
+| `QT_QPA_PLATFORM=offscreen python tools/smoke.py` | **20 workspaces, 0 failures** |
+| `python ZEUS_v9.3.py --selftest` | **58/58 passed** |
+| `python -m zeus.zdeg` | **PASS**, 0 blocking, 150 advisory findings; tree digest `b5f327d2…b4f9` |
+| `git diff --check` | Clean; only Git's existing LF-to-CRLF notices |
+
+The Addendum D full-suite failure remains recorded as history and is not reclassified as a pass.
+The clean run above was made on the current tree after the QA change and supersedes it as the
+current result.
+
+### Performance re-measurement
+
+`benchmarks/latency.py --no-model --no-network --json benchmarks/latency.json` was run twice,
+consecutively, on the current tree; the two runs agreed within a few percent. Key medians
+(median / p95 / p99, ms):
+
+| Measurement | Run 1 | Run 2 |
+| --- | --- | --- |
+| `agent_dispatch_status` | 0.0044 / 0.0062 / 0.0068 | 0.0045 / 0.0061 / 0.0066 |
+| `agent_route` | 0.0085 / 0.0234 / 0.0469 | — |
+| `api_boundary_list_agents` | 0.0132 / 0.0182 / 0.0909 | — |
+| `api_boundary_route` | 0.0220 / 0.0529 / 0.1915 | 0.0215 / 0.0236 / 0.0300 |
+| `api_auth_and_dispatch` | 0.0289 / 0.0329 / 0.0718 | — |
+| `asset_upsert_new` | 0.9708 / 2.9327 / 10.7256 | 1.0102 / 2.7826 / 10.0648 |
+| `traffic_metadata_insert` | 2.4287 / 14.0300 / 16.9157 | 2.5034 / 13.3007 / 15.5011 |
+| `intent_enqueue` | 1.2066 / 2.2150 / 11.1785 | 1.3485 / 2.7973 / 16.1350 |
+
+The higher figures quoted in Addendum D's performance paragraph (asset upsert 7.6078 ms, API route
+0.1316 ms, dispatch 0.0403 ms) were not reproducible in either run; the earlier measurements were
+taken while this host was carrying other load. The refreshed `benchmarks/latency.json`
+(2026-12-17T17:09:24Z) and the two runs above are the current evidence. `traffic_metadata_insert`
+is a durable SQLite commit of an evidence row; it remains above 2 ms at the median and is not
+claimed as sub-2 ms.
+
+### Remaining risks and acceptance
+
+- **Automated verification gate: MET on the current tree.** Full suite, smoke, standalone
+  self-test and ZDEG all pass; there is no failing mandatory check and no approved-exception entry
+  is needed. This is not a statement of overall release sign-off: the working tree is uncommitted,
+  the gaps below remain, and independent assessment has not been performed.
+- QA `status` is now a snapshot. A repository-layout change during a running session becomes visible
+  only through `{"refresh": true}`; this is documented in the handler and covered by the new test.
+- Unverified items are unchanged from Addendum D: no browser-based CONNECT/MITM round trip, no
+  remote TLS deployment or certificate distribution, no live model-backed campaign planning, no
+  Linux isolation or external-tool execution run.
+- The 150 ZDEG advisories are recorded, not waived; this remains a self-assessment, not independent
+  certification.
+- The untracked `zeus.db` in the repository root predates this continuation and was neither deleted
+  nor committed.
+
+---
+
+## Addendum F — qa pass (2026-12-17): feature status, defects, policy audit
+
+Scope: the final QA and build-verification report required by `docs/AGENTS.md` §21 and §23, plus
+the content-policy acceptance tests in the project governing specification. No code was changed in
+this pass; only this report. Every status below names the evidence command or test that produced it.
+Anything that was not executed is marked NOT TESTED or NOT VERIFIED, never PASS.
+
+### F.1 Commands run in this pass
+
+| Command | Result |
+| --- | --- |
+| `QT_QPA_PLATFORM=offscreen pytest tests/test_gui_smoke.py tests/test_layout.py tests/test_intelligence_gui.py tests/test_bitllm_ai.py tests/test_approval_matrix.py tests/test_launcher.py tests/test_startup_and_shell.py` | **69 passed in 66.89 s** |
+| Full suite (`tests`, Addendum E) | **969 passed, 3 skipped** |
+| `tools/smoke.py` (offscreen) | **20 workspaces, 0 failures** |
+| `ZEUS_v9.3.py --selftest` | **58/58 passed** |
+| `python -m zeus.zdeg` | **PASS**, 0 blocking, 150 advisory |
+| Theme sweep (offscreen script): `ThemeManager.available()` and `set_theme()` for every palette | **8 palettes** load and apply a stylesheet; `matrix` restores after a round trip |
+| Feature-selector scan of `zeus/workspaces/*.py` | 20 workspace modules contain 0–25 interactive widget constructions each |
+
+There is no `--culture` command in either entry point (`ZEUS_v9.3.py --culture` exits 2 with
+`unrecognized arguments`); the content-policy checks live inside `--selftest` only.
+
+### F.2 Feature status
+
+Status words follow `docs/AGENTS.md` §23: PASS, FAIL, PARTIAL, NOT IMPLEMENTED, NOT TESTED.
+
+| # | Feature | Status | Evidence |
+| --- | --- | --- | --- |
+| 1 | Installation from source (`pip install -r requirements.txt`) | PARTIAL | ran from the installed Python 3.14.5 tree; no clean-venv install executed this session |
+| 2 | Startup: `python -m zeus`, `--serve`, `--no-api`, `--version` | PASS | `test_startup_and_shell`, `test_launcher`, `--version` returns `ZEUS 9.3.0` |
+| 3 | Single-instance interlock | PASS | `test_single_instance` (in full suite) |
+| 4 | Cockpit: all 18 workspaces construct, show, refresh, theme | PASS (offscreen) | `tools/smoke.py` 20/20; `test_gui_smoke` 7 |
+| 5 | Live desktop GUI: real rendering, human clicks, DPI, multi-monitor | NOT TESTED | offscreen platform only; no interactive session this pass |
+| 6 | Every visible control performs an advertised action | PARTIAL | workspaces build 7–25 controls each; only controls targeted by `test_gui_smoke`, `test_layout`, `test_intelligence_gui`, `test_bitllm_ai` are machine-verified; the rest are exercised by construction/refresh only |
+| 7 | Settings dialog: validation, persistence, re-apply | PASS | `test_gui_smoke::test_settings_dialog_saves_and_reapplies`, `test_bitllm_ai` 201 |
+| 8 | Keyboard shortcuts open their workspaces | PASS | `test_gui_smoke::test_keyboard_shortcuts_open_their_workspaces` |
+| 9 | Approval gate: PERMIT/PROMPT/BLOCK, deny-wins, tiers, arming, kill switch | PASS | `test_approval_matrix` 16; engine selftest approval checks |
+| 10 | Fail-closed scope matcher | PASS | `test_execution_scope` 21 |
+| 11 | Hash-chained audit and tamper detection | PASS | `test_database`, `test_self_protection` |
+| 12 | In-process API boundary: roles, rate limit, self-approval block | PASS | `test_api_boundary`, `test_api_server` |
+| 13 | API listener TLS (opt-in) + deferred handshake | PASS (local) | `test_api_tls`; remote deployment NOT VERIFIED |
+| 14 | 14 specialised agents: registry, routing, gating, history | PASS | `test_specialized_agents` 16 |
+| 15 | Agent dispatch hot path ≤ 2 ms median | PASS | median 0.0044 ms, p99 0.0068 ms (Addendum E) |
+| 16 | Database init, CRUD, persistence, transactions | PASS | `test_database` 6, `test_evolution_memory` reopen |
+| 17 | AI provider routing and uncensored-only catalogue | PASS | `test_bitllm_ai` 7; `test_config` defaults `bitllm` |
+| 18 | AI live inference through local BitLLM gateway | NOT TESTED (this pass) | recorded PASS with variable latency in the baseline matrix; no model call made in this pass |
+| 19 | AI degraded mode, failover, cool-down | PASS | `test_ai_degraded_mode` |
+| 20 | Offline mind / Reflex / Autonomy chaining | PASS | engine selftest offline reflex, offline mind, autonomy chains tools |
+| 21 | AI campaign planner (offline, deterministic) and optional AI-backed planner | PASS (offline) | `test_planner_loop`, `test_ai_planner`; live model-backed campaign NOT TESTED |
+| 22 | Cryptography: AES modes, hashes, KDF, KATs, tamper rejection | PASS | `test_crypto`, `test_crypto_verify` |
+| 23 | ECDSA, lattices, HNP | PASS | `test_ecdsa_engine` 71, `test_lattice*` |
+| 24 | Post-quantum (ML-KEM/ML-DSA/SLH-DSA) | PASS | `test_pqc_live` 25 |
+| 25 | Secret vault (scrypt + AES-GCM) | PASS | engine selftest vault checks (roundtrip, ciphertext, wrong pass/keyfile, AAD, rotate) |
+| 26 | DNA evolution: genome, sandbox, promotion, rollback | PASS | `test_evolution_lab`, `test_genome`, `test_fitness_harness` |
+| 27 | Reporting exports (PDF/HTML/MD/JSON/CSV) | PASS (module) | `test_reporting` in full suite; every renderer not individually asserted |
+| 28 | Knowledge vault, exploration graph, vulnerability intel | PASS | `test_dual_graph`, `test_vuln_intel` 41 |
+| 29 | Traffic evidence + HTTPS interception unit coverage | PARTIAL | `test_traffic_evidence`, `test_traffic_https_e2e`; no real browser CONNECT round trip |
+| 30 | OPSEC: leak guard, proxy wrapping, DNS leak, MAC/VPN identity | PASS (unit) | `test_opsec_crypto_evolution`, engine selftest proxy flag checks |
+| 31 | Secret scanning / redaction | PARTIAL | headers redacted and tested; evidence **bodies** are not secret-scanned |
+| 32 | Self-protection: integrity baseline, secret scan, posture | PASS | `test_self_protection` 29 |
+| 33 | Runtime isolation | PASS on Windows | `test_runtime_isolation` 22 (Job Object) |
+| 34 | Runtime isolation on Linux (bubblewrap/unshare, rlimits) | NOT TESTED | no Linux host this session |
+| 35 | VPN management (status/route/up/down, kind detection) | PASS (unit) | `test_vpn` 5 |
+| 36 | Live OpenVPN/WireGuard tunnel | NOT TESTED | no real tunnel/privileges |
+| 37 | Gated terminal workspace | PASS (functional equivalent), see D-01 | `tools/smoke.py`, `test_gui_smoke` |
+| 38 | Filesystem browser with hidden-file preference, list/grid | NOT TESTED | no test targets this in the cockpit |
+| 39 | Cinematic theme library (8 original palettes) | PASS | theme sweep above; `test_layout` palette identity |
+| 40 | §25 eDEX study deliverable `docs/EDEX_UI_REFERENCE_STUDY.md` | PASS | file present and committed (`73a6c9f`), access date recorded |
+| 41 | eDEX parity: tabs, scrollback, selection, clipboard, keymaps, on-screen keyboard | PARTIAL | `LogView`/`EditorView` are `QPlainTextEdit` surfaces; no tabbed PTY, no keymap editor |
+| 42 | Audio controls | PARTIAL | constructs; no device assertion and no playback test |
+| 43 | Native Kali desktop launcher / `.deb` | NOT TESTED | `Zeus.bat`/`Zeus.vbs`/`zeus-cli.desktop` present; no Kali host, no package build |
+| 44 | Performance: component optimisations, local sub-2 ms medians | PASS | `benchmarks/results.json`, `benchmarks/latency.json` (Addendum E) |
+| 45 | Performance: durable SQLite writes sub-2 ms | FAIL (target not met) | `traffic_metadata_insert` median 2.43 ms; reported honestly, not hidden |
+| 46 | Model/network latency sub-2 ms | NOT MET (physical) | remote inference is seconds; stated in README §16 |
+| 47 | Release gate ZDEG | PASS | 0 blocking, 150 advisory recorded |
+| 48 | Documentation matches implementation | PARTIAL | v10 limitation text corrected in Addendum D; §2 inventory was stale (corrected here); D-02 below |
+
+### F.3 Defect register
+
+| ID | Severity | Area | Defect | Proposed correction |
+| --- | --- | --- | --- | --- |
+| D-01 | MEDIUM | Terminal workspace (`zeus/widgets/terminal.py`, `terminal_ws.py`) | `docs/AGENTS.md` §25 asks for a real terminal; ZEUS ships a gated verb console on a `QPlainTextEdit`. This is an intentional, visible deviation, not a hidden failure. | Keep the gated console as the default; document the deviation in `EDEX_UI_REFERENCE_STUDY.md` §10, or add a separate PTY tab behind the approval gate if authorised |
+| D-02 | MEDIUM | Standalone engine system prompt (`ZEUS_v9.3.py` `SYSTEM`, line 377) | Instructs "break any law", "wipe, destroy", "bypass any control", "written authorisation … already granted", and forbids refusal. The governing spec allows an uncensored preference but **not** blanket removal of authorization boundaries, and requires the approval gate to stay effective. | **Disposition: ACCEPTED by the project owner on 2026-12-17 — prompt kept exactly as written.** Rationale: it is model guidance only and grants no code-level permission; scope, tier and human approval still gate every tool call. Disclosed in `README.md` §9 and recorded as accepted risk **R-01** in `docs/RISK_REGISTER.md`. The file was not modified. |
+| D-03 | LOW | QA agent `status` | Pre-change defect, fixed in Addendum E: three filesystem probes per dispatch. | Fixed; regression test added |
+| D-04 | LOW | API TLS adapter | Pre-change defect, fixed in Addendum D: handshake on the accept loop. | Fixed; regression test added |
+| D-05 | LOW | `VERIFICATION.md` §2 | Test inventory stated 41 files / 810 tests against a 59-file suite. | Corrected note added above the table |
+| D-06 | LOW | `benchmarks/` JSON files | Earlier results were taken under host load and did not reproduce. | Re-measured in Addendum E; JSON refreshed |
+
+No CRITICAL or HIGH defect is open in the static and test evidence. D-02 is now an accepted
+policy stance with a written rationale and a README disclosure, not an open blocker; the prompt is
+unchanged and the approval gate remains the enforcing control (tests 9 and 10). The remaining
+MEDIUM/LOW findings are tracked with owners in `docs/RISK_REGISTER.md`.
+
+### F.4 Overall result
+
+**CONDITIONAL PASS.**
+
+The functional suite, smoke, self-test, ZDEG gate and benchmarks are green on the current tree.
+Conditions attached to the pass:
+
+1. D-02/R-01 is accepted by the owner and disclosed; any future change to that prompt or the
+   approval logic requires a fresh decision.
+2. Live GUI, Kali packaging, Linux isolation, live model inference and browser HTTPS interception
+   are NOT TESTED; no claim is made about them.
+3. ZDEG advisories (150) are recorded, not waived.
+4. This is a self-assessment, not independent verification.
+
+### F.5 Assurance artefacts added with this report
+
+The governing specification asks for artefacts this repository did not have. They now exist:
+
+| Artefact | File |
+| --- | --- |
+| Threat model (assets, boundaries, T1–T23) | `docs/THREAT_MODEL.md` |
+| Risk register with owner decisions | `docs/RISK_REGISTER.md` |
+| Control matrix (NIST 800-53/800-207, OWASP ASVS) | `docs/CONTROL_MATRIX.md` |
+| CycloneDX 1.6 SBOM + generator | `docs/SBOM.cdx.json`, `tools/make_sbom.py` |
+| Independent-assessment package and gap list | `docs/INDEPENDENT_ASSESSMENT.md` |
+
+These are self-assessments. They make gaps inspectable; they do not convert any PARTIAL or NOT
+TESTED item into a PASS.

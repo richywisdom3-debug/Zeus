@@ -1,0 +1,129 @@
+{
+  "bomFormat": "CycloneDX",
+  "specVersion": "1.6",
+  "serialNumber": "urn:uuid:367344608e4603a5dfdde870caa2d2b2",
+  "version": 1,
+  "metadata": {
+    "timestamp": "2026-12-17T17:27:57Z",
+    "tools": {
+      "components": [
+        {
+          "type": "application",
+          "name": "zeus-make-sbom",
+          "version": "1.0"
+        }
+      ]
+    },
+    "component": {
+      "type": "application",
+      "name": "zeus-ops",
+      "version": "9.3.0",
+      "description": "ZEUS security operations and intelligence platform (PySide6)",
+      "licenses": [
+        {
+          "license": {
+            "name": "Proprietary"
+          }
+        }
+      ]
+    },
+    "properties": [
+      {
+        "name": "zeus:python",
+        "value": "3.14.5"
+      },
+      {
+        "name": "zeus:platform",
+        "value": "Windows-11-10.0.26300-SP0"
+      },
+      {
+        "name": "zeus:manifest-sha256:requirements.txt",
+        "value": "5393312d26a1df414615f07d425fd683a5414b1b5e2c6dbab08a8dadf21bfd69"
+      },
+      {
+        "name": "zeus:manifest-sha256:pyproject.toml",
+        "value": "7d4a85ca81d97669d815baa7353265419e19584df07587aae1045cf586c44d14"
+      }
+    ]
+  },
+  "components": [
+    {
+      "type": "library",
+      "name": "bcrypt",
+      "version": "5.1.0",
+      "purl": "pkg:pypi/bcrypt@5.1.0",
+      "scope": "required",
+      "properties": [
+        {
+          "name": "zeus:installed",
+          "value": "true"
+        }
+      ]
+    },
+    {
+      "type": "library",
+      "name": "cryptography",
+      "version": "51.0.1",
+      "purl": "pkg:pypi/cryptography@51.0.1",
+      "scope": "required",
+      "properties": [
+        {
+          "name": "zeus:installed",
+          "value": "true"
+        }
+      ]
+    },
+    {
+      "type": "library",
+      "name": "pqcrypto",
+      "version": "1.0.0",
+      "purl": "pkg:pypi/pqcrypto@1.0.0",
+      "scope": "required",
+      "properties": [
+        {
+          "name": "zeus:installed",
+          "value": "true"
+        }
+      ]
+    },
+    {
+      "type": "library",
+      "name": "psutil",
+      "version": "7.2.2",
+      "purl": "pkg:pypi/psutil@7.2.2",
+      "scope": "required",
+      "properties": [
+        {
+          "name": "zeus:installed",
+          "value": "true"
+        }
+      ]
+    },
+    {
+      "type": "library",
+      "name": "PySide6",
+      "version": "6.12.1",
+      "purl": "pkg:pypi/pyside6@6.12.1",
+      "scope": "required",
+      "properties": [
+        {
+          "name": "zeus:installed",
+          "value": "true"
+        }
+      ]
+    },
+    {
+      "type": "library",
+      "name": "reportlab",
+      "version": "5.1.3",
+      "purl": "pkg:pypi/reportlab@5.1.3",
+      "scope": "required",
+      "properties": [
+        {
+          "name": "zeus:installed",
+          "value": "true"
+        }
+      ]
+    }
+  ]
+}

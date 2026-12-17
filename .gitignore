@@ -13,6 +13,7 @@ zdeg_strict.txt
 # Local runtime state written by the standalone engine (never commit secrets/data)
 ai_config.json
 proxy.json
+zeus.db
 zeus_memory.db
 zeus_system.log
 artifacts/

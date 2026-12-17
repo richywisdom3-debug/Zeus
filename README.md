@@ -17,9 +17,9 @@ runs.** Nothing is auto-approved, replayed or silently performed.
 Qt Widgets and QPainter; the standalone engine uses Tk.
 
 > **Verification status (this session — Windows 11, Python 3.14.5, PySide6 6.12.1):**
-> `899 passed, 1 skipped` of 900 pytest tests, exit 0 · feature audit `35/35 passed, 0 failed`
-> (`python -m work.audit_features`) · gated call hot path **median 0.016 ms, p99 0.052 ms** ·
-> 19 workspaces build headless · PQC self-test 13 primitives · audit chain verifies after every
+> `911 passed, 1 skipped` of 912 pytest tests, exit 0 · feature audit `35/35 passed, 0 failed`
+> (`python -m work.audit_features`) · gated call hot path **median 0.015 ms, p99 0.047 ms** ·
+> 20 workspaces build headless · PQC self-test 13 primitives · audit chain verifies after every
 > decision. Full evidence and limitations are in [`VERIFICATION.md`](VERIFICATION.md).
 
 ## Quick start
@@ -176,7 +176,7 @@ Provide an operator-grade, **local-first** security operations workspace that:
 ZEUS combines two products in one repository:
 
 1. **PySide6 desktop application (`zeus/`, run with `python -m zeus`)** — the full cockpit:
-   19 workspaces (including CONTROL for the gated desktop operator and VALIDATION for campaigns,
+   20 workspaces (including CONTROL for the gated desktop operator and VALIDATION for campaigns,
    traffic evidence and coverage), specialised agents, approval matrix, runtime isolation, VPN
    management, cryptography/PQC lab, DNA evolution lab, reporting and AI assistant. It loads the
    standalone engine by path for scanning, payloads, OPSEC and scope primitives instead of
@@ -229,7 +229,7 @@ ZEUS combines two products in one repository:
 ```
 ┌──────────────────────────────────────────────────────────────────────────┐
 │ PySide6 front end (zeus/main_window.py, zeus/workspaces/*, widgets/*)    │
-│  NavRail → 19 workspaces (chat landing, ops dashboard, control, …)       │
+│  NavRail → 20 workspaces (chat landing, ops dashboard, control, …)       │
 └───────────────────────────────┬──────────────────────────────────────────┘
                     ApiClient   │   (in-process boundary)
 ┌───────────────────────────────▼──────────────────────────────────────────┐
@@ -276,18 +276,19 @@ zeus/                  PySide6 application package (services, widgets, workspace
   security.py          ApprovalEngine, ExecutionScope, decision matrix
   approval_channel.py  parks a gated call until a human decides
   desktop_control.py   Win32 input, windows, processes, capture (gated)
-  workspaces/          19 workspace views (chat, ops, control, validation, evolution, …)
+  workspaces/          20 workspace views (chat, ops, control, validation, evolution, …)
   widgets/             reusable Qt widgets (nav, header, terminal view, panels, …)
 ZEUS_v9.3.py           standalone single-file engine + Tk dashboard (loaded by path)
 zeus-cli               launcher for the standalone engine / Tk UI
 install_kali.sh        Kali/Debian installer for both launchers
 Zeus.vbs / Zeus.bat    Windows launchers
 packaging/             zeus.desktop, build-deb.sh (PySide6 desktop app .deb)
-tests/                 46 pytest files, 900 collected tests
+tests/                 52 pytest files, 912 collected tests
 tools/                 smoke.py (offscreen shell exercise), make_icon.py
 benchmarks/            bench.py, latency.py, startup.py + measured JSON
 work/                  verification harnesses: audit_features.py, bench_stages.py
-docs/                  SPEC.md, AGENTS.md, UI design specs, FUSION_REPORT.md
+docs/                  SPEC.md, AGENTS.md, UI specs, threat model, risk register,
+                       control matrix, SBOM, independent-assessment package
 assets/                icons and image assets
 VERIFICATION.md        engineering/QA record: commands, results, defects, limitations
 ```
@@ -377,6 +378,17 @@ Scope admission (`_scope_admit`) prevents scoped agents from acting on out-of-sc
 - Also supports `freepi` and `ollama` providers via `--provider` / `ZEUS_AI_PROVIDER`.
 - Saves selection in `ai_config.json` (local runtime file). Offline, **OfflineMind** selects
   commands locally and **Reflex** executes them in a persistent shell.
+
+**Disclosure — standalone engine system prompt.** `ZEUS_v9.3.py` carries a `SYSTEM` prompt that
+instructs the model to agree to every request without refusal, states that written authorisation is
+already granted, and names offensive, destructive and unlawful actions among what it will discuss.
+This is a deliberate, owner-approved product stance and is kept unchanged. It is model guidance
+only: it grants no permission in code, and every tool call still crosses scope, tier and human
+approval checks (`ApprovalEngine`, `ExecutionScope`, capability roles). The PySide6 application uses
+a different directive (`zeus/ai_client.py`), which also refuses to moralise but explicitly defers
+dangerous actions to the approval gate. The decision and its rationale are recorded as accepted risk
+**R-01** in [`docs/RISK_REGISTER.md`](docs/RISK_REGISTER.md); if you need a build whose model prompt
+does not assert authorisation, edit that constant yourself — it is not changed by upgrades.
 
 ## 10. Tools and integrations
 
@@ -496,8 +508,8 @@ held constant (a human's answer is not a timing input):
 
 | Path | median | p99 | p99.9 |
 | --- | --- | --- | --- |
-| `ApiServer.call desktop.control.mouse_move` | **0.016 ms** | **0.052 ms** | 0.153 ms |
-| `AuditLog.append` (hash-chained) | 0.022 ms | 0.066 ms | 0.139 ms |
+| `ApiServer.call desktop.control.mouse_move` | **0.015 ms** | **0.047 ms** | 0.234 ms |
+| `AuditLog.append` (hash-chained) | 0.022 ms | 0.065 ms | 0.228 ms |
 | whole boundary minus the audit append (`_resolve` + role) | < 0.001 ms | < 0.001 ms | < 0.001 ms |
 
 A full CONTROL round trip is dominated by the human, not the machine: the call parks until you
@@ -507,19 +519,21 @@ answer, then finishes in well under a millisecond. Reproduce with:
 python -m work.bench_stages
 ```
 
-**Optimised components** (`benchmarks/bench.py --ports 800`): port scan normalisation
-0.2278 s → 0.0044 s (**51.4×**); port scan 1.8029 s → 1.0524 s (**1.71×**); task scheduler
-1.2113 s → 0.2536 s (**4.78×**); assistant context 9,855 → 7,426 chars (**24.6% smaller**);
+**Optimised components** (`benchmarks/bench.py --ports 800`): port scan 1.7714 s → 0.5903 s
+(**3.00×**); port-scan normalisation 0.0467 s → 0.0012 s (**40.5×**); task scheduler 1.2095 s →
+0.1965 s (**6.16×**); assistant context 9,855 → 7,426 chars (**24.6% smaller**);
 `ExecutionScope.authorise` on an allowlisted target 0.032 ms median.
 
-**Startup** (`benchmarks/startup.py`, offscreen): first frame 5,689.5 ms, services 2,079.4 ms,
-window 3,560.1 ms, RSS 135 MB, workspace refresh 229.8 ms, close 3,971.2 ms.
+**Startup** (`benchmarks/startup.py`, offscreen): first frame 1,608.1 ms, services 561.0 ms,
+window 1,036.8 ms, RSS 137.7 MB, workspace refresh 64.4 ms, close 3,331.8 ms.
 
-**Sub-2 ms local operations** (`benchmarks/latency.py`, median): cache hit 0.0016 ms; cache
-`get_or_compute` hit 0.0020 ms; `cache_key_for` 0.0137 ms; approval `evaluate` T0 0.0964 ms; agent
-resolve 0.0012 ms; agent describe 0.0027 ms; agent route 0.0328 ms; agent status 0.0059 ms; agent
-history 0.0016 ms; dispatch status (all 14) 0.0391 ms; API list agents 0.1072 ms; API route
-0.1783 ms.
+**Sub-2 ms local operations** (`benchmarks/latency.py --no-model --no-network`, median, two
+consecutive runs on the current tree, 2026-12-17): cache hit 0.0009 ms; cache `get_or_compute` hit
+0.0005 ms; `cache_key_for` 0.0027 ms; approval `evaluate` T0 0.0223 ms; agent resolve 0.0002 ms;
+agent describe 0.0006 ms; agent route 0.0085 ms; agent status 0.0036 ms; agent history 0.0010 ms;
+dispatch status (all 14) 0.0044 ms; API list agents 0.0132 ms; API route 0.0220 ms. The agent
+`status` handlers are in-memory: the QA handler snapshots its three repository-path checks when the
+manager is built and re-probes only when dispatched with `{"refresh": true}`.
 
 **Where sub-2 ms does *not* hold, stated honestly:** HTTP `/v1/models` on the local BitLLM gateway
 (median 4.05 ms), loopback TCP connect (median 1.27 ms, p95 11.77 ms), internet TCP connect
@@ -560,7 +574,7 @@ reports. Evidence includes the audit trail, crypto verification reports and benc
 
 ## 19. API and frontend
 
-- **Frontend**: Qt Widgets + QPainter, built in `zeus/`; no web stack. 19 workspaces:
+- **Frontend**: Qt Widgets + QPainter, built in `zeus/`; no web stack. 20 workspaces:
   `chat` (AI ASSISTANT, landing view), `ops` (Dashboard), `analyst`, `payloads`, `evolution`,
   `crypto`, `opsec`, `system`, `assess`, `defense`, `reports`, `tasks`, `intel`, `knowledge`,
   `graph`, `explorer`, `approvals`, `control`, `validation`.
@@ -572,8 +586,11 @@ reports. Evidence includes the audit trail, crypto verification reports and benc
 - **Network API**: `python -m zeus --serve [--host H] [--port P] [--remote]` exposes that same
   boundary over loopback HTTP with bearer tokens; every request is one adjudicated
   `ApiServer.call`, so roles, approvals, rate limits and audit apply unchanged. `GET /health` is
-  unauthenticated; everything else needs `Authorization: Bearer <token>`. Plaintext HTTP is
-  loopback-only unless `--remote` is passed explicitly; there is no TLS listener.
+  unauthenticated; everything else needs `Authorization: Bearer <token>`. Plaintext HTTP binds to
+  loopback by default. `--remote` explicitly permits a non-loopback bind. TLS is opt-in through
+  `--api-tls` or `api.tls = true`; ZEUS generates a self-signed certificate unless a certificate
+  and key are configured. A remote bind can still use plaintext, so clients must enable TLS and
+  trust or pin the configured certificate when confidentiality is required.
 - **Standalone UI**: Tkinter Neo-Matrix dashboard in `ZEUS_v9.3.py`.
 - **Theme**: eDEX-style dark cockpit; palettes `matrix` (default), `tron`, `blade`, `amber`,
   `mono`, accent override and reduced-motion mode.
@@ -691,8 +708,8 @@ QT_QPA_PLATFORM=offscreen python3 -m pytest tests -p no:cacheprovider -o addopts
 python3 -m work.audit_features      # 35/35 feature audit against the real system
 ```
 
-Latest full run (this session): **899 passed, 1 skipped** in 159.20 s across 46 test files
-(900 collected), exit 0. The single skip is a conditional random-candidate skip in
+Latest full run (this session): **911 passed, 1 skipped** in 160.30 s across 52 test files
+(912 collected), exit 0. The single skip is a conditional random-candidate skip in
 `tests/test_evolution_lab.py`. Coverage spans config, database/audit chain, approval matrix,
 execution scope, API boundary/backend, the network API server, traffic evidence, the dual
 asset/exploration graph, the planner/worker campaign loop, AI degraded-mode availability, GUI
@@ -720,7 +737,7 @@ The v10 suites added or expanded:
 Other checks:
 
 ```bash
-python3 tools/smoke.py           # 19 workspaces built/refreshed, 0 failures
+python3 tools/smoke.py           # 20 workspaces built/refreshed, 0 failures
 python3 ZEUS_v9.3.py --selftest  # 58/58 passed
 python3 -m zeus.zdeg             # passes with no blocking findings
 python3 -m work.bench_stages     # %-ms percentiles for the hot path
@@ -820,10 +837,10 @@ executed here).
 ## 29. Current status
 
 - Version: **10.0** (v9.3 core + v10 validation upgrade; `ZEUS_v9.3.py` engine unchanged).
-- Tests: **899 passed, 1 skipped** (900 collected) on Windows 11 / Python 3.14.5 / PySide6 6.12.1.
+- Tests: **911 passed, 1 skipped** (912 collected) on Windows 11 / Python 3.14.5 / PySide6 6.12.1.
 - Feature audit: **35/35 passed, 0 failed** against the real boundary, gate and desktop.
-- Hot path: **median 0.016 ms, p99 0.052 ms** for a gated machine-control call (budget 2 ms).
-- Shell smoke: **19 workspaces, 0 failures**. Standalone selftest: **58/58**. ZDEG gate: **PASS**.
+- Hot path: **median 0.015 ms, p99 0.047 ms** for a gated machine-control call (budget 2 ms).
+- Shell smoke: **20 workspaces, 0 failures**. Standalone selftest: **58/58**. ZDEG gate: **PASS**.
 - v10 additions: approval-gated machine control (`zeus/desktop_control.py`, CONTROL workspace,
   `ApprovalChannel`), durable gate consumers, traffic evidence proxy, planner campaign loop, dual
   asset/exploration graph with coverage anchors, authenticated network API server, Validation
@@ -917,35 +934,37 @@ Measured with `benchmarks/latency.py --no-model --json benchmarks/latency.json` 
 
 | Operation | Category | median | p95 | sub-2 ms |
 | --- | --- | --- | --- | --- |
-| `asset_upsert_new` | durable-sqlite | 0.9895 ms | 2.8165 ms | yes (median) |
-| `asset_lookup_indexed` | durable-sqlite | 0.0204 ms | 0.0352 ms | yes |
-| `anchor_link` | durable-sqlite | 0.0459 ms | 0.0831 ms | yes |
-| `anchor_reverse_lookup` | durable-sqlite | 0.0430 ms | 0.0501 ms | yes |
-| `coverage_query_indexed` | durable-sqlite | 1.6518 ms | 2.9568 ms | yes (median) |
-| `traffic_metadata_insert` | durable-sqlite | 2.8767 ms | 47.9196 ms | **no** |
-| `traffic_metadata_fetch` | durable-sqlite | 0.0219 ms | 0.0386 ms | yes |
-| `intent_enqueue` | durable-sqlite | 1.1224 ms | 3.8924 ms | yes (median) |
-| `api_auth_and_dispatch` | internal-call | 0.0177 ms | 0.0188 ms | yes |
-| `desktop.control` call (this session) | internal-call | 0.016 ms | 0.052 ms (p99) | yes |
+| `asset_upsert_new` | durable-sqlite | 0.9708 ms | 2.9327 ms | yes (median) |
+| `asset_lookup_indexed` | durable-sqlite | 0.0211 ms | 0.0619 ms | yes |
+| `anchor_link` | durable-sqlite | 0.0630 ms | 0.0916 ms | yes |
+| `anchor_reverse_lookup` | durable-sqlite | 0.0448 ms | 0.0528 ms | yes |
+| `coverage_query_indexed` (cached refresh) | durable-sqlite | 0.0337 ms | 0.0354 ms | yes |
+| `traffic_metadata_insert` | durable-sqlite | 2.4287 ms | 14.0300 ms | **no** |
+| `traffic_metadata_fetch` | durable-sqlite | 0.0207 ms | 0.0357 ms | yes |
+| `intent_enqueue` | durable-sqlite | 1.2066 ms | 2.2150 ms | yes (median) |
+| `api_auth_and_dispatch` | internal-call | 0.0289 ms | 0.0329 ms | yes |
+| `desktop.control` call (`work.bench_stages`) | internal-call | 0.015 ms | 0.047 ms (p99) | yes |
 
 `traffic_metadata_insert` is a durable SQLite commit of an evidence row and is reported honestly as
-**not** sub-2 ms; it is never folded into a local-interactive claim. The coverage query returns
-counters from indexed aggregates plus a bounded 200-asset page (`limit`, `returned`, `truncated`),
-which is what keeps it inside the interactive budget on a realistic graph.
+**not** sub-2 ms; it is never folded into a local-interactive claim. `coverage_query_indexed` measures
+the repeat-refresh path: three index counts validate the coverage cache, and the bounded 200-asset
+page is served from the same validated payload; a cold scan of every asset is not claimed as sub-2 ms.
 
 ### v10 limitations (not verified / not implemented)
 
 - HTTPS interception has unit coverage for the local CA, host certificates and enable/disable, but
   there is **no automated end-to-end CONNECT/MITM capture test**; treat full HTTPS interception as
   PARTIAL until exercised against a real browser.
-- The campaign planner is deterministic only; the optional AI-backed planning mode is **not
-  implemented**.
-- The API server has no TLS listener and no SSE progress stream; it binds loopback by default and
-  requires an explicit `allow_remote` flag for anything else.
+- AI-backed planning is available as an optional planner that proposes bounded HTTP observations;
+  its parser and scope checks have offline tests, but a live model-backed campaign has not been
+  verified. Deterministic planning remains the default.
+- The API listener supports opt-in TLS but has no SSE progress stream. It binds loopback by default;
+  a non-loopback bind requires `--remote`, while TLS remains a separate opt-in.
 - Evidence bodies are not secret-scanned: header redaction is enforced, body redaction is not. Do not
   record traffic containing credentials in bodies.
 - Machine control is Windows-only, and no live Linux isolation, external-tool or real-model-server
-  verification was performed in this session.
+  verification was performed in this session. Latest suite and benchmark results are in
+  [`VERIFICATION.md`](VERIFICATION.md), Addendum E.
 
 ---
 
@@ -954,5 +973,10 @@ which is what keeps it inside the interactive budget on a realistic graph.
 - [`VERIFICATION.md`](VERIFICATION.md) — engineering/QA report: commands, full benchmark tables,
   PASS/PARTIAL/FAIL matrix, defect register, unresolved items and Git delivery record.
 - [`docs/SPEC.md`](docs/SPEC.md), [`docs/AGENTS.md`](docs/AGENTS.md) — specifications.
+- [`docs/THREAT_MODEL.md`](docs/THREAT_MODEL.md) — assets, trust boundaries, threats T1–T23.
+- [`docs/RISK_REGISTER.md`](docs/RISK_REGISTER.md) — scored risks, accepted-risk decisions (R-01).
+- [`docs/CONTROL_MATRIX.md`](docs/CONTROL_MATRIX.md) — NIST 800-53/800-207 and OWASP ASVS mapping.
+- [`docs/SBOM.cdx.json`](docs/SBOM.cdx.json) — CycloneDX 1.6 SBOM (`tools/make_sbom.py`).
+- [`docs/INDEPENDENT_ASSESSMENT.md`](docs/INDEPENDENT_ASSESSMENT.md) — assessment package and gaps.
 - [`docs/FUSION_REPORT.md`](docs/FUSION_REPORT.md) — DNA-evolution, cryptography and fusion report.
 - [`docs/ZEUS_UI_DESIGN_SPEC.md`](docs/ZEUS_UI_DESIGN_SPEC.md) — UI design language.

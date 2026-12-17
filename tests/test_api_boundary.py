@@ -99,6 +99,45 @@ def test_rate_limit_is_enforced_and_audited():
     assert "limited" in [record.outcome for record in server.audit.records()]
 
 
+def test_rate_limit_is_atomic_under_concurrency():
+    """Three callers past the gate at once must not all spend the last slot."""
+    import threading
+
+    # The clock is read before the rate lock is taken, so a barrier in the clock
+    # holds every caller at the decision point: all three then race for the one
+    # remaining slot. A cached "last decision" fast path lets all three through.
+    barrier = threading.Barrier(3)
+    reached = []
+
+    def clock():
+        reached.append(1)
+        # Skip the first (sequential) call; hold the next three at the gate.
+        if 2 <= len(reached) <= 4:
+            barrier.wait(timeout=5)
+        return 1000.0
+
+    server = _server(approvals=lambda *args: True, clock=clock)
+    client = ab.ApiClient(server, "operator")
+    client.call("data.write", "put", key="1", value="a")
+    outcomes = []
+
+    def call_once():
+        try:
+            client.call("data.write", "put", key="2", value="v")
+            return True
+        except ab.RateLimited:
+            return False
+
+    workers = [threading.Thread(target=lambda: outcomes.append(call_once()))
+               for _ in range(3)]
+    for worker in workers:
+        worker.start()
+    for worker in workers:
+        worker.join(10)
+        assert not worker.is_alive()
+    assert outcomes.count(True) == 1, outcomes
+
+
 def test_rate_limit_window_expires():
     now = {"t": 0.0}
     server = _server(approvals=lambda capability: True,

@@ -180,13 +180,31 @@ class CertificateAuthority:
         # context stays fast; nothing is written until a CA is actually needed.
 
     # ---- CA lifecycle ----
+    @staticmethod
+    def _has_authority_key_id(path: Path) -> bool:
+        """Whether a certificate carries an Authority Key Identifier.
+
+        OpenSSL 3.4 and later refuse a chain whose certificates omit the AKI
+        ("Missing Authority Key Identifier"), so a CA issued before this check
+        produces leaves no modern client will accept. Material without it is
+        therefore treated as absent and reissued, once.
+        """
+        from cryptography import x509
+        try:
+            cert = x509.load_pem_x509_certificate(Path(path).read_bytes())
+            cert.extensions.get_extension_for_class(x509.AuthorityKeyIdentifier)
+            return True
+        except Exception:
+            return False
+
     def _ensure_ca(self) -> None:
         from cryptography import x509
         from cryptography.hazmat.primitives import hashes, serialization
         from cryptography.hazmat.primitives.asymmetric import rsa
         from cryptography.x509.oid import NameOID
         with self._lock:
-            if self.ca_cert_path.exists() and self.ca_key_path.exists():
+            if (self.ca_cert_path.exists() and self.ca_key_path.exists()
+                    and self._has_authority_key_id(self.ca_cert_path)):
                 return
             key = rsa.generate_private_key(public_exponent=65537, key_size=2048)
             subject = issuer = x509.Name([
@@ -209,6 +227,8 @@ class CertificateAuthority:
                     encipher_only=False, decipher_only=False), critical=True)
                 .add_extension(x509.SubjectKeyIdentifier.from_public_key(key.public_key()),
                                critical=False)
+                .add_extension(x509.AuthorityKeyIdentifier.from_issuer_public_key(
+                    key.public_key()), critical=False)
                 .sign(key, hashes.SHA256())
             )
             self.ca_key_path.write_bytes(key.private_bytes(
@@ -219,6 +239,13 @@ class CertificateAuthority:
                 self.ca_key_path.chmod(0o600)
             except OSError:
                 pass
+            # Leaves signed by a replaced CA cannot verify against the new one.
+            self._leaf_cache.clear()
+            for stale in self.cert_dir.glob("*"):
+                try:
+                    stale.unlink()
+                except OSError:
+                    pass
 
     @property
     def ca_path(self) -> Path:
@@ -252,7 +279,8 @@ class CertificateAuthority:
                 return cached
             cert_path = self.cert_dir / f"{safe}.pem"
             key_path = self.cert_dir / f"{safe}.key"
-            if cert_path.exists() and key_path.exists():
+            if (cert_path.exists() and key_path.exists()
+                    and self._has_authority_key_id(cert_path)):
                 self._leaf_cache[host] = (cert_path, key_path)
                 return cert_path, key_path
             ca_cert = x509.load_pem_x509_certificate(self.ca_path.read_bytes())
@@ -279,6 +307,17 @@ class CertificateAuthority:
                 .add_extension(x509.BasicConstraints(ca=False, path_length=None), critical=True)
                 .add_extension(x509.ExtendedKeyUsage([ExtendedKeyUsageOID.SERVER_AUTH]),
                                critical=False)
+                # Modern OpenSSL rejects a leaf without an AKI pointing at its
+                # issuer, and clients need the SKI to build that chain.
+                .add_extension(x509.AuthorityKeyIdentifier.from_issuer_public_key(
+                    ca_cert.public_key()), critical=False)
+                .add_extension(x509.SubjectKeyIdentifier.from_public_key(key.public_key()),
+                               critical=False)
+                .add_extension(x509.KeyUsage(
+                    digital_signature=True, content_commitment=False,
+                    key_encipherment=True, data_encipherment=False,
+                    key_agreement=False, key_cert_sign=False, crl_sign=False,
+                    encipher_only=False, decipher_only=False), critical=True)
                 .sign(ca_key, hashes.SHA256())
             )
             key_path.write_bytes(key.private_bytes(

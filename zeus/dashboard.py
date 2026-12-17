@@ -35,7 +35,6 @@ def _compact_time(stamp: str) -> str:
 
 class Dashboard(QWidget):
     open_workspace = Signal(str)
-    ai_token = Signal(int, str)
 
     def __init__(self, ctx, controller, parent: QWidget | None = None):
         super().__init__(parent)
@@ -45,8 +44,6 @@ class Dashboard(QWidget):
         self._approvals: dict[str, ApprovalBar] = {}
         self._busy = False
         self._last_sample = None
-        self._ai_request_seq = 0
-        self._ai_streaming = False
         self._build()
         self._connect()
         self._sample()
@@ -265,46 +262,26 @@ class Dashboard(QWidget):
         self.execution_panel = execution
         bottom.addWidget(execution)
 
-        assistant = Panel("Assistant", self.theme, caption="adds no facts of its own")
+        # One assistant, not two. This panel used to carry its own copy of the
+        # chat - a second model picker, a second composer and a private copy of
+        # the request pipeline (whose SEND raised NameError on `stream_enabled`
+        # before any model ran). The landing view `chat` is the complete,
+        # working assistant; a second conversation surface only split the state,
+        # so the dashboard summarises the recorded conversation and hands the
+        # operator straight to it.
+        assistant = Panel("Assistant", self.theme, caption="recorded conversation · opens AI ASSISTANT")
         self.chat_view = LogView(self.theme, max_blocks=3000, read_only=True,
                                  timestamp=False, wrap=True)
         self.chat_view.setPlaceholderText(
-            "Ask about the recorded plan, findings or command output. "
-            "The assistant sees only what is on this screen.")
+            "The conversation with records lives in AI ASSISTANT (sidebar, or the "
+            "button below). It shows only what is recorded here.")
         assistant.add(self.chat_view, 1)
-        self.ai_model = QComboBox()
-        self.ai_model.setEditable(False)
-        self.ai_model.addItem("model —")
-        try:
-            default_model = self.ctx.ai.default_model()
-        except Exception:
-            default_model = ""
-        if default_model:
-            self.ai_model.addItem(
-                f"{default_model} · {self.ctx.ai.provider}", default_model)
-            self.ai_model.setCurrentIndex(1)
-        self.ai_refresh = QPushButton("LIST MODELS")
-        self.ai_refresh.setProperty("role", "ghost")
-        model_row = QHBoxLayout()
-        model_row.setSpacing(SPACE["xs"])
-        model_row.addWidget(self.ai_model, 1)
-        model_row.addWidget(self.ai_refresh)
-        assistant.add_layout(model_row)
-        from .widgets.terminal import EditorView
-        self.ai_input = EditorView(self.theme, placeholder="Message the assistant "
-                                                           "(Ctrl+Enter to send)")
-        self.ai_input.setFixedHeight(62)
-        assistant.add(self.ai_input, 0)
-        ai_row = QHBoxLayout()
-        ai_row.setSpacing(SPACE["xs"])
-        self.ai_send = QPushButton("SEND")
-        self.ai_send.setProperty("role", "primary")
-        self.ai_clear = QPushButton("CLEAR")
-        self.ai_clear.setProperty("role", "ghost")
-        ai_row.addStretch(1)
-        ai_row.addWidget(self.ai_clear)
-        ai_row.addWidget(self.ai_send)
-        assistant.add_layout(ai_row)
+        self.open_assistant = QPushButton("OPEN AI ASSISTANT  ›")
+        self.open_assistant.setProperty("role", "primary")
+        self.open_assistant.setToolTip("Continue this conversation in the one assistant")
+        self.open_assistant.clicked.connect(
+            lambda: self.open_workspace.emit("chat"))
+        assistant.add(self.open_assistant, 0)
         self.assistant_panel = assistant
         bottom.addWidget(assistant)
         bottom.setSizes([300, 360, 300])
@@ -388,11 +365,6 @@ class Dashboard(QWidget):
         self.scope_combo.currentTextChanged.connect(self._scope_edited)
         self.allow_edit.editingFinished.connect(self._scope_edited)
         self.deny_edit.editingFinished.connect(self._scope_edited)
-        self.ai_send.clicked.connect(self._send_ai)
-        self.ai_clear.clicked.connect(self.chat_view.clear_log)
-        self.ai_refresh.clicked.connect(self._list_models)
-        self.ai_token.connect(self._on_ai_token)
-        self.ai_input.submitted.connect(self._send_ai)
         self._plan_only_toggled(self.plan_only.isChecked())
 
         self.ctx.project_changed.connect(lambda _p: self.refresh())
@@ -866,149 +838,6 @@ class Dashboard(QWidget):
 
         run_async(self, work, done, failed, name="zeus-resolve")
 
-    # ------------------------------------------------------------- assistant
-    def _list_models(self) -> None:
-        self.ai_refresh.setEnabled(False)
-        self.ai_refresh.setText("LISTING…")
-
-        def done(models) -> None:
-            self.ai_refresh.setEnabled(True)
-            self.ai_refresh.setText("LIST MODELS")
-            self.ai_model.clear()
-            default_model = ""
-            try:
-                default_model = self.ctx.ai.default_model()
-            except Exception:
-                default_model = ""
-            for model in models:
-                self.ai_model.addItem(f"{model.name} · {model.provider}", model.name)
-            if not models:
-                self.ai_model.addItem("no models")
-            else:
-                wanted = self.ai_model.findData(default_model)
-                if wanted >= 0:
-                    self.ai_model.setCurrentIndex(wanted)
-
-        def failed(message: str) -> None:
-            self.ai_refresh.setEnabled(True)
-            self.ai_refresh.setText("LIST MODELS")
-            self.ai_model.clear()
-            self.ai_model.addItem("unavailable")
-            self.ctx.notify(f"Model discovery failed: {message}", "warn")
-
-        run_async(self, lambda: self.ctx.ai.list_models(), done, failed,
-                  name="zeus-models")
-
-    def _send_ai(self) -> None:
-        text = self.ai_input.toPlainText().strip()
-        if not text:
-            return
-        model = self.ai_model.currentData() or self.ai_model.currentText()
-        if not model or model in ("model —", "unavailable", "no models"):
-            try:
-                model = self.ctx.ai.default_model()
-            except Exception:
-                model = ""
-        if not model:
-            self.ctx.notify("Select a model first (LIST MODELS)", "warn")
-            return
-        self.ai_input.clear()
-        self.chat_view.append_line(f"YOU  {text}", "accent", timestamp=False)
-        context = self._assistant_context()
-        from .ai_client import SYSTEM_PROMPT, local_response
-        messages = [
-            {"role": "system", "content":
-                SYSTEM_PROMPT + " Answer using only the supplied operational context. "
-                "If the context lacks the answer, say what is missing instead of "
-                "guessing. Be concise and technical."},
-            {"role": "user", "content": f"{context}\n\nQUESTION\n{text}"},
-        ]
-        import threading
-        cancel = threading.Event()
-        self._ai_cancel = cancel
-        provider = self.ctx.config.get("ai.provider", "bitllm")
-
-        if provider == "openai":
-            self.ctx.notify("External provider transfer requires approval", "warn")
-            request = self.ctx.approvals.submit(
-                project_id=self.ctx.project_id, requester="operator", category="ai",
-                action=f"Send operational context to external model {model}",
-                target=self.ctx.config.get("ai.external_base_url", ""), tier="T2",
-                reason="Prompts leave the host only with an explicit decision.",
-                evidence=f"{len(context)} characters of operational context.",
-                rollback="No remote state is modified by a completion request.")
-            if request.status == "PENDING":
-                self.chat_view.append_line(
-                    "External transfer awaits approval — see the approval bar.",
-                    "warn", timestamp=False)
-                self.add_approval(request)
-                return
-            if request.status != "APPROVED":
-                # Blocked, rejected or otherwise not approved: the context never
-                # leaves the host. Only an APPROVED decision may proceed.
-                self.chat_view.append_line(
-                    f"External transfer refused ({request.status.lower()}) — "
-                    f"nothing was sent.", "danger", timestamp=False)
-                return
-
-        def work():
-            if stream_enabled:
-                return self.ctx.ai.chat(
-                    messages, model, cancel=cancel,
-                    on_token=lambda piece: self.ai_token.emit(
-                        request_id, piece))
-            return self.ctx.ai.chat(messages, model, cancel=cancel)
-
-        def done(answer: str) -> None:
-            if request_id != self._ai_request_seq:
-                return
-            self._ai_streaming = False
-            reply = answer.strip() or "(empty response)"
-            if stream_enabled:
-                self.chat_view.finish_stream(reply, "text")
-            else:
-                self.chat_view.append_line(reply, "text", timestamp=False)
-            self.ctx.play("complete")
-
-        def failed(message: str) -> None:
-            if request_id != self._ai_request_seq:
-                return
-            self._ai_streaming = False
-            fallback = local_response(text, context)
-            notice = f"[model unavailable · {message}]\n{fallback}"
-            if stream_enabled:
-                self.chat_view.finish_stream(notice, "warn")
-            else:
-                self.chat_view.append_line(notice, "warn", timestamp=False)
-            self.ctx.notify("Model unavailable; answered offline", "warn")
-
-        self._ai_request_seq += 1
-        request_id = self._ai_request_seq
-        try:
-            stream_enabled = bool(self.ctx.config.get("ai.stream", True))
-        except Exception:
-            stream_enabled = True
-        self._ai_streaming = stream_enabled
-        if stream_enabled:
-            self.chat_view.begin_stream()
-        else:
-            self.chat_view.append_line("…", "dim", timestamp=False)
-        run_async(self, work, done, failed, name="zeus-ai")
-
-    def _on_ai_token(self, request_id: int, piece: str) -> None:
-        if request_id == self._ai_request_seq and self._ai_streaming:
-            self.chat_view.stream_chunk(piece)
-
-    def _assistant_context(self) -> str:
-        from .ai_client import build_context
-        plan = self.plan_view.toPlainText()[-4000:]
-        tail = self.exec_view.toPlainText()[-4000:]
-        return build_context(
-            project=self.ctx.project(), target=self.target_edit.text().strip(),
-            findings=self.ctx.findings(limit=20), plan=plan, execution_tail=tail,
-            model=self.ai_model.currentData() or "",
-            extra="Scope classification and approvals are enforced by ZEUS, not by you.")
-
     # -------------------------------------------------------------- filesystem
     def _fs_clicked(self, index: QModelIndex) -> None:
         path = self.fs_model.filePath(index)
@@ -1023,7 +852,7 @@ class Dashboard(QWidget):
         for tile in self.tiles.values():
             tile.set_theme(theme)
         for view in (self.plan_view, self.exec_view, self.chat_view,
-                     self.activity_view, self.ai_input):
+                     self.activity_view):
             view.set_theme(theme)
         self.cpu_spark.set_theme(theme)
         self.cpu_meter.set_theme(theme)

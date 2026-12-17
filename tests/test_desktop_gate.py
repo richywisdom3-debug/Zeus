@@ -185,6 +185,20 @@ def test_an_auto_approved_policy_verdict_is_not_a_human_approval(workspace):
     assert channel.snapshot()["granted"] == 0
 
 
+def test_open_app_delegates_to_the_allowlisted_launcher(workspace, monkeypatch):
+    from zeus.desktop_control import DesktopControl
+
+    argv_seen = []
+    workspace["config"].set("security.desktop_control", True)
+    monkeypatch.setattr("zeus.launcher.resolve", lambda app: r"C:\Tools\editor.exe")
+    monkeypatch.setattr("zeus.launcher._spawn",
+                        lambda argv: argv_seen.append(argv) or 4242)
+    result = DesktopControl(workspace["db"], workspace["config"],
+                            workspace["project_id"]).app_open("editor")
+    assert result["pid"] == 4242
+    assert argv_seen == [[r"C:\Tools\editor.exe"]]
+
+
 def test_channel_reports_its_state(rig):
     api, channel = rig["api"], rig["channel"]
     assert channel.snapshot()["connected"] is True

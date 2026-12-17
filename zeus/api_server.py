@@ -12,6 +12,7 @@ import hmac
 import ipaddress
 import json
 import secrets
+import ssl
 import threading
 from datetime import datetime, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -62,6 +63,37 @@ class TokenStore:
 class _HTTPServer(ThreadingHTTPServer):
     daemon_threads = True
     allow_reuse_address = True
+    #: Set by NetworkApiServer when TLS is enabled; ``None`` means plaintext.
+    ssl_context = None
+
+    def get_request(self):
+        """Accept, then wrap in TLS when the listener is encrypted.
+
+        Wrapping here (rather than in the handler) keeps every request path -
+        including the 401 for a bad bearer token - on the same transport, and a
+        client that fails the handshake never reaches routing at all.
+        """
+        sock, address = super().get_request()
+        context = self.ssl_context
+        if context is None:
+            return sock, address
+        try:
+            # Do not perform the handshake in ``get_request``: it runs on the
+            # single accept loop, so one incomplete ClientHello would prevent
+            # every other client from being accepted.  Defer the handshake to
+            # the per-request worker and bound it with the handler's socket
+            # timeout.
+            sock.settimeout(10.0)
+            return context.wrap_socket(sock, server_side=True,
+                                       do_handshake_on_connect=False), address
+        except (ssl.SSLError, OSError):
+            # A failed handshake is a client that does not trust this
+            # certificate, not a server fault: close and keep serving.
+            try:
+                sock.close()
+            except OSError:
+                pass
+            raise
 
 
 # Boundary exceptions are the only error taxonomy: transport maps, never invents.
@@ -86,11 +118,12 @@ class NetworkApiServer:
     """Loopback-only by default; remote plaintext requires two explicit flags."""
 
     def __init__(self, boundary: ApiServer, tokens: TokenStore, *, host="127.0.0.1", port=0,
-                 allow_remote=False, body_limit=MAX_BODY, max_workers=8, db=None):
+                 allow_remote=False, body_limit=MAX_BODY, max_workers=8, db=None,
+                 tls_cert=None, tls_key=None):
         host = host or "127.0.0.1"
         address = ipaddress.ip_address(host)
         if not address.is_loopback and not allow_remote:
-            raise ValueError("remote plaintext API requires allow_remote=True")
+            raise ValueError("remote API requires allow_remote=True")
         self.host, self.port = host, int(port)
         self.body_limit = min(MAX_BODY, max(1024, int(body_limit)))
         self.boundary, self.tokens = boundary, tokens
@@ -100,6 +133,17 @@ class NetworkApiServer:
         self._semaphore = threading.BoundedSemaphore(min(16, max(1, int(max_workers))))
         self._server = None
         self._thread = None
+        # TLS is opt-in and requires both halves of a key pair; half a pair is a
+        # configuration error, not something to paper over with plaintext.
+        self.tls_cert, self.tls_key = tls_cert, tls_key
+        if bool(tls_cert) != bool(tls_key):
+            raise ValueError("tls_cert and tls_key must be provided together")
+        self.ssl_context = None
+        if tls_cert and tls_key:
+            context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+            context.minimum_version = ssl.TLSVersion.TLSv1_2
+            context.load_cert_chain(str(tls_cert), str(tls_key))
+            self.ssl_context = context
 
     @property
     def running(self):
@@ -107,12 +151,17 @@ class NetworkApiServer:
         return thread is not None and thread.is_alive()
 
     @property
+    def scheme(self):
+        return "https" if self.ssl_context is not None else "http"
+
+    @property
     def url(self):
-        return f"http://{self.host}:{self.port}" if self.running else ""
+        return f"{self.scheme}://{self.host}:{self.port}" if self.running else ""
 
     def status(self):
         return {"running": self.running, "host": self.host, "port": self.port,
-                "url": self.url, "body_limit": self.body_limit,
+                "url": self.url, "body_limit": self.body_limit, "scheme": self.scheme,
+                "tls": self.ssl_context is not None,
                 "boundary": type(self.boundary).__name__}
 
     def start(self):
@@ -124,6 +173,7 @@ class NetworkApiServer:
             api = owner
 
         self._server = _HTTPServer((self.host, self.port), Handler)
+        self._server.ssl_context = self.ssl_context
         self.port = int(self._server.server_address[1])
         self._thread = threading.Thread(target=self._server.serve_forever,
                                        kwargs={"poll_interval": 0.1},
@@ -167,6 +217,29 @@ class _Handler(BaseHTTPRequestHandler):
         self.connection.settimeout(10.0)
 
     # ---- transport helpers -------------------------------------------
+    def _read_body(self):
+        """Read the declared request body before any response is written.
+
+        Responding while inbound bytes are still queued makes the close an RST
+        on Windows, and the client loses the (correct) error response. Oversized
+        bodies are drained up to the absolute cap, then refused.
+        """
+        try:
+            length = int(self.headers.get("Content-Length", "0") or 0)
+        except ValueError:
+            return None, -1
+        if length <= 0:
+            return b"", length
+        if length > MAX_BODY:
+            remaining = MAX_BODY
+            while remaining > 0:
+                chunk = self.rfile.read(min(65536, remaining))
+                if not chunk:
+                    break
+                remaining -= len(chunk)
+            return None, length
+        return self.rfile.read(length), length
+
     def _send(self, status, payload):
         raw = json.dumps(payload, separators=(",", ":"), default=str).encode("utf-8")
         self.send_response(status)
@@ -205,33 +278,34 @@ class _Handler(BaseHTTPRequestHandler):
             identity = self._identity()
             if identity is None:
                 return
-            self._call(identity, "system.status.sample", "sample", {})
+            self._call(identity, "system.status", "sample", {})
             return
         self._error(404, "NOT_FOUND", "route not found")
 
     def do_POST(self):  # noqa: N802
-        if self.path not in ("/api/v1/call", "/api/v1/rpc"):
-            self._error(404, "NOT_FOUND", "route not found")
-            return
         if not self.api._semaphore.acquire(blocking=False):
+            self._read_body()
             self._error(429, "BUSY", "request capacity reached")
             return
         try:
+            # Drain first: an unauthorised or oversized request still has bytes
+            # in flight, and answering before reading them aborts the socket.
+            raw, length = self._read_body()
+            if self.path not in ("/api/v1/call", "/api/v1/rpc"):
+                self._error(404, "NOT_FOUND", "route not found")
+                return
             identity = self._identity()
             if identity is None:
                 return
-            try:
-                length = int(self.headers.get("Content-Length", "0") or 0)
-            except ValueError:
+            if length < 0:
                 self._error(400, "INVALID", "invalid Content-Length")
                 return
-            if length <= 0:
-                self._error(400, "INVALID", "JSON object required")
-                return
-            if length > self.api.body_limit:
+            if raw is None or length > self.api.body_limit:
                 self._error(413, "TOO_LARGE", "request body limit exceeded")
                 return
-            raw = self.rfile.read(length)
+            if not raw:
+                self._error(400, "INVALID", "JSON object required")
+                return
             try:
                 body = json.loads(raw.decode("utf-8"))
             except (UnicodeDecodeError, json.JSONDecodeError):

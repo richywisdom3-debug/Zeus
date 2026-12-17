@@ -73,3 +73,61 @@ def test_operation_lifecycle(workspace):
     row = {o["id"]: o for o in db.operations()}[op_id]
     assert row["status"] == "completed"
     assert row["plan"].startswith("[T1]")
+
+
+def test_a_batch_never_absorbs_another_threads_write(workspace):
+    """A rollback must not discard work that another thread committed to.
+
+    Batch depth used to be an instance flag, so a second thread saw "inside a
+    batch", skipped the connection lock and left its insert uncommitted in the
+    first thread's transaction -- a rollback there silently deleted it.
+    """
+    import threading
+    import time
+
+    db = workspace["db"]
+    pid = workspace["project_id"]
+    inside, release = threading.Event(), threading.Event()
+    owner_error = []
+
+    def insert(conn, title):
+        conn.execute(
+            "INSERT INTO tasks(id,project_id,title,status,agent,detail,created,updated)"
+            " VALUES(?,?,?,'queued','operator','',?,?)",
+            (f"t-{title}", pid, title, "2026-01-01T00:00:00+00:00",
+             "2026-01-01T00:00:00+00:00"))
+
+    def batched():
+        try:
+            with db.batch():
+                with db.transaction() as conn:
+                    insert(conn, "batched")
+                inside.set()
+                release.wait(10)
+                raise RuntimeError("batch fails")
+        except RuntimeError as exc:
+            owner_error.append(str(exc))
+
+    owner = threading.Thread(target=batched)
+    owner.start()
+    try:
+        assert inside.wait(10)
+
+        def concurrent():
+            with db.transaction() as conn:
+                insert(conn, "concurrent")
+
+        other = threading.Thread(target=concurrent)
+        other.start()
+        time.sleep(0.2)
+        assert other.is_alive(), "a concurrent writer must wait, not join the batch"
+    finally:
+        release.set()
+        owner.join(10)
+    if "other" in locals():
+        other.join(10)
+        assert not other.is_alive()
+    assert owner_error == ["batch fails"]
+    titles = {task["title"] for task in db.tasks()}
+    assert "concurrent" in titles
+    assert "batched" not in titles

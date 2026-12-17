@@ -303,12 +303,33 @@ def _credential_literals(tree: ast.AST):
                     yield value, [key.value]
 
 
+def _verify_chain_rows(rows: list[dict]) -> tuple[bool, str]:
+    """Recompute the hash chain exactly as ``Database.audit`` builds it."""
+    import hashlib
+
+    previous = "GENESIS"
+    for row in rows:
+        digest = hashlib.sha256(
+            f"{previous}|{row['ts']}|{row['actor']}|{row['event']}|{row['detail']}"
+            .encode("utf-8")).hexdigest()
+        if row["prev_hash"] != previous or row["hash"] != digest:
+            return False, f"link {row.get('id')} does not match its predecessor"
+        previous = row["hash"]
+    return True, f"{len(rows)} links verified"
+
+
 def audit_audit_chain(db: sqlite3.Connection,
                       verifier: Callable[[sqlite3.Connection], tuple[bool, str]]
                       | None = None) -> list[PostureFinding]:
-    """Confirm the hash-chained audit log is intact and non-empty."""
+    """Confirm the hash-chained audit log is intact and non-empty.
+
+    The table is ``audit`` - the one ``Database.audit`` writes and
+    ``Database.verify_audit`` reads. An earlier version queried ``audit_log``,
+    a table that has never existed, so every posture report carried a critical
+    "audit log cannot be read" finding and the real chain was never checked.
+    """
     try:
-        row = db.execute("SELECT COUNT(*) FROM audit_log").fetchone()
+        row = db.execute("SELECT COUNT(*) FROM audit").fetchone()
         count = int(row[0]) if row else 0
     except sqlite3.Error as exc:
         return [PostureFinding("audit", "audit-unavailable", "critical",
@@ -321,9 +342,21 @@ def audit_audit_chain(db: sqlite3.Connection,
             "audit log is empty",
             "Every decision should be chained; an empty log on a used install "
             "suggests the log was cleared."))
-    if verifier is not None:
+    check = verifier
+    if check is None:
+        # No caller-supplied verifier still gets a real check, as long as the
+        # table has the chained columns. An unknown schema is not guessed at.
         try:
-            ok, detail = verifier(db)
+            columns = {str(row[1]) for row in db.execute("PRAGMA table_info(audit)")}
+        except sqlite3.Error:
+            columns = set()
+        if {"prev_hash", "hash", "ts", "actor", "event", "detail"} <= columns:
+            rows = [dict(row) for row in
+                    db.execute("SELECT * FROM audit ORDER BY id").fetchall()]
+            check = lambda _db: _verify_chain_rows(rows)  # noqa: E731
+    if check is not None:
+        try:
+            ok, detail = check(db)
         except Exception as exc:  # pragma: no cover - defensive
             ok, detail = False, f"verifier raised {exc}"
         if not ok:

@@ -37,6 +37,16 @@ _coverage_lock = threading.Lock()
 _coverage_cache: dict[tuple, tuple[tuple, float, dict]] = {}
 
 
+def _db_key(db) -> str:
+    """Cache identity for a database.
+
+    ``id(db)`` is reused as soon as a Database is collected, which would let one
+    test's or workspace's counters answer another's query. Database instances
+    carry a process-unique ``uid``; the fallback keeps duck-typed doubles working.
+    """
+    return getattr(db, "uid", None) or str(id(db))
+
+
 def _counters_token(db, project_id: str) -> tuple[int, int, int]:
     """Cheap, exact fingerprint of the tables the counters are derived from."""
     row = db.query_one(
@@ -751,7 +761,7 @@ class DualGraph:
         # Counters are what the workspace, the API and reports ask for on every
         # refresh. They are cached until the next write through this module, so
         # a refresh does not re-scan the tables on the UI thread.
-        key = (id(self.db), pid, campaign)
+        key = (_db_key(self.db), pid, campaign)
         token = _counters_token(self.db, pid)
         counters = _coverage_cached(key, token)
         if counters is None:
@@ -790,7 +800,7 @@ class DualGraph:
         page = max(1, min(5000, int(limit)))
         # Repeat refreshes with identical shape are served from the validated
         # payload cache, so the UI refresh costs three index counts, not a scan.
-        page_key = (id(self.db), pid, campaign, page)
+        page_key = (_db_key(self.db), pid, campaign, page)
         cached_payload = _coverage_cached(page_key, token)
         if cached_payload is not None:
             return cached_payload

@@ -344,6 +344,36 @@ def test_api_backend_works_with_simple_namespace_ctx(workspace):
     assert out["ok"] and out["result"]["length"] == 5
 
 
+def test_qa_status_caches_filesystem_checks_until_refresh(monkeypatch):
+    manager = sa.build_manager(None)
+    calls: list[str] = []
+    is_dir = Path.is_dir
+    is_file = Path.is_file
+
+    def watched_is_dir(path):
+        calls.append("is_dir")
+        return is_dir(path)
+
+    def watched_is_file(path):
+        calls.append("is_file")
+        return is_file(path)
+
+    monkeypatch.setattr(Path, "is_dir", watched_is_dir)
+    monkeypatch.setattr(Path, "is_file", watched_is_file)
+
+    first = manager.dispatch("qa", "status")
+    assert first["ok"] and first["result"]["package"]
+    assert calls == []
+    first["result"]["package"] = False
+    cached = manager.dispatch("qa", "status")
+    assert cached["result"]["package"] is True
+    assert calls == []
+
+    refreshed = manager.dispatch("qa", "status", {"refresh": True})
+    assert refreshed["ok"]
+    assert calls == ["is_dir", "is_file", "is_dir"]
+
+
 # ------------------------------------------------------------------- speed
 def test_dispatch_registry_hot_path_stays_under_two_milliseconds(agent_ctx):
     manager = agent_ctx.specialized
@@ -359,11 +389,14 @@ def test_dispatch_registry_hot_path_stays_under_two_milliseconds(agent_ctx):
             assert manager.dispatch(key, "status")["ok"]
 
     samples: list[float] = []
+    samples_by_agent: dict[str, list[float]] = {key: [] for key in sa.AGENT_KEYS}
     for _ in range(40):
         for key in sa.AGENT_KEYS:
             started = time.perf_counter()
             envelope = manager.dispatch(key, "status")
-            samples.append((time.perf_counter() - started) * 1000.0)
+            elapsed = (time.perf_counter() - started) * 1000.0
+            samples.append(elapsed)
+            samples_by_agent[key].append(elapsed)
             assert envelope["ok"]
 
     ordered = sorted(samples)
@@ -375,6 +408,15 @@ def test_dispatch_registry_hot_path_stays_under_two_milliseconds(agent_ctx):
     print(f"dispatch: mean={mean_ms:.4f} ms median={median_ms:.4f} ms "
           f"p95={p95_ms:.4f} ms p99={p99_ms:.4f} ms "
           f"worst={worst_ms:.4f} ms over {len(samples)} calls")
+    slowest = sorted(
+        ((elapsed, key) for key, timings in samples_by_agent.items()
+         for elapsed in timings), reverse=True)[:5]
+    print("dispatch slowest samples:", ", ".join(
+        f"{key}={elapsed:.4f} ms" for elapsed, key in slowest))
+    for key, timings in samples_by_agent.items():
+        ordered_agent = sorted(timings)
+        p99_agent = ordered_agent[int(0.99 * (len(ordered_agent) - 1))]
+        print(f"  {key}: p99={p99_agent:.4f} ms max={max(timings):.4f} ms")
     # Sub-2 ms is asserted on the central tendency (median and mean). Tail
     # percentiles are reported for every run; on Windows a scheduler preemption
     # can push p95/p99 past 2 ms, so they only guard against a genuine stall.
