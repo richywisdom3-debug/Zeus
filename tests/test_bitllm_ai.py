@@ -35,13 +35,19 @@ class FakeResponse:
 
 
 def _capture(monkeypatch, response):
+    """Intercept the one seam where a provider request leaves ZEUS.
+
+    Patching ``urllib.request.urlopen`` is not enough: the client opens its own
+    opener so it can bound the connect stage. Patching that seam also guarantees
+    no test can ever reach a real provider.
+    """
     calls = []
 
-    def fake_urlopen(request, timeout=None):
-        calls.append((request, timeout))
+    def fake_open(request, *, connect_timeout=None, read_timeout=None):
+        calls.append((request, read_timeout))
         return response
 
-    monkeypatch.setattr("urllib.request.urlopen", fake_urlopen)
+    monkeypatch.setattr("zeus.ai_client._http_open", fake_open)
     return calls
 
 

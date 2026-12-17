@@ -9,10 +9,13 @@ from __future__ import annotations
 
 import json
 import os
+import socket
+import ssl
 import threading
 import time
 import urllib.error
 import urllib.request
+import http.client
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from typing import Callable, Iterable
@@ -108,6 +111,53 @@ class AIClient:
         except (TypeError, ValueError):
             value = 30.0
         return max(1.0, min(600.0, value))
+
+    def _number(self, key: str, default: float, low: float, high: float) -> float:
+        """Read a numeric setting, clamping it; a bad value falls back to default."""
+        raw = self.config.get(key, default)
+        try:
+            value = float(default if raw is None or raw == "" else raw)
+        except (TypeError, ValueError):
+            value = float(default)
+        return max(low, min(high, value))
+
+    @property
+    def connect_timeout(self) -> float:
+        """Seconds to wait for a provider to accept the connection."""
+        return self._number("ai.connect_timeout_s", 5, 1.0, 60.0)
+
+    @property
+    def read_timeout(self) -> float:
+        """Seconds to wait for the complete answer once connected.
+
+        BitLLM is P2P, so a queued peer can legitimately take minutes; callers
+        that cannot wait that long should cancel rather than shorten this.
+        """
+        return self._number("ai.read_timeout_s", 180, 5.0, 600.0)
+
+    @property
+    def fallback_on_outage(self) -> bool:
+        """Whether a failed first attempt should be retried on other models."""
+        return self.config.get("ai.fallback_on_outage", False) is True
+
+    @staticmethod
+    def _endpoint_unreachable(error: BaseException) -> bool:
+        """True when the failure is the host, not the model.
+
+        A refused, unreachable or timed-out endpoint fails identically for every
+        model, so failing over just repeats the outage. An HTTP error or a bad
+        response may be specific to one model and is worth one retry.
+        """
+        if isinstance(getattr(error, "__cause__", None), urllib.error.HTTPError):
+            return False
+        text = str(error).lower()
+        return any(marker in text for marker in (
+            "connection refused", "actively refused", "timed out", "timeout",
+            "getaddrinfo", "name or service not known", "temporary failure in "
+            "name resolution", "no route to host", "network is unreachable",
+            "connection reset", "cannot connect", "nodename nor servname",
+            "failed: [errno", "urlopen error",
+        ))
 
     def available(self) -> bool:
         """False while the provider is cooling down after repeated failures."""
@@ -248,7 +298,8 @@ class AIClient:
         request = urllib.request.Request(
             f"{self.bitllm_url}/models", method="GET",
             headers={"Authorization": f"Bearer {self.api_key}"})
-        with urllib.request.urlopen(request, timeout=timeout) as response:
+        with _http_open(request, connect_timeout=self.connect_timeout,
+                        read_timeout=timeout) as response:
             payload = json.loads(response.read().decode("utf-8"))
         names: list[str] = []
         for entry in payload.get("data", []):
@@ -283,7 +334,8 @@ class AIClient:
         if provider == "ollama":
             try:
                 request = urllib.request.Request(f"{self.ollama_url}/api/tags", method="GET")
-                with urllib.request.urlopen(request, timeout=timeout) as response:
+                with _http_open(request, connect_timeout=self.connect_timeout,
+                                read_timeout=timeout) as response:
                     payload = json.loads(response.read().decode("utf-8"))
                 for entry in payload.get("models", []):
                     name = entry.get("name", "")
@@ -306,7 +358,8 @@ class AIClient:
                     request = urllib.request.Request(
                         f"{self.external_url}/models",
                         headers={"Authorization": f"Bearer {self.external_key}"})
-                    with urllib.request.urlopen(request, timeout=timeout) as response:
+                    with _http_open(request, connect_timeout=self.connect_timeout,
+                                    read_timeout=timeout) as response:
                         payload = json.loads(response.read().decode("utf-8"))
                     for entry in payload.get("data", []):
                         name = entry.get("id", "")
@@ -410,8 +463,15 @@ class AIClient:
         callback = emit if on_token is not None else None
         try:
             return self._complete(messages, model, temperature, callback, cancel)
-        except AIError:
+        except AIError as error:
             if emitted or (cancel is not None and cancel.is_set()):
+                raise
+            if not self.fallback_on_outage and self._endpoint_unreachable(error):
+                # The host itself cannot be reached: retrying the same dead
+                # address on other models multiplies the wait with no chance of
+                # an answer, so the caller answers from the local floor instead.
+                # A model-specific failure (refusal, bad model id, HTTP error)
+                # still fails over, because another model may well answer.
                 raise
             # Only a request that produced nothing may be retried elsewhere; a
             # partial stream is never replayed into the same answer.
@@ -446,7 +506,8 @@ class AIClient:
             headers={"Content-Type": "application/json"})
         chunks: list[str] = []
         try:
-            with urllib.request.urlopen(request, timeout=180) as response:
+            with _http_open(request, connect_timeout=self.connect_timeout,
+                            read_timeout=self.read_timeout) as response:
                 if not on_token:
                     payload = json.loads(response.read().decode("utf-8"))
                     content = (payload.get("message") or {}).get("content", "")
@@ -506,10 +567,14 @@ class AIClient:
             headers=headers)
         # BitLLM is P2P: a queued peer can take a while, and non-streaming
         # callers wait for the full completion, so allow a long read window.
-        timeout = 180 if provider == "bitllm" else 45
+        # The *connect* stage is capped separately so an unreachable endpoint
+        # cannot hold a request open for minutes: a refused connection fails at
+        # once, a blackholed one fails after connect_timeout instead of read.
+        timeout = self.read_timeout if provider == "bitllm" else min(45.0, self.read_timeout)
         chunks: list[str] = []
         try:
-            with urllib.request.urlopen(request, timeout=timeout) as response:
+            with _http_open(request, connect_timeout=self.connect_timeout,
+                            read_timeout=timeout) as response:
                 if not on_token:
                     payload = json.loads(response.read().decode("utf-8"))
                     return payload["choices"][0]["message"]["content"]
@@ -607,6 +672,55 @@ def build_context(*, project: dict, target: str, findings: Iterable[dict],
         lines.append(_trim(extra, 1200))
     text = "\n".join(lines)
     return _trim(text, budget) if len(text) > budget else text
+
+
+def combo_connect_timeout(seconds: float) -> urllib.request.OpenerDirector:
+    """An opener that applies ``seconds`` only to the *connect* stage.
+
+    ``urlopen(timeout=...)`` uses one value for connecting and for reading, so
+    a peer that accepts the TCP handshake and then goes silent would hold the
+    request for the whole read timeout. This gives the connection a short
+    connect budget while leaving the read governed by the caller's timeout.
+    TLS and proxy handling are untouched: only the socket's timeout is set,
+    before the connection is used.
+    """
+    class _ConnectTimeoutHTTPConnection(http.client.HTTPConnection):
+        def connect(self):
+            self.sock = socket.create_connection(
+                (self.host, self.port), seconds, self.source_address)
+            if self._tunnel_host:
+                self._tunnel()
+
+    class _ConnectTimeoutHTTPSConnection(http.client.HTTPSConnection):
+        def connect(self):
+            self.sock = socket.create_connection(
+                (self.host, self.port), seconds, self.source_address)
+            if self._tunnel_host:
+                self._tunnel()
+            self.sock = self._context.wrap_socket(self.sock,
+                                                  server_hostname=self.host)
+
+    class _Handler(urllib.request.HTTPHandler, urllib.request.HTTPSHandler):
+        def http_open(self, req):
+            return self.do_open(_ConnectTimeoutHTTPConnection, req)
+
+        def https_open(self, req):
+            return self.do_open(_ConnectTimeoutHTTPSConnection, req,
+                                context=self._context)
+
+    handler = _Handler()
+    handler._context = ssl.create_default_context()
+    return urllib.request.build_opener(handler)
+
+
+def _http_open(request, *, connect_timeout: float, read_timeout: float):
+    """Open ``request`` with a bounded connect, then a bounded read.
+
+    Kept as a module-level function so tests can intercept the single place a
+    provider request leaves ZEUS, instead of patching urllib internals.
+    """
+    return combo_connect_timeout(connect_timeout).open(request,
+                                                       timeout=read_timeout)
 
 
 def local_response(question: str, context: str = "") -> str:

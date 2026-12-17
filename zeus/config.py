@@ -91,6 +91,16 @@ DEFAULT_CONFIG: dict[str, Any] = {
         # Optional token cap for completions: a smaller ceiling cuts latency a
         # lot. 0 means "no cap" (the provider default).
         "max_tokens": 0,
+        # How long to wait for the first byte from a provider before treating it
+        # as unavailable. A refused connection fails immediately; a blackholed
+        # peer would otherwise hold the request for minutes, which is exactly
+        # what "works when providers are down" must not do.
+        "connect_timeout_s": 5,
+        "read_timeout_s": 180,
+        # When the first attempt fails without producing a token, ZEUS answers
+        # from its local deterministic floor instead of retrying every fallback
+        # model and multiplying the outage wait.
+        "fallback_on_outage": False,
     },
     "terminal": {
         "shell": "",

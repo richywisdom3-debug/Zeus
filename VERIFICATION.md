@@ -927,7 +927,42 @@ Re-run after the fixes: full suite **1065 passed, 2 skipped**; smoke **21 worksp
 self-test **58/58**; ZDEG **PASS**, 147 advisory, digest `323d743d…c97771a2`; `git diff --check` clean;
 `ZEUS_v9.3.py` unchanged (0 diff lines).
 
-### H.5 What is NOT verified
+### H.6 Offline operation: does ZEUS work when its providers are unavailable?
+
+Audited at the request "confirm that ZEUS can work if its providers are unavailable". Method: every
+provider URL was pointed at a **closed port** (connection refused) and at a **blackhole** (a socket that
+accepts the TCP handshake and never replies). No mocks, no patched network.
+
+What already worked, and was confirmed:
+
+- **Startup and the other 20 workspaces** never block on a provider. The model catalogue falls back to
+  the built-in uncensored list, so a dead node yields 6 models in 2.1 s instead of an empty dropdown.
+- **The Assistant answers without a model.** With no model selected it replies immediately from
+  `local_response`; if the selected model fails, `failed()` still renders
+  `[model unavailable · <reason>]` followed by the local analysis, so the operator always gets an
+  answer that says what it is and what it is not.
+- **The circuit breaker works.** Two failures open it; the third call returns in **0.0 s** with an
+  explicit "unavailable after repeated model failures, retrying in Ns" rather than dialling again.
+- **Offline answers do not invent findings** — with no recorded findings it says so.
+
+| ID | Severity | Defect | Disposition |
+| --- | --- | --- | --- |
+| D-20 | HIGH | Every provider call used one timeout for both connecting and reading, and BitLLM's was **180 s**. Against a blackholed peer a single chat attempt waited ~3 minutes; with the default fallback chain ZEUS could sit in `WAITING…` for up to 9 minutes before showing the offline answer — the opposite of "works when providers are down". | Fixed: `_http_open` opens with `ai.connect_timeout_s` (default 5 s) and reads with `ai.read_timeout_s` (default 180 s). Measured: a blackholed peer now fails in **5.2 s** instead of 180 s; a refused port in **2.1 s**. |
+| D-21 | MEDIUM | An unreachable host was retried on every fallback model, multiplying the outage wait for zero chance of an answer. | Fixed: `_endpoint_unreachable()` distinguishes a host failure (refused/timeout/DNS) from a model-specific one (HTTP error, bad model). An outage no longer fails over; a model-specific failure still does, so genuine failover is preserved. `ai.fallback_on_outage` restores the old behaviour for operators who want it. |
+| D-22 | HIGH | **Test-safety regression introduced while fixing D-20**: the new opener bypassed `urllib.request.urlopen`, which the tests patched, so `test_chat_routes_freepi_and_external_providers` made a **real request to inference.freepi.ai** and hit a live 401. A test that reaches a real provider is a defect in its own right. | Fixed: every provider call (chat, streaming, Ollama, BitLLM discovery, model listing) now goes through the single seam `ai_client._http_open`; the test patches that seam. `test_every_provider_call_goes_through_one_seam` fails if a future change bypasses it. |
+| D-23 | LOW | `ai.read_timeout_s: 0` was silently treated as "unset" and became 180 (`float(value or default)`). | Fixed: one `_number()` helper clamps, and only `None`/`""` mean unset. |
+
+Verified after the fixes: full suite **1078 passed, 2 skipped** (both skips environmental and
+pre-existing: the evolution candidate and this machine's TLS to the outbound test endpoint); smoke
+**21 workspaces, 0 failures**; self-test **58/58**; ZDEG **PASS**, 146 advisory, digest
+`968f38c9…987a8be0`; `git diff --check` clean; `ZEUS_v9.3.py` unchanged.
+
+**Still not verified for offline operation:** BitLLM's own P2P behaviour when a peer disconnects mid-stream
+(the client treats a partial stream as final and never replays it — by design, but not exercised against a
+real node); and failover to a *different provider* (the chain fails over between models of the configured
+provider, not between bitllm/freepi/ollama).
+
+### H.7 What is NOT verified
 
 - **Driving a real desktop.** Every assertion here runs against a fake Win32 layer, because running
   them for real would type into whatever is on the tester's screen. The `SendInput` records, focus

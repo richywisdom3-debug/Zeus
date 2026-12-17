@@ -820,7 +820,14 @@ executed here).
 - **Qt fails headless** (CI/SSH): `export QT_QPA_PLATFORM=offscreen` (or `set` on Windows cmd).
 - **AI offline / BitLLM errors**: ensure the BitLLM gateway is listening on `127.0.0.1:7778` or
   switch provider/model in Settings (`ai.provider`, `BITLLM_BASE_URL`). ZEUS keeps working
-  offline; the standalone engine uses OfflineMind/Reflex.
+  offline; the standalone engine uses OfflineMind/Reflex. The Assistant still answers: with no
+  model it replies from local context immediately, and if the model fails you see
+  `[model unavailable · reason]` plus the local analysis — never a silent hang.
+- **How long ZEUS waits for a provider**: `ai.connect_timeout_s` (default 5 s) bounds *reaching*
+  the provider, `ai.read_timeout_s` (default 180 s) bounds *waiting for the answer*. An
+  unreachable host is not retried across every fallback model (set `ai.fallback_on_outage: true`
+  to retry anyway); a model that fails but answers HTTP errors still fails over. After
+  `ai.failure_threshold` failures ZEUS stops dialling for `ai.cool_down_seconds` and says so.
 - **Slow AI responses**: BitLLM inference runs on P2P peers; 2–17 s is normal here. Not a timeout
   in ZEUS unless it exceeds the configured request timeout (default 20 s).
 - **PQC/bcrypt report unavailable**: `pip install pqcrypto bcrypt` — ZEUS says so rather than
