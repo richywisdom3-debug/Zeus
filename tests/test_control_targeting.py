@@ -296,6 +296,27 @@ def test_newlines_become_enter(rig):
     assert "\r" not in _typed(fake)
 
 
+def test_long_text_is_sent_in_bounded_batches(rig):
+    """A 3,000-word field must not become one Win32 call per character."""
+    control, fake = rig
+    calls = []
+    real_send = fake.SendInput
+
+    def counted(count, array, size):
+        calls.append(count)
+        return real_send(count, array, size)
+
+    fake.SendInput = counted
+    text = ("word " * 1000).strip()
+    result = control.text(text, target="Notepad")
+
+    assert result["chars"] == len(text)
+    assert calls, "nothing was sent"
+    assert max(calls) <= control._TEXT_BATCH_EVENTS
+    assert len(calls) <= 25, f"{len(calls)} SendInput calls is still per-character"
+    assert _typed(fake) == text
+
+
 def test_empty_text_still_requires_a_target(rig):
     control, fake = rig
     with pytest.raises(dc.DesktopControlError):

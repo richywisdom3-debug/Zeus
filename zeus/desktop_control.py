@@ -675,31 +675,74 @@ class DesktopControl:
                 "(nothing was typed)")
         return True, ""
 
-    def _type_char(self, char: str) -> None:
+    # One SendInput call used to be made per character. Windows processes each
+    # call through the input queue, so a 3,000-word field meant 40k+ queue
+    # round-trips and minutes of visible lag. Events are now built in order and
+    # sent in bounded batches; the modifier ordering and exact-character rules
+    # are unchanged.
+    _TEXT_BATCH_EVENTS = 512
+
+    def _text_events(self, value: str) -> list[_INPUT]:
+        """Build the exact ordered input stream for ``value`` without sending it."""
         u = user32()
-        if char == "\r":
-            return
-        if char == "\n":
-            u.key_event(VK["enter"])
-            return
-        if char == "\t":
-            u.key_event(VK["tab"])
-            return
-        if char.isalpha():
-            # Shift is resolved by ZEUS from the character itself, never from
-            # the caps state, so "Hello" is typed as "Hello".
-            shifted, _ = self._physically_shifted(char)
-            if shifted:
+        events: list[_INPUT] = []
+        needs_shift = any(char.isascii() and char.isalpha() and char.isupper()
+                          for char in value)
+        if needs_shift and u.pressed_keys():
+            raise DesktopControlError(
+                "a Shift/Ctrl/Alt key is held down on this keyboard, which "
+                "would change what is typed; release it and act again "
+                "(nothing was typed)")
+
+        for char in value:
+            if char == "\r":
+                continue
+            if char == "\n":
+                events.extend((self._keyboard_input(VK["enter"], 0),
+                               self._keyboard_input(VK["enter"], KEYEVENTF_KEYUP)))
+                continue
+            if char == "\t":
+                events.extend((self._keyboard_input(VK["tab"], 0),
+                               self._keyboard_input(VK["tab"], KEYEVENTF_KEYUP)))
+                continue
+            if char.isascii() and char.isalpha() and char.isupper():
+                # Shift is resolved from the character itself, never from the
+                # operator's caps state, so "Hello" is typed as "Hello".
                 scan = int(u.user32.VkKeyScanW(char) or 0)
                 vk = scan & 0xFF if scan >= 0 else ord(char.upper())
-                u._send([self._keyboard_input(VK["shift"], 0),
-                         self._keyboard_input(vk, 0),
-                         self._keyboard_input(vk, KEYEVENTF_KEYUP),
-                         self._keyboard_input(VK["shift"], KEYEVENTF_KEYUP)])
-                return
-        # Everything else - punctuation, symbols, Unicode - is injected as the
-        # exact character, which no layout or dead key can turn into another.
-        u.unicode_char(char)
+                events.extend((
+                    self._keyboard_input(VK["shift"], 0),
+                    self._keyboard_input(vk, 0),
+                    self._keyboard_input(vk, KEYEVENTF_KEYUP),
+                    self._keyboard_input(VK["shift"], KEYEVENTF_KEYUP),
+                ))
+                continue
+            # Everything else - punctuation, symbols, Unicode surrogates - is
+            # injected as the exact UTF-16 code units, which no layout or dead
+            # key can turn into another character.
+            encoded = char.encode("utf-16-le")
+            for index in range(0, len(encoded), 2):
+                unit = int.from_bytes(encoded[index:index + 2], "little")
+                events.extend((
+                    self._unicode_input(unit, 0),
+                    self._unicode_input(unit, KEYEVENTF_KEYUP),
+                ))
+        return events
+
+    def _send_text_events(self, events: list[_INPUT]) -> None:
+        u = user32()
+        try:
+            for start in range(0, len(events), self._TEXT_BATCH_EVENTS):
+                u._send(events[start:start + self._TEXT_BATCH_EVENTS])
+        except Exception:
+            # A partial batch must never leave Shift latched down.
+            if any(event.u.ki.wVk == VK["shift"]
+                   and not event.u.ki.dwFlags & KEYEVENTF_KEYUP for event in events):
+                try:
+                    u._send([self._keyboard_input(VK["shift"], KEYEVENTF_KEYUP)])
+                except Exception:
+                    pass
+            raise
 
     def text(self, value: str, *, target=None) -> dict:
         """Type ``value`` into the intended window, exactly as written.
@@ -715,8 +758,8 @@ class DesktopControl:
             self._prepare(target, "text")
             return {"chars": 0}
         row = self._prepare(target, "text")
-        for char in value:
-            self._type_char(char)
+        events = self._text_events(value)
+        self._send_text_events(events)
         self._audit("text", {"chars": len(value), "preview": value[:40],
                              "window": row.get("title", "")})
         return {"chars": len(value), "lines": value.count("\n"),
@@ -757,6 +800,13 @@ class DesktopControl:
         event = _INPUT()
         event.type = INPUT_KEYBOARD
         event.u.ki = _KEYBDINPUT(code, 0, flag, 0, 0)
+        return event
+
+    @staticmethod
+    def _unicode_input(unit: int, flag: int) -> _INPUT:
+        event = _INPUT()
+        event.type = INPUT_KEYBOARD
+        event.u.ki = _KEYBDINPUT(0, unit, KEYEVENTF_UNICODE | flag, 0, 0)
         return event
 
     # ---- windows ------------------------------------------------------
