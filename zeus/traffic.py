@@ -425,7 +425,9 @@ class TrafficStore:
         with self.db.transaction() as conn:
             conn.execute(f"INSERT OR REPLACE INTO traffic_exchanges({cols}) VALUES({marks})",
                          tuple(table.values()))
-        row = self.get(exchange_id)
+        # The row returned here is the one just written; no read-back needed
+        # (a read-back would re-fetch bodies and headers only to discard them).
+        row = self._row(table)
         if audit:
             self.db.audit("traffic", "traffic.captured", {
                 "id": exchange_id, "method": method, "url": safe_url, "status": int(status or 0),
@@ -440,7 +442,7 @@ class TrafficStore:
                                   intent_id=intent_id)
             except Exception:
                 pass
-        return row or self._row(table)
+        return row
 
     def capture(self, *args: Any, **kwargs: Any) -> dict:
         return self.record(*args, **kwargs)

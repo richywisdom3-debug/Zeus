@@ -199,7 +199,13 @@ class CampaignManager:
                       max(1, min(3, int(attempts))), stamp, stamp))
 
     def add_goal(self, campaign_id, goal, target, *, depends_on=None, max_attempts=2):
-        campaign = self.get(campaign_id)
+        # Only the status is needed to validate the enqueue; loading the full
+        # campaign here would parse every intent and attempt on each goal.
+        campaign = self.db.query_one(
+            "SELECT status FROM campaigns WHERE id=? AND project_id=?",
+            (campaign_id, self.project_id))
+        if not campaign:
+            raise KeyError("campaign not found")
         if campaign["status"] not in ("pending", "completed"):
             raise ValueError("goals can only be added before start or after completion")
         dependencies = list(depends_on or [])
@@ -212,17 +218,20 @@ class CampaignManager:
             if len(rows) != len(set(dependencies)):
                 raise ValueError("dependency is outside this campaign")
         gid, iid, stamp = new_id("goal"), new_id("int"), utcnow()
-        with self.db.transaction() as conn:
+        # Goal row, intent row, event and the two exploration nodes with their
+        # lineage edge are one logical enqueue: commit them together, not in
+        # five separate WAL syncs.
+        with self.db.batch() as conn:
             conn.execute("INSERT INTO campaign_goals(id,campaign_id,project_id,title,description,"
                          "status,created,updated) VALUES(?,?,?,?,?,?,?,?)",
                          (gid, campaign_id, self.project_id, goal[:160], goal[:2000], "open", stamp, stamp))
             self._insert_intent(conn, campaign_id, gid, iid, "observe_http", target,
                                 dependencies, max_attempts, stamp)
             self._event(conn, campaign_id, "goal_added", {"goal_id": gid}, "operator")
-        graph = DualGraph(self.db, self.project_id, campaign_id)
-        goal_node = graph.upsert_exploration("goal", gid, title=goal[:160])
-        intent_node = graph.upsert_exploration("intent", iid, title=f"Observe {target}")
-        graph.link_exploration(goal_node["id"], intent_node["id"], "spawns")
+            graph = DualGraph(self.db, self.project_id, campaign_id)
+            goal_node = graph.upsert_exploration("goal", gid, title=goal[:160])
+            intent_node = graph.upsert_exploration("intent", iid, title=f"Observe {target}")
+            graph.link_exploration(goal_node["id"], intent_node["id"], "spawns")
         return self.get(campaign_id)
 
     def get(self, campaign_id):

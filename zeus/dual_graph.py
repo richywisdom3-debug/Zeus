@@ -96,9 +96,19 @@ def utcnow() -> str:
     return datetime.now(timezone.utc).isoformat(timespec="seconds")
 
 
+_STABLE_DIGESTS: dict[str, str] = {}
+_STABLE_DIGEST_LIMIT = 8192
+
+
 def _stable(prefix: str, *parts: Any, length: int = 12) -> str:
     raw = "|".join("" if p is None else str(p) for p in parts)
-    return f"{prefix}-{hashlib.sha1(raw.encode('utf-8')).hexdigest()[:length]}"
+    digest = _STABLE_DIGESTS.get(raw)
+    if digest is None:
+        digest = hashlib.sha1(raw.encode("utf-8")).hexdigest()
+        if len(_STABLE_DIGESTS) >= _STABLE_DIGEST_LIMIT:
+            _STABLE_DIGESTS.clear()
+        _STABLE_DIGESTS[raw] = digest
+    return f"{prefix}-{digest[:length]}"
 
 
 def _loads(raw: Any, default: Any = None) -> Any:
@@ -139,12 +149,30 @@ def _host_port(value: str, scheme: str = "http") -> tuple[str, int]:
     return text.split("/", 1)[0].strip().lower().rstrip("."), default
 
 
+_IP_CHARS = frozenset("0123456789abcdefABCDEF.:")
+_IP_CACHE: dict[str, bool] = {}
+_IP_CACHE_LIMIT = 4096
+
+
 def _is_ip(host: str) -> bool:
-    try:
-        ipaddress.ip_address((host or "").strip("[]"))
-        return True
-    except ValueError:
-        return False
+    text = (host or "").strip("[]")
+    cached = _IP_CACHE.get(text)
+    if cached is not None:
+        return cached
+    # Fast reject: without a zone id ('%'), an IP literal can only contain hex
+    # digits, dots and colons. Zone-id forms fall through to ipaddress.
+    if not text or ("%" not in text and any(ch not in _IP_CHARS for ch in text)):
+        result = False
+    else:
+        try:
+            ipaddress.ip_address(text)
+            result = True
+        except ValueError:
+            result = False
+    if len(_IP_CACHE) >= _IP_CACHE_LIMIT:
+        _IP_CACHE.clear()
+    _IP_CACHE[text] = result
+    return result
 
 
 def normalise_ip(value: str) -> str:
@@ -357,6 +385,17 @@ class AssetGraph:
     def upsert(self, kind: str, value: Any, *, metadata: dict | None = None,
                label: str = "", parent: str | None = None,
                project_id: str | None = None) -> dict:
+        # One upsert can cascade: an endpoint infers an app, which infers a
+        # service and subdomain, which infers a root domain, and each level
+        # links. Batch the whole cascade into a single durable commit rather
+        # than one WAL sync per node and per edge.
+        with self.db.batch():
+            return self._upsert(kind, value, metadata=metadata, label=label,
+                                parent=parent, project_id=project_id)
+
+    def _upsert(self, kind: str, value: Any, *, metadata: dict | None = None,
+                label: str = "", parent: str | None = None,
+                project_id: str | None = None) -> dict:
         pid = project_id if project_id is not None else self.project_id
         key, display, meta = _canonical_asset(kind, value, metadata)
         if not key:
@@ -369,33 +408,38 @@ class AssetGraph:
                 (pid, kind, key)).fetchone()
             if existing:
                 merged = {**_loads(existing["metadata_json"], {}), **meta}
+                node_label = label or existing["label"] or display[-80:]
+                merged_json = _dumps(merged)
                 conn.execute(
                     "UPDATE asset_nodes SET value=?, label=?, metadata_json=?, updated=? "
                     "WHERE id=?",
-                    (display, label or existing["label"] or display[-80:], _dumps(merged),
-                     stamp, existing["id"]))
+                    (display, node_label, merged_json, stamp, existing["id"]))
                 node_id = existing["id"]
-                node = None
+                node = {
+                    "id": node_id, "project_id": pid, "kind": kind, "key": key,
+                    "value": display, "label": node_label,
+                    "metadata_json": merged_json, "created": existing["created"],
+                    "updated": stamp, "metadata": merged,
+                }
             else:
+                node_meta_json = _dumps(meta)
                 conn.execute(
                     "INSERT INTO asset_nodes(id,project_id,kind,key,value,label,"
                     "metadata_json,created,updated) VALUES(?,?,?,?,?,?,?,?,?)",
-                    (node_id, pid, kind, key, display, label or display[-80:], _dumps(meta),
-                     stamp, stamp))
+                    (node_id, pid, kind, key, display, label or display[-80:],
+                     node_meta_json, stamp, stamp))
                 # Built from the values just written, never re-read in a second
                 # committing transaction.
                 node = {
                     "id": node_id, "project_id": pid, "kind": kind, "key": key,
                     "value": display, "label": label or display[-80:],
-                    "metadata_json": _dumps(meta), "created": stamp, "updated": stamp,
+                    "metadata_json": node_meta_json, "created": stamp, "updated": stamp,
+                    "metadata": _loads(node_meta_json, {}),
                 }
-        if node is None:
-            node = self._asset_row(self.db.query_one(
-                "SELECT * FROM asset_nodes WHERE id=?", (node_id,)))
-        assert node is not None
         # The links below read nodes back, including ones created moments ago in
-        # this same batch, so those rows must be durable before the reads run.
-        self.db.flush()
+        # this same batch. Those reads run on the same SQLite connection, which
+        # sees its own uncommitted rows, so no per-upsert WAL commit is needed:
+        # the surrounding ``batch()`` commits the whole write-back once.
         if parent:
             self.link(parent, node_id, self._parent_edge_kind(kind))
         elif kind != "root_domain" and not meta.get("_no_infer"):
@@ -458,12 +502,16 @@ class AssetGraph:
         if source == target:
             raise ValueError("cannot link an asset to itself")
         with self.db.transaction() as conn:
-            a = conn.execute("SELECT project_id FROM asset_nodes WHERE id=?", (source,)).fetchone()
-            b = conn.execute("SELECT project_id FROM asset_nodes WHERE id=?", (target,)).fetchone()
-            if not a or not b:
+            # Both endpoints are validated in one indexed lookup; the project
+            # boundary check below uses the same rows.
+            rows = conn.execute(
+                "SELECT id, project_id FROM asset_nodes WHERE id IN (?, ?)",
+                (source, target)).fetchall()
+            projects = {r["id"]: r["project_id"] for r in rows}
+            pid = projects.get(source)
+            if pid is None or target not in projects:
                 raise KeyError("asset endpoint not found")
-            pid = a["project_id"]
-            if b["project_id"] != pid or (self.project_id and pid != self.project_id):
+            if projects[target] != pid or (self.project_id and pid != self.project_id):
                 raise ValueError("asset link crosses project boundary")
             edge_id = _stable("ae", source, target, kind)
             created = utcnow()
@@ -564,23 +612,43 @@ class ExplorationGraph:
                 "SELECT * FROM exploration_nodes WHERE id=?", (nid,)).fetchone()
             meta_text = _dumps(metadata)
             if existing:
+                if self.project_id and existing["project_id"] != self.project_id:
+                    # ``node()`` below used to filter by project and fail the
+                    # assert; keep refusing to touch another project's node.
+                    raise AssertionError
                 merged = {**_loads(existing["metadata_json"], {}), **(metadata or {})}
+                merged_json = _dumps(merged)
+                node_title = title or existing["title"]
+                node_body = body if body is not None else existing["body"]
+                node_status = status or existing["status"]
+                node_conf = confidence or existing["confidence"]
                 conn.execute(
                     "UPDATE exploration_nodes SET title=?, body=?, status=?, confidence=?,"
                     " metadata_json=?, updated=? WHERE id=?",
-                    (title or existing["title"], body if body is not None else existing["body"],
-                     status or existing["status"], confidence or existing["confidence"],
-                     _dumps(merged), stamp, nid))
-            else:
-                conn.execute(
-                    "INSERT INTO exploration_nodes(id,project_id,campaign_id,kind,key,title,"
-                    "body,status,confidence,metadata_json,created,updated) "
-                    "VALUES(?,?,?,?,?,?,?,?,?,?,?,?)",
-                    (nid, pid, campaign, kind, key, title or key, body, status,
-                     confidence or "observed", meta_text, stamp, stamp))
-        node = self.node(nid)
-        assert node is not None
-        return node
+                    (node_title, node_body, node_status, node_conf,
+                     merged_json, stamp, nid))
+                return {
+                    "id": nid, "project_id": existing["project_id"],
+                    "campaign_id": existing["campaign_id"], "kind": existing["kind"],
+                    "key": existing["key"], "title": node_title, "body": node_body,
+                    "status": node_status, "confidence": node_conf,
+                    "metadata_json": merged_json, "created": existing["created"],
+                    "updated": stamp, "metadata": merged,
+                }
+            conn.execute(
+                "INSERT INTO exploration_nodes(id,project_id,campaign_id,kind,key,title,"
+                "body,status,confidence,metadata_json,created,updated) "
+                "VALUES(?,?,?,?,?,?,?,?,?,?,?,?)",
+                (nid, pid, campaign, kind, key, title or key, body, status,
+                 confidence or "observed", meta_text, stamp, stamp))
+        # Built from the values just written: no follow-up read of our own row.
+        return {
+            "id": nid, "project_id": pid, "campaign_id": campaign or "", "kind": kind,
+            "key": key, "title": title or key, "body": body, "status": status,
+            "confidence": confidence or "observed", "metadata_json": meta_text,
+            "created": stamp, "updated": stamp,
+            "metadata": _loads(meta_text, {}),
+        }
 
     def link(self, source: str, target: str, kind: str = "related_to") -> dict:
         kind = str(kind or "related_to").strip().lower()
@@ -640,21 +708,24 @@ class DualGraph:
         pid = project_id if project_id is not None else self.project_id
         campaign = self.campaign_id if campaign_id is None else campaign_id
         kind = str(kind or "observes").strip().lower()
-        # Validate the endpoints in a lookup that never commits: a pure read
-        # must not pay for a WAL file sync.
+        # Validate the endpoints in lookups that never commit: a pure read
+        # must not pay for a WAL file sync. One reading scope with both selects
+        # keeps the validation atomic without opening two transactions.
         with self.db.reading() as conn:
-            ex = conn.execute("SELECT id,project_id,campaign_id FROM exploration_nodes WHERE id=?",
-                              (exploration_node_id,)).fetchone()
+            ex = conn.execute(
+                "SELECT id,project_id,campaign_id FROM exploration_nodes WHERE id=?",
+                (exploration_node_id,)).fetchone()
+            if ex is None:
+                raise KeyError(f"exploration node not found: {exploration_node_id}")
             asset = conn.execute("SELECT id,project_id FROM asset_nodes WHERE id=?",
                                  (asset_node_id,)).fetchone()
-        if ex is None:
-            raise KeyError(f"exploration node not found: {exploration_node_id}")
         if asset is None:
             raise KeyError(f"asset node not found: {asset_node_id}")
         if ex["project_id"] != asset["project_id"]:
             raise ValueError("anchor endpoints belong to different projects")
         pid = ex["project_id"]
         campaign = campaign if campaign is not None else (ex["campaign_id"] or "")
+        created = utcnow()
         with self.db.transaction() as conn:
             conn.execute(
                 "INSERT INTO asset_anchors(project_id,exploration_node_id,asset_node_id,"
@@ -671,7 +742,7 @@ class DualGraph:
                 "THEN excluded.note ELSE asset_anchors.note END",
                 (pid, exploration_node_id, asset_node_id, campaign or "", kind,
                  intent_id or "", attempt_id or "", finding_id or "", exchange_id or "",
-                 note or "", utcnow()))
+                 note or "", created))
             row = conn.execute(
                 "SELECT * FROM asset_anchors WHERE exploration_node_id=? AND asset_node_id=? "
                 "AND kind=?", (exploration_node_id, asset_node_id, kind)).fetchone()

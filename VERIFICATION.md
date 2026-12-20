@@ -975,3 +975,84 @@ Honest limits: the local simulator is a bounded Solidity-subset interpreter, not
 no live RPC/key is configured in this environment so L3–L7 are verified against the deterministic
 fake chain adapter in `tests/test_cantina_live.py`; the live adapter is INTEGRATED but not VERIFIED
 against a real network.
+
+
+---
+
+## Addendum K — latency pass (2026-12-20): lowest-ms optimisations, capabilities unchanged
+
+Directive: make ZEUS run in the lowest milliseconds possible without removing any capability. No
+feature was disabled, no audit/scope/approval/validation step was skipped, and no benchmark was
+trimmed. The changed code is the graph write-back shared by the dual graph, traffic capture,
+coverage and campaign enqueue.
+
+### K.1 What was measured
+
+Harness: `benchmarks/latency.py --no-model --no-network --json benchmarks/latency.json`
+(Windows 11, Python 3.14.5, `QT_QPA_PLATFORM=offscreen`). Because this host's background load
+moves absolute numbers by up to 4x between runs, baseline and optimised trees were alternated in
+one loop (3 rounds each; `zeus/dual_graph.py`, `zeus/planner_loop.py`, `zeus/traffic.py` stashed
+for the baseline runs):
+
+| Measurement | Baseline median | Optimised median | Speed-up | Baseline p95 | Optimised p95 |
+| --- | --- | --- | --- | --- | --- |
+| `asset_upsert_new` | 0.903 ms | 0.584 ms | **1.55x** | 1.998 ms | 1.739 ms |
+| `traffic_metadata_insert` | 2.281 ms | 1.554 ms | **1.47x** | 11.319 ms | 4.125 ms |
+| `intent_enqueue` | 1.143 ms | 0.680 ms | **1.68x** | 2.467 ms | 1.998 ms |
+| `asset_lookup_indexed` | 0.020 ms | 0.016 ms | 1.21x | 0.025 ms | 0.022 ms |
+| `anchor_link` | 0.048 ms | 0.048 ms | 1.00x | 0.060 ms | 0.071 ms |
+| `coverage_query_indexed` | 0.033 ms | 0.034 ms | 0.98x | 0.035 ms | 0.045 ms |
+
+Refreshed `benchmarks/latency.json` (2026-12-20T14:26:49Z): every local measurement is sub-2 ms at
+the median — `asset_upsert_new` 0.6197 ms, `traffic_metadata_insert` **1.6699 ms** (p95 5.53 ms,
+p99 22.15 ms), `intent_enqueue` 0.6644 ms, `anchor_link` 0.0490 ms,
+`coverage_query_indexed` 0.0338 ms, `asset_lookup_indexed` 0.0169 ms. Item 45 in F.2
+("durable SQLite writes sub-2 ms — target not met") is now **MET** on this evidence; the p99 of
+durable writes is still above 2 ms and is reported as such.
+
+### K.2 What changed (behaviour kept)
+
+1. **Removed 18 redundant WAL commits per traffic record.** `AssetGraph.upsert` called
+   `db.flush()` (`conn.commit()`) on every node so that the edge write-back could "read nodes
+   back". SQLite's same-connection reads already see uncommitted rows; the surrounding
+   `batch()` commits the whole write-back once. Rows, edges and anchors are identical (verified by
+   `test_dual_graph.py`, `test_traffic_evidence.py` and a no-flush row-count probe: 5 asset nodes,
+   5 edges, 1 exploration node, 5 anchors, coverage query intact).
+2. **One commit per `AssetGraph.upsert` cascade.** An endpoint upsert infers app -> service ->
+   subdomain -> root domain and links each level; the whole cascade now runs inside one batch
+   (was one commit per node and per edge).
+3. **No re-read of just-written rows** in `AssetGraph.upsert` (existing and new rows),
+   `ExplorationGraph.upsert` and `TrafficStore.record`; the returned dicts are built from the
+   values just written (metadata is parsed back from the JSON that was stored so the shape is
+   identical; `record()`'s return value was checked equal to `get(id)`).
+4. **`AssetGraph.link` validates both endpoints in one indexed lookup** instead of two selects.
+5. **`_is_ip` fast path + small cache** (hostnames that cannot be IP literals are rejected without
+   constructing `ipaddress` objects; zone-id forms fall through; semantics checked equal to
+   `ipaddress.ip_address` on 20 probe strings) and **`_stable` digest cache** (bounded).
+6. **`CampaignManager.add_goal`** validates the campaign with a status-only query (was: load and
+   parse the whole campaign) and commits goal + intent + event + two exploration nodes + lineage
+   edge in one batch (was five commits).
+7. **Tried and rejected on measurement:** `INSERT ... RETURNING *` for anchors and exploration
+   edges (consistently slower in this SQLite build: exploration edge 0.15 ms vs 0.04-0.07 ms);
+   wrapping the whole `traffic.record` in one outer batch (equal median in a fair interleaved
+   test, worse p95 on a loaded host). `db.audit` still commits on its own — audit-chain ordering
+   is unchanged.
+
+No capability was removed: traffic capture still records the exchange row, the hash-chained audit
+entry and the full dual-graph write-back with anchors; approval/scope gates and validation are
+untouched.
+
+### K.3 Verification
+
+| Check | Result |
+| --- | --- |
+| Full suite (`pytest -o addopts="" -q`) | **1227 passed, 2 skipped** (333 s), exit 0 — same count as before the change |
+| `test_dual_graph.py`, `test_traffic_evidence.py`, `test_planner_loop.py`, `test_validation_loop_integration.py` | 42 passed |
+| `benchmarks/latency.py --no-model --no-network --json benchmarks/latency.json` | every local median sub-2 ms; JSON refreshed |
+| `_is_ip` equivalence probe vs `ipaddress.ip_address` | 0 mismatches on 20 samples incl. zone ids |
+| `record()` return equals `get(id)` | equal (headers decoded, flags coerced) |
+
+Honest limitations: absolute latency on Windows varies with host load (the same insert measured
+1.55-1.67 ms on a quiet host and ~6 ms while another process was active); the Kali host was
+unreachable during this pass so nothing was run there; p99 for durable SQLite writes remains
+above 2 ms.
