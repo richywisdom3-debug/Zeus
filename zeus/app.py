@@ -242,19 +242,20 @@ def build_context(app: QApplication) -> tuple[AppContext, OperationController]:
 def main(argv: list[str] | None = None) -> int:
     argv = list(sys.argv[1:] if argv is None else argv)
 
-    if any(argument in ENGINE_FLAGS or argument.split("=")[0] in ENGINE_FLAGS
-           for argument in argv):
-        return _forward_to_engine(argv)
-
     # Headless research CLI (directive Appendix C): program / analyze / verify /
-    # exploit / report. Dispatched before argparse and before any Qt import so
-    # it works without a display and never starts the GUI.
+    # exploit / report. Dispatched before engine-flag forwarding, argparse and
+    # any Qt import: its own options include --json/--state-dir, which must not
+    # be mistaken for standalone-engine flags, and it needs no display.
     try:
         from .cantina_cli import dispatch_argv, main as _cantina_main
     except Exception:  # the research CLI is optional for the desktop app
         dispatch_argv, _cantina_main = (lambda _argv: False), None  # type: ignore[assignment]
     if _cantina_main is not None and dispatch_argv(argv):
         return int(_cantina_main(argv))
+
+    if any(argument in ENGINE_FLAGS or argument.split("=")[0] in ENGINE_FLAGS
+           for argument in argv):
+        return _forward_to_engine(argv)
 
     args, rest = _parse(argv)
     if args.version:

@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import json
 import os
+import sys
 import threading
 import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -280,13 +281,14 @@ def test_desktop_command_honours_denylist_and_metacharacters(runtime):
     ctx = runtime.ctx
     previous = ctx.config.get("security.desktop_control", False)
     ctx.config.set("security.desktop_control", True, save=False)
+    echo = "echo" if sys.platform == "win32" else "/bin/echo"
     try:
         result = runtime.call_tool("desktop.command.run",
-                                   {"command": "/bin/echo integration-ok"})
+                                   {"command": f"{echo} integration-ok"})
         assert result["exit"] == 0
         assert "integration-ok" in result["stdout"]
-        for command in ("rm -rf /", "shutdown -h now", "/bin/echo hi; id",
-                        "/bin/echo hi && id", "/bin/echo $(id)"):
+        for command in ("rm -rf /", "shutdown -h now", f"{echo} hi; id",
+                        f"{echo} hi && id", f"{echo} $(id)"):
             with pytest.raises((PolicyDenied, ApprovalRequired)):
                 runtime.call_tool("desktop.command.run", {"command": command})
     finally:
@@ -617,8 +619,9 @@ def test_provider_config_updates_back_up_previous_config(runtime):
     assert after > before
     assert runtime.config.get("model.timeout_seconds") == 3
     runtime.config.update({"model": {"timeout_seconds": 1}})
-    # Integration config is owner-only.
-    assert (runtime.integration_dir / "config.json").stat().st_mode & 0o077 == 0
+    # Integration config is owner-only (POSIX mode bits; Windows has no such bit).
+    if sys.platform != "win32":
+        assert (runtime.integration_dir / "config.json").stat().st_mode & 0o077 == 0
 
 
 def test_providers_status_unknown_provider_is_error(runtime):

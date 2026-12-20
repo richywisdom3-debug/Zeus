@@ -33,6 +33,23 @@ def project(tmp_path):
     return src
 
 
+def test_module_entry_dispatches_cantina_even_with_engine_flag_names(tmp_path, project):
+    """`python -m zeus analyze ... --json` must reach the research CLI.
+
+    --json / --quiet / --selftest are also standalone-engine flags; the
+    cantina command group must win so its own options are never misread.
+    """
+    state = tmp_path / "state"
+    out = subprocess.run(
+        [sys.executable, "-m", "zeus", "analyze", str(project),
+         "--state-dir", str(state), "--json"],
+        cwd=str(REPO), capture_output=True, text=True, timeout=300)
+    assert out.returncode == 0, out.stderr
+    data = json.loads(out.stdout)
+    assert data["summary"]["total"] > 0
+    assert any(f["rule"] == "CODE-REENTRANCY" for f in data["findings"])
+
+
 def run_cli(*args: str, cwd: Path | None = None) -> subprocess.CompletedProcess:
     command = [sys.executable, "-c",
                "import sys; from zeus.cantina_cli import main; sys.exit(main(sys.argv[1:]))", *args]

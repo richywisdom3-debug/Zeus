@@ -52,6 +52,77 @@ def _tokens(text: str) -> set[str]:
     return out
 
 
+#: Required agent-action parameters, mirrored from ``zeus/specialized_agents.py``
+#: where each handler raises ``parameter '<name>' is required`` (verified by
+#: static scan of the handler bodies; keep in sync with that module). Agent specs
+#: carry a free-form ``params`` object (any agent accepts flat args), so the
+#: planner cannot see these from the tool schema; without this map it would
+#: schedule steps that can only fail at runtime and abort dependent work.
+_AGENT_REQUIRED_PARAMS: dict[tuple[str, str], tuple[str, ...]] = {
+    ("cryptography", "analyse"): ("text",),
+    ("cryptography", "classical"): ("text",),
+    ("cryptography", "keys"): ("name",),
+    ("cryptography", "known_plaintext"): ("ciphertext_hex", "plaintext"),
+    ("cryptography", "research"): ("text",),
+    ("reconnaissance", "dns"): ("host",),
+    ("reconnaissance", "ports"): ("target",),
+    ("reconnaissance", "scan"): ("target",),
+    ("reconnaissance", "scope"): ("target",),
+    ("vulnerability_assessment", "advise"): ("cwe",),
+    ("vulnerability_assessment", "cvss"): ("vector",),
+    ("code_intelligence", "analyse"): ("path",),
+    ("code_intelligence", "call_graph"): ("path",),
+    ("code_intelligence", "export"): ("path",),
+    ("code_intelligence", "references"): ("symbol",),
+    ("network_intelligence", "probe"): ("host", "port"),
+    ("evolution", "capabilities"): ("module", "name"),
+    ("evolution", "compare"): ("uid",),
+    ("evolution", "evaluate"): ("uid",),
+    ("evolution", "genomes"): ("module",),
+    ("evolution", "optimize"): ("parameter", "run_id"),
+    ("evolution", "promote"): ("uid",),
+    ("evolution", "versions"): ("from", "version"),
+    ("qa", "health"): ("error", "module"),
+    ("research", "fetch"): ("url",),
+    ("research", "note"): ("title",),
+    ("research", "read"): ("path",),
+    ("research", "search"): ("q",),
+    ("documentation", "outline"): ("path",),
+    ("documentation", "read"): ("path",),
+    ("documentation", "search"): ("q",),
+    ("intelligence_coordinator", "dispatch"): ("agent", "action"),
+    ("intelligence_coordinator", "route"): ("query",),
+}
+
+
+def _agent_required(tool: dict) -> tuple[str, ...]:
+    """Required params for an agent-action tool, or () when unknown/native."""
+    if tool.get("kind") != "agent":
+        return ()
+    meta = tool.get("metadata") or {}
+    agent = str(meta.get("agent") or "")
+    action = str(meta.get("action") or "")
+    return _AGENT_REQUIRED_PARAMS.get((agent, action), ())
+
+
+def _missing_agent_params(tool: dict, args: dict) -> list[str]:
+    required = _agent_required(tool)
+    if not required:
+        return []
+    flat = dict(args or {})
+    params = flat.get("params")
+    if isinstance(params, dict):
+        merged = {**params, **flat}
+    else:
+        merged = flat
+    missing = []
+    for name in required:
+        value = merged.get(name)
+        if value is None or (isinstance(value, str) and not value.strip()):
+            missing.append(name)
+    return missing
+
+
 class ToolPlanner:
     """Deterministic relevance ranking over the dynamically discovered tools."""
 
@@ -208,6 +279,12 @@ class ToolPlanner:
                 tool.public(), context, step_args.get(name), project_id)
             if args is None:
                 skipped.append({"tool": name, "reason": "missing arguments: " + ", ".join(missing)})
+                continue
+            missing_agent = _missing_agent_params(tool.public(), args)
+            if missing_agent:
+                skipped.append({"tool": name,
+                                "reason": "agent action requires parameters not supplied: "
+                                          + ", ".join(missing_agent)})
                 continue
             if len(steps) >= max_steps:
                 skipped.append({"tool": name, "reason": "task safety step limit reached"})

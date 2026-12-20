@@ -60,6 +60,32 @@ def test_planner_identifies_relevant_tools_and_dependencies(runtime):
     assert "categories_covered" in plan
 
 
+def test_planner_skips_agent_actions_without_required_parameters(runtime):
+    """Agent actions whose required params are not supplied must be skipped, not
+    scheduled to fail and abort dependent steps. A goal-driven orchestrate run
+    with only host/text context must therefore complete."""
+    goal = "scan ports on 127.0.0.1, analyse ciphertext 68656c6c6f, and report findings"
+    context = {"target": "127.0.0.1", "host": "127.0.0.1",
+               "text": "68656c6c6f", "ports": [1], "timeout": 0.05}
+    plan = runtime.call_tool("zeus.task.plan", {"goal": goal, "context": context})
+    planned = [step["tool"] for step in plan["steps"]]
+    skipped = {item["tool"]: item["reason"] for item in plan.get("skipped_tools", [])}
+    for name in ("agent.code_intelligence.analyse", "agent.network_intelligence.probe",
+                 "agent.vulnerability_assessment.advise", "agent.vulnerability_assessment.cvss"):
+        assert name not in planned, name
+        assert name in skipped and "requires parameters not supplied" in skipped[name]
+    runtime.call_tool("zeus.projects.scope.set", {"allow": ["127.0.0.1"], "deny": []})
+    try:
+        submitted = runtime.call_tool("zeus.orchestrate", {
+            "goal": goal, "context": context, "wait": True, "wait_timeout": 90})
+        assert submitted["status"] == "completed", submitted
+        result = runtime.call_tool("zeus.task.result", {"task_id": submitted["id"]})
+        statuses = {step["status"] for step in result["task"]["steps"]}
+        assert statuses == {"completed"}
+    finally:
+        runtime.call_tool("zeus.projects.scope.set", {"allow": [], "deny": []})
+
+
 def test_task_runs_dependencies_templates_dedup_and_structured_results(runtime):
     runtime.call_tool("zeus.projects.scope.set",
                       {"allow": ["127.0.0.1"], "deny": ["127.0.0.2"]})
@@ -611,8 +637,9 @@ def test_cli_prepare_is_non_destructive_and_idempotent(tmp_path):
     assert (integration_dir / "config.json").is_file()
     assert (integration_dir / "operator-token.txt").is_file()
     assert (integration_dir / "observer-token.txt").is_file()
-    assert (integration_dir / "config.json").stat().st_mode & 0o077 == 0
-    assert (integration_dir / "operator-token.txt").stat().st_mode & 0o077 == 0
+    if sys.platform != "win32":
+        assert (integration_dir / "config.json").stat().st_mode & 0o077 == 0
+        assert (integration_dir / "operator-token.txt").stat().st_mode & 0o077 == 0
     # No core ZEUS config is created or altered by prepare.
     assert not (data_dir / "config.json").exists()
     # Re-running preserves the existing tokens and config, creating a backup
