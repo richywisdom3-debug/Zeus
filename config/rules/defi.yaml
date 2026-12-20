@@ -1,0 +1,38 @@
+# Built-in detection rules for DeFi / economic review points.
+rules:
+  - id: DEF001
+    title: ERC-20 transfer return value ignored
+    regex: '(?<![=(,\s])\b\w+\.transfer\s*\([^)]*\)\s*;'
+    severity: low
+    languages: [solidity]
+    message: 'transfer() returns a bool that some tokens (USDT) do not return.'
+  - id: DEF002
+    title: transferFrom without SafeERC20 wrapper
+    regex: '\.transferFrom\s*\('
+    severity: low
+    languages: [solidity]
+    message: 'Check the return value, the allowance and the token behaviour.'
+  - id: DEF003
+    title: Spot price from balance ratio
+    regex: '(?i)balanceOf\s*\([^)]*\)\s*/\s*\w*\.?balanceOf\s*\('
+    severity: medium
+    languages: [solidity]
+    message: 'Spot balance ratios are manipulable with flash loans or donations.'
+  - id: DEF004
+    title: Hard-coded slippage constant
+    regex: '(?i)(slippage|maxSlippage|SLIPPAGE)\s*[:=]\s*\d+'
+    severity: low
+    languages: [solidity]
+    message: 'Check the slippage tolerance units and value.'
+  - id: DEF005
+    title: Division before multiplication
+    regex: '[A-Za-z0-9_\)]\s*/\s*[A-Za-z0-9_\(][^;]*\*'
+    severity: low
+    languages: [solidity]
+    message: 'Division before multiplication loses precision.'
+  - id: DEF006
+    title: Sharing a pool balance for accounting
+    regex: '(?i)totalAssets\s*\(|totalSupply\s*\('
+    severity: info
+    languages: [solidity]
+    message: 'Vault accounting: check donation and share-price inflation.'

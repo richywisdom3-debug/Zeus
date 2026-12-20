@@ -1051,6 +1051,8 @@ page is served from the same validated payload; a cold scan of every asset is no
 
 - [`VERIFICATION.md`](VERIFICATION.md) — engineering/QA report: commands, full benchmark tables,
   PASS/PARTIAL/FAIL matrix, defect register, unresolved items and Git delivery record.
+- [`docs/CANTINA_PLATFORM.md`](docs/CANTINA_PLATFORM.md) — Cantina security research platform
+  (engines, exploit ladder L0–L7, policy/ledger/kill switch, CLI) with capability status.
 - [`docs/SPEC.md`](docs/SPEC.md), [`docs/AGENTS.md`](docs/AGENTS.md) — specifications.
 - [`docs/THREAT_MODEL.md`](docs/THREAT_MODEL.md) — assets, trust boundaries, threats T1–T23.
 - [`docs/RISK_REGISTER.md`](docs/RISK_REGISTER.md) — scored risks, accepted-risk decisions (R-01).

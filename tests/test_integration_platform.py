@@ -65,8 +65,8 @@ def test_dynamic_discovery_exposes_all_existing_surfaces(runtime):
     roles = {role["id"] for role in snapshot["agents"]["orchestration"]["roles"]}
     assert roles == {"planner", "collector", "analyst", "verifier", "reporter", "operator"}
     assert snapshot["agents"]["orchestration"]["routing"]
-    # Every required domain is represented except blockchain, which is reported
-    # honestly as absent rather than fabricated.
+    # Every required domain is represented. Blockchain / smart-contract support
+    # exists now (the Cantina research platform) and is discovered dynamically.
     domains = {item["category"]: item for item in snapshot["capability_domains"]}
     for domain in ("cryptography_math", "reconnaissance_analysis",
                    "security_network_web", "automation_orchestration",
@@ -74,8 +74,9 @@ def test_dynamic_discovery_exposes_all_existing_surfaces(runtime):
                    "intelligence_evolution", "platform_core"):
         assert domains[domain]["available"] is True
         assert domains[domain]["tool_count"] > 0
-    assert domains["blockchain_smart_contract"]["available"] is False
-    assert snapshot["blockchain_smart_contract"]["available"] is False
+    assert domains["blockchain_smart_contract"]["available"] is True
+    assert domains["blockchain_smart_contract"]["tool_count"] > 0
+    assert snapshot["blockchain_smart_contract"]["available"] is True
     assert snapshot["modules"]["count"] > 0
     assert snapshot["modules"]["workspace_count"] >= 21
     assert snapshot["boundary"]["capabilities"] == 27

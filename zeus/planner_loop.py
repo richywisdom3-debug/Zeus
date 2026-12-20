@@ -506,15 +506,26 @@ class CampaignManager:
                 raise ValueError(f"campaign is {campaign['status']}")
             live = ctrl.get("thread")
             if live is not None and live.is_alive():
-                raise ValueError("campaign worker is already running")
-            ctrl["pause"].clear()
-            ctrl["stop"].clear()
-            self._set_status(campaign_id, "running")
-            worker = threading.Thread(target=self._run_guarded, args=(campaign_id,),
-                                      name=f"zeus-campaign-{campaign_id}", daemon=True)
-            ctrl["thread"] = worker
-            self._runners[campaign_id] = self
-            worker.start()
+                if campaign["status"] == "paused":
+                    # The paused worker is still unwinding the request it had in
+                    # flight. Resume means: let that worker continue. Clearing the
+                    # pause gate here is enough; a second worker would race it.
+                    ctrl["pause"].clear()
+                    self._set_status(campaign_id, "running")
+                    # the worker may finish between is_alive() and the unlock;
+                    # waiting on it is always safe (join on a dead thread returns)
+                    worker = live
+                else:
+                    raise ValueError("campaign worker is already running")
+            else:
+                ctrl["pause"].clear()
+                ctrl["stop"].clear()
+                self._set_status(campaign_id, "running")
+                worker = threading.Thread(target=self._run_guarded, args=(campaign_id,),
+                                          name=f"zeus-campaign-{campaign_id}", daemon=True)
+                ctrl["thread"] = worker
+                self._runners[campaign_id] = self
+                worker.start()
         if wait:
             worker.join()
         return self.get(campaign_id)

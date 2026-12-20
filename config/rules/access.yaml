@@ -1,0 +1,26 @@
+# Built-in detection rules for access-control review points (Solidity and generic code).
+rules:
+  - id: ACC001
+    title: tx.origin in require
+    regex: 'require\s*\(\s*tx\.origin'
+    severity: high
+    languages: [solidity]
+    message: 'require on tx.origin can be satisfied through a phishing contract.'
+  - id: ACC002
+    title: ecrecover without zero-address check
+    regex: '\becrecover\s*\('
+    severity: medium
+    languages: [solidity]
+    message: 'ecrecover returns address(0) for an invalid signature; verify the result.'
+  - id: ACC003
+    title: Unprotected selfdestruct
+    regex: '\.(selfdestruct|suicide)\s*\('
+    severity: medium
+    languages: [solidity]
+    message: 'Check that selfdestruct on another contract is authorised.'
+  - id: ACC004
+    title: transfer ownership to msg.sender without event
+    regex: '(?i)\b(owner|admin|governance|manager)\s*=\s*msg\.sender\b'
+    severity: low
+    languages: [solidity]
+    message: 'Ownership assignment from msg.sender; confirm it is intended and logged.'

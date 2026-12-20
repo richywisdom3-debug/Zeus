@@ -165,6 +165,7 @@ _DOMAIN_BY_INTERNAL = {
     "automation_orchestration": "automation_orchestration",
     "reporting_evidence": "reporting_evidence",
     "desktop_control": "desktop_control",
+    "blockchain_smart_contract": "blockchain_smart_contract",
     "platform_core": "platform_core",
     "agents": "agents",
 }

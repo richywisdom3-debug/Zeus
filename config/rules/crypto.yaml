@@ -1,0 +1,38 @@
+# Built-in detection rules for cryptographic review points.
+rules:
+  - id: CRY001
+    title: keccak256 of concatenated dynamic arguments
+    regex: 'keccak256\s*\(\s*abi\.encodePacked\s*\('
+    severity: medium
+    languages: [solidity]
+    message: 'encodePacked with two dynamic types can collide; use abi.encode.'
+  - id: CRY002
+    title: Deprecated keccak256 call form
+    regex: 'keccak256\s*\([^)]*\)'
+    severity: info
+    languages: [solidity]
+    message: 'keccak256 over raw bytes; check the input encoding.'
+  - id: CRY003
+    title: ecrecover / ECDSA recover used
+    regex: '\.?ecrecover\s*\(|ECDSA\.(try)?Recover'
+    severity: info
+    languages: [solidity]
+    message: 'Signature verification: check domain separation, replay protection and malleability.'
+  - id: CRY004
+    title: Hard-coded nonce or random value
+    regex: '(?i)\b(salt|nonce)\s*=\s*"?[0-9a-fA-Fx]{2,}"?'
+    severity: low
+    languages: [solidity]
+    message: 'Fixed salt/nonce: check whether uniqueness is required.'
+  - id: CRY005
+    title: block.timestamp used as randomness source
+    regex: '(?i)\brandom(ness)?\b[^;\n]*block\.timestamp|block\.timestamp[^;\n]*random'
+    severity: high
+    languages: [solidity]
+    message: 'Timestamp is not a safe source of randomness.'
+  - id: CRY006
+    title: abi.encodePacked used
+    regex: 'abi\.encodePacked\s*\('
+    severity: low
+    languages: [solidity]
+    message: 'encodePacked is ambiguous for dynamic arguments or arrays.'

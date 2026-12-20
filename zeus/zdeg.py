@@ -31,7 +31,7 @@ BLOCKING_SEVERITIES = {"critical", "high"}
 
 
 @dataclass(frozen=True)
-class Rule:
+class ZdegRule:
     code: str
     severity: str
     title: str
@@ -50,29 +50,29 @@ class Violation:
         return f"{self.path}:{self.line} [{self.severity}] {self.code} {self.detail}"
 
 
-RULES: dict[str, Rule] = {
+RULES: dict[str, ZdegRule] = {
     rule.code: rule for rule in (
-        Rule("ZDEG001", "high", "dynamic code evaluation",
+        ZdegRule("ZDEG001", "high", "dynamic code evaluation",
              "eval/exec make review impossible and enable injection."),
-        Rule("ZDEG002", "high", "shell invocation with shell=True",
+        ZdegRule("ZDEG002", "high", "shell invocation with shell=True",
              "Shell metacharacters in any interpolated value become commands."),
-        Rule("ZDEG003", "medium", "bare except clause",
+        ZdegRule("ZDEG003", "medium", "bare except clause",
              "A bare except swallows KeyboardInterrupt and hides defects."),
-        Rule("ZDEG004", "medium", "silently swallowed exception",
+        ZdegRule("ZDEG004", "medium", "silently swallowed exception",
              "except ...: pass turns failures into unknown state."),
-        Rule("ZDEG005", "high", "unsafe pickle deserialisation",
+        ZdegRule("ZDEG005", "high", "unsafe pickle deserialisation",
              "pickle.loads executes arbitrary code from untrusted bytes."),
-        Rule("ZDEG006", "medium", "YAML load without a safe loader",
+        ZdegRule("ZDEG006", "medium", "YAML load without a safe loader",
              "The default loader can construct arbitrary Python objects."),
-        Rule("ZDEG007", "low", "mutable default argument",
+        ZdegRule("ZDEG007", "low", "mutable default argument",
              "Shared mutable defaults leak state between calls."),
-        Rule("ZDEG008", "medium", "duplicate top-level class name",
+        ZdegRule("ZDEG008", "medium", "duplicate top-level class name",
              "Two definitions of one engine usually mean a shadowed module."),
-        Rule("ZDEG009", "low", "TODO/FIXME in a security module",
+        ZdegRule("ZDEG009", "low", "TODO/FIXME in a security module",
              "An unresolved marker in security code is an unfinished control."),
-        Rule("ZDEG010", "high", "TLS verification disabled",
+        ZdegRule("ZDEG010", "high", "TLS verification disabled",
              "verify=False defeats the transport authentication it claims."),
-        Rule("ZDEG011", "medium", "missing test module",
+        ZdegRule("ZDEG011", "medium", "missing test module",
              "A subsystem without tests has no evidence behind it."),
     )
 }

@@ -1,0 +1,87 @@
+# Built-in detection rules for Solidity sources.
+# Each pattern is a Python regular expression searched in the raw source.
+rules:
+  - id: SOL002
+    title: Floating pragma
+    regex: 'pragma\s+solidity\s+[\^>]=?'
+    severity: low
+    languages: [solidity]
+    message: 'An open pragma range accepts compilers with different semantics.'
+  - id: SOL003
+    title: tx.origin used for authorisation
+    regex: '\btx\.origin\b'
+    severity: high
+    languages: [solidity]
+    message: 'tx.origin is phishable; use msg.sender.'
+  - id: SOL004
+    title: block.timestamp used in a comparison
+    regex: '\bblock\.timestamp\b\s*[<>]=?|[<>]=?\s*block\.timestamp\b'
+    severity: low
+    languages: [solidity]
+    message: 'Timestamp comparisons are miner-manipulable at the margin.'
+  - id: SOL005
+    title: Self-destruct / suicide
+    regex: '\b(selfdestruct|suicide)\s*\('
+    severity: high
+    languages: [solidity]
+    message: 'selfdestruct is deprecated and can break invariants.'
+  - id: SOL006
+    title: Unchecked block
+    regex: '\bunchecked\s*\{'
+    severity: info
+    languages: [solidity]
+    message: 'Arithmetic overflow/underflow is not checked inside this block.'
+  - id: SOL007
+    title: Assembly block
+    regex: '\bassembly\s*\{'
+    severity: info
+    languages: [solidity]
+    message: 'Inline assembly bypasses Solidity safety checks.'
+  - id: SOL008
+    title: delegatecall
+    regex: '\.delegatecall\s*[\(\{]'
+    severity: high
+    languages: [solidity]
+    message: 'delegatecall executes foreign code in this contract storage.'
+  - id: SOL009
+    title: call with value
+    regex: '\.call\s*\{[^}]*value\s*:'
+    severity: medium
+    languages: [solidity]
+    message: 'Low-level ETH send; check the return value and reentrancy.'
+  - id: SOL010
+    title: send without return check
+    regex: '\.send\s*\([^)]*\)\s*;'
+    severity: medium
+    languages: [solidity]
+    message: 'address.send returns false on failure and is silently ignored.'
+  - id: SOL011
+    title: Approve followed by transferFrom in the same function body
+    regex: '(?s)\bapprove\s*\([^;]*;.*?\btransferFrom\s*\('
+    severity: low
+    languages: [solidity]
+    message: 'ERC-20 approve/transferFrom sequence: check return values and front-running.'
+  - id: SOL012
+    title: TODO or FIXME marker
+    regex: '\b(TODO|FIXME|XXX|HACK)\b'
+    severity: info
+    languages: [solidity]
+    message: 'Unresolved marker in source.'
+  - id: SOL013
+    title: Hard-coded secret-looking literal
+    regex: '(?i)(private\s+key|secret|seed|mnemonic|api[_ ]?key)\s*(=|:)\s*"[^"]{6,}"|0x[0-9a-fA-F]{64}'
+    severity: high
+    languages: [solidity]
+    message: 'A secret-looking value is embedded in the source.'
+  - id: SOL014
+    title: blockhash / prevrandao used for randomness
+    regex: '\b(blockhash|prevrandao|block\.difficulty)\b'
+    severity: medium
+    languages: [solidity]
+    message: 'Block properties are predictable or influenceable by validators.'
+  - id: SOL015
+    title: create2 with computed salt
+    regex: '\bnew\s+[A-Za-z_]\w*\s*\{[^}]*salt\s*:'
+    severity: info
+    languages: [solidity]
+    message: 'CREATE2 address depends on salt and init code hash.'

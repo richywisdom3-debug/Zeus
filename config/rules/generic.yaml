@@ -1,0 +1,32 @@
+# Built-in detection rules that apply to any language.
+rules:
+  - id: GEN001
+    title: Hard-coded credential
+    regex: '(?i)(password|passwd|secret|api[_-]?key|token)\s*[:=]\s*["''][^"''\s]{6,}["'']'
+    severity: high
+    languages: [any]
+    message: 'A credential-like literal is embedded in the code.'
+  - id: GEN002
+    title: Insecure HTTP link
+    regex: 'http://(?!localhost|127\.0\.0\.1|example\.com)[A-Za-z0-9.-]+'
+    severity: low
+    languages: [any]
+    message: 'Plain HTTP endpoint.'
+  - id: GEN003
+    title: Debug or test switch left on
+    regex: '(?i)debug\s*[:=]\s*True|test_mode\s*[:=]\s*True'
+    severity: low
+    languages: [any]
+    message: 'A debug/test flag is enabled in code.'
+  - id: GEN004
+    title: eval-like call
+    regex: '\b(eval|exec)\s*\('
+    severity: medium
+    languages: [python, javascript, any]
+    message: 'Dynamic code execution: check the input source.'
+  - id: GEN005
+    title: shell=True
+    regex: 'shell\s*=\s*True'
+    severity: medium
+    languages: [python, any]
+    message: 'Shell injection risk when arguments are interpolated.'

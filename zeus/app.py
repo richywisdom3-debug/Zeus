@@ -246,6 +246,16 @@ def main(argv: list[str] | None = None) -> int:
            for argument in argv):
         return _forward_to_engine(argv)
 
+    # Headless research CLI (directive Appendix C): program / analyze / verify /
+    # exploit / report. Dispatched before argparse and before any Qt import so
+    # it works without a display and never starts the GUI.
+    try:
+        from .cantina_cli import dispatch_argv, main as _cantina_main
+    except Exception:  # the research CLI is optional for the desktop app
+        dispatch_argv, _cantina_main = (lambda _argv: False), None  # type: ignore[assignment]
+    if _cantina_main is not None and dispatch_argv(argv):
+        return int(_cantina_main(argv))
+
     args, rest = _parse(argv)
     if args.version:
         from . import __version__

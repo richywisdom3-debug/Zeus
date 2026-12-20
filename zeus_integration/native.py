@@ -510,6 +510,66 @@ def build_native_tools(runtime) -> list[ToolSpec]:
             ctx=getattr(runtime, "ctx", None)),
         categories=["platform_core"], mutating=True, concurrency_safe=False)
 
+    # ---- cantina security research platform -----------------------------
+    def _cantina_analyze(args: dict) -> Any:
+        from zeus.cantina_cli import main as cli_main
+        import io, contextlib
+        project = str(args.get("project") or "")
+        if not project:
+            raise BadRequest("missing required argument: project")
+        argv = ["analyze", project, "--json"]
+        if args.get("engines"):
+            argv += ["--engines", str(args.get("engines"))]
+        if args.get("program"):
+            argv += ["--program", str(args.get("program"))]
+        if args.get("state_dir"):
+            argv += ["--state-dir", str(args.get("state_dir"))]
+        buffer = io.StringIO()
+        with contextlib.redirect_stdout(buffer):
+            code = cli_main(argv)
+        return {"exit_code": code, "analysis": buffer.getvalue()}
+
+    def _cantina_exploit(args: dict) -> Any:
+        from zeus.cantina_cli import main as cli_main
+        import io, contextlib
+        action = str(args.get("action") or "ledger")
+        argv = ["exploit", action]
+        for key, flag in (("finding", "--finding"), ("plan", "--plan"),
+                          ("target", "--class"), ("level", "--level"),
+                          ("state_dir", "--state-dir"), ("policy", "--policy"),
+                          ("asset", "--asset"), ("out", "--out")):
+            value = args.get(key)
+            if value:
+                argv += [flag, str(value)]
+        if args.get("json", True):
+            argv.append("--json")
+        buffer = io.StringIO()
+        with contextlib.redirect_stdout(buffer):
+            code = cli_main(argv)
+        return {"exit_code": code, "result": buffer.getvalue()}
+
+    add("zeus.cantina.analyze",
+        "Analyse a smart-contract project with the eight security engines (Cantina "
+        "research platform) and return the findings JSON.",
+        {"project": {"type": "string"}, "program": {"type": "string"},
+         "engines": {"type": "string"}, "state_dir": {"type": "string"}},
+        ["project"], lambda args: _cantina_analyze(args),
+        categories=["blockchain_smart_contract", "cryptography"],
+        read_only=True, observer_allowed=True, aliases=["cantina_analyze"])
+
+    add("zeus.cantina.exploit",
+        "Exploit-mode operations: plan, build, simulate, run, verify, replay, ledger, "
+        "pause, resume, halt. live execution only with an enabled policy and E3+ grant.",
+        {"action": {"type": "string", "default": "ledger"},
+         "finding": {"type": "string"}, "plan": {"type": "string"},
+         "target": {"type": "string"}, "level": {"type": "string", "default": "E1"},
+         "state_dir": {"type": "string"}, "policy": {"type": "string"},
+         "asset": {"type": "string"}, "out": {"type": "string"},
+         "json": {"type": "boolean", "default": True}},
+        [], lambda args: _cantina_exploit(args),
+        categories=["blockchain_smart_contract", "automation_orchestration"],
+        mutating=True, observer_allowed=False, aliases=["cantina_exploit"])
+
     add("zeus.models.list",
         "List discovered models across providers, including capability metadata.",
         {"provider": {"type": "string"}, "refresh": {"type": "boolean", "default": False}},

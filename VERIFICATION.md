@@ -951,3 +951,27 @@ region and remains byte-identical.
   wrong, and was left alone rather than changed without measuring the engine's behaviour.
 - The audit fix was verified against the repo's `Database`; a deployment that points `EngineService` at
   a file containing a *different* legacy shape than the one measured would still need care.
+
+---
+
+## Addendum J — Cantina security research platform (directive Rev 2)
+
+Implemented inside ZEUS without duplicating existing subsystems: `zeus/intel.py`,
+`zeus/srcparse/`, `zeus/analyzer.py`, `zeus/detect.py`, `zeus/rules/` + `config/rules/`,
+`zeus/engines/`, `zeus/exploit/`, `zeus/cantina_cli.py` (dispatched from `zeus/app.py`),
+`config/exploit.policy.yaml`, `docs/CANTINA_PLATFORM.md`.
+
+| Gate | Result |
+| --- | --- |
+| `pytest tests/test_cantina_platform.py tests/test_cantina_live.py tests/test_cantina_cli.py` | **56 passed** |
+| Full suite (`pytest tests`) | **1224 passed, 2 skipped in 390.52 s**, exit 0 (after the Cantina platform + planner-loop race fix) |
+| `python -m zeus.zdeg` | PASS, 0 blocking |
+| `tools/smoke.py` | 21 workspaces, 0 failures |
+| `zeus_integration` discovery | blockchain/smart-contract domain now available; `zeus.cantina.analyze` + `zeus.cantina.exploit` native tools |
+| `ZEUS_v9.3.py --selftest` | 58/58 |
+| Vulnerable + safe fixture pair, all 11 classes | PASS (exact expected gain / protocol loss, safe not exploitable) |
+
+Honest limits: the local simulator is a bounded Solidity-subset interpreter, not a general EVM;
+no live RPC/key is configured in this environment so L3–L7 are verified against the deterministic
+fake chain adapter in `tests/test_cantina_live.py`; the live adapter is INTEGRATED but not VERIFIED
+against a real network.
