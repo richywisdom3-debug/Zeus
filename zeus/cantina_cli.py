@@ -5,8 +5,9 @@ never creates a QApplication and never needs a display.
 Commands::
 
     zeus program inspect|register|fetch|revalidate <program>
+    zeus programs [--live|--all] [--bounty|--competition] [--json]
     zeus analyze <project> [--engines all] [--json] [--program <slug>]
-    zeus verify <finding-id> --project <dir>
+    zeus verify <finding-id> --project <dir> [--foundry]
     zeus exploit plan|build|simulate|run|verify|replay|ledger|pause|resume|halt
     zeus report build <finding-id> --project <dir> [--with-exploit]
 """
@@ -21,7 +22,7 @@ from typing import Any
 
 __all__ = ["main", "dispatch_argv"]
 
-COMMANDS = ("program", "analyze", "verify", "exploit", "report")
+COMMANDS = ("program", "programs", "analyze", "verify", "exploit", "report")
 
 
 def _state_dir(args: argparse.Namespace) -> Path:
@@ -132,6 +133,33 @@ def _cmd_program(args: argparse.Namespace) -> int:
     return 2
 
 
+def _cmd_programs(args: argparse.Namespace) -> int:
+    """List Cantina bounties/competitions from the live public feed."""
+    from .cantina_feed import FeedError, list_programs
+    raw_kind = args.programs_kind or "all"
+    kind = {"all": "all", "bounty": "bounty", "competition": "competition",
+            "bounties": "bounty", "competitions": "competition"}.get(raw_kind, "all")
+    try:
+        programs = list_programs(kind, live_only=not args.all, query=args.query or "")
+    except FeedError as exc:
+        print(f"cantina feed error: {exc}", file=sys.stderr)
+        return 2
+    payload = {"kind": kind, "count": len(programs),
+               "programs": [p.as_dict() for p in programs]}
+    if args.json:
+        return _print(payload, as_json=True)
+    if not programs:
+        print("no Cantina programs matched")
+        return 0
+    print(f"{len(programs)} Cantina {kind} program(s):")
+    for program in programs:
+        reward = f"{program.reward_pot} {program.currency}".strip()
+        stale = "  [cached]" if program.cached else ""
+        print(f"  {program.name:<38} {program.kind:<8} {program.status:<10} "
+              f"{reward:>16}  assets={program.asset_count:<3} {program.url}{stale}")
+    return 0
+
+
 # ---------------------------------------------------------------- analyze
 def _analyse(project: str, *, program: str = "", engines: list[str] | None = None):
     from .analyzer import analyze_project
@@ -141,10 +169,34 @@ def _analyse(project: str, *, program: str = "", engines: list[str] | None = Non
     return analysis, findings, summarise(findings)
 
 
+def _prove_findings(args: argparse.Namespace, findings: list, state: Path) -> None:
+    """Run the Foundry proof engine over every proofable finding in place."""
+    from .exploit.proof import PROOFABLE_RULES, proof_for_finding
+    for finding in findings:
+        if finding.rule not in PROOFABLE_RULES:
+            continue
+        proof = proof_for_finding(
+            finding, args.project,
+            offline=bool(getattr(args, "offline", False)),
+            artifacts_dir=state / "proofs" / finding.finding_id)
+        finding.status = proof.status
+        finding.evidence = dict(finding.evidence or {},
+                                foundry_proof={"class_id": proof.class_id,
+                                               "confirmed": proof.confirmed,
+                                               "returncode": proof.returncode,
+                                               "forge": proof.forge, "solc": proof.solc,
+                                               "reason": proof.reason,
+                                               "artifacts": proof.details.get("artifacts", "")})
+
+
 def _cmd_analyze(args: argparse.Namespace) -> int:
     analysis, findings, summary = _analyse(args.project, program=args.program or "",
                                            engines=(args.engines or "all").split(","))
     state = _state_dir(args)
+    if getattr(args, "prove", False):
+        _prove_findings(args, findings, state)
+        from .engines.runner import summarise as _summarise
+        summary = _summarise(findings)
     state.mkdir(parents=True, exist_ok=True)
     (state / "last_analysis.json").write_text(json.dumps(
         {"project": str(Path(args.project).resolve()),
@@ -190,26 +242,61 @@ def _load_finding(args: argparse.Namespace, finding_id: str) -> dict[str, Any] |
 
 
 # ---------------------------------------------------------------- verify
+def _persist_finding(args: argparse.Namespace, finding_id: str, finding: dict[str, Any]) -> None:
+    store = _state_dir(args) / "findings"
+    store.mkdir(parents=True, exist_ok=True)
+    (store / f"{finding_id}.json").write_text(
+        json.dumps(finding, indent=2, sort_keys=True, default=str), encoding="utf-8")
+
+
 def _cmd_verify(args: argparse.Namespace) -> int:
     finding = _load_finding(args, args.finding_id)
     if finding is None:
         print(f"finding {args.finding_id} not found; run 'zeus analyze' first", file=sys.stderr)
         return 2
-    from .exploit import catalogue, fixtures
+    from .exploit import fixtures
     from .exploit.simulator import run_fixture
     from .engines.exploitability import classify
     class_id = classify(finding)
     result: dict[str, Any] = {"finding_id": args.finding_id, "class_id": class_id,
                               "previous_status": finding.get("status")}
+    # A finding from a real project can only be confirmed by executing a PoC
+    # against that project, never by the regression-fixture harness. The
+    # fixture harness is for the shipped fixture findings only.
+    is_fixture_finding = str(finding.get("file") or "").startswith("fixture:")
+    use_foundry = bool(getattr(args, "foundry", False)) or (
+        bool(args.project) and not is_fixture_finding)
+    if use_foundry and args.project:
+        from .exploit.proof import proof_for_finding
+        proof = proof_for_finding(
+            finding, args.project,
+            offline=bool(getattr(args, "offline", False)),
+            artifacts_dir=_state_dir(args) / "proofs" / args.finding_id)
+        result.update({"verification": "forge", "proof": proof.as_dict(),
+                       "confirmed": proof.confirmed, "status": proof.status,
+                       "reason": proof.reason})
+        finding["status"] = proof.status
+        finding["evidence"] = dict(finding.get("evidence") or {},
+                                   foundry_proof={"class_id": proof.class_id,
+                                                  "confirmed": proof.confirmed,
+                                                  "returncode": proof.returncode,
+                                                  "forge": proof.forge, "solc": proof.solc,
+                                                  "reason": proof.reason,
+                                                  "artifacts": proof.details.get("artifacts", "")})
+        _persist_finding(args, args.finding_id, finding)
+        return _print(result, as_json=args.json,
+                      text=f"{args.finding_id}: {result['status']} ({result['reason']})")
     fx = fixtures.get_fixture(class_id)
     if fx is None:
         result.update({"status": finding.get("status", "INCONCLUSIVE"),
                        "confirmed": False,
-                       "reason": f"no PoC harness for class {class_id!r}: status cannot become CONFIRMED"})
+                       "reason": f"no PoC harness for class {class_id!r}: status cannot become CONFIRMED; "
+                                 "pass --project <dir> to run a Foundry proof"})
     else:
         run = run_fixture(class_id)
         passed = bool(run["passed"])
         result.update({"poc_passed": passed, "confirmed": passed,
+                       "verification": "fixture",
                        "status": "CONFIRMED" if passed else "INCONCLUSIVE",
                        "vulnerable_gain": run["vulnerable"].measures.get("attacker_gain", 0),
                        "safe_gain": run["safe"].measures.get("attacker_gain", 0),
@@ -221,10 +308,7 @@ def _cmd_verify(args: argparse.Namespace) -> int:
                                    poc={"class_id": class_id, "passed": passed,
                                         "vulnerable_gain": result["vulnerable_gain"],
                                         "safe_gain": result["safe_gain"]})
-        store = _state_dir(args) / "findings"
-        store.mkdir(parents=True, exist_ok=True)
-        (store / f"{args.finding_id}.json").write_text(
-            json.dumps(finding, indent=2, sort_keys=True, default=str), encoding="utf-8")
+        _persist_finding(args, args.finding_id, finding)
     return _print(result, as_json=args.json,
                   text=f"{args.finding_id}: {result['status']} ({result['reason']})")
 
@@ -504,13 +588,29 @@ def _build_parser() -> argparse.ArgumentParser:
     analyze.add_argument("project")
     analyze.add_argument("--program", default="")
     analyze.add_argument("--engines", default="all")
+    analyze.add_argument("--prove", action="store_true",
+                         help="run Foundry PoC proof for every proofable finding")
+    analyze.add_argument("--offline", action="store_true",
+                         help="pass --offline to forge dependency resolution")
     _add_common(analyze)
 
     verify = sub.add_parser("verify", help="verify a finding with its reproducible PoC")
     verify.add_argument("finding_id")
     verify.add_argument("--project", default="")
     verify.add_argument("--program", default="")
+    verify.add_argument("--foundry", action="store_true",
+                        help="execute the proof with Foundry (forge) against --project")
+    verify.add_argument("--offline", action="store_true",
+                        help="pass --offline to forge dependency resolution")
     _add_common(verify)
+
+    programs = sub.add_parser("programs", help="list live Cantina bounties and competitions")
+    programs.add_argument("--all", action="store_true", help="include completed/judging programs")
+    programs.add_argument("--query", default="", help="filter by name, company or repo")
+    programs.add_argument("--live", action="store_true", help="live programs only (default)")
+    programs.add_argument("programs_kind", nargs="?", default="all",
+                          choices=("all", "bounty", "competition", "bounties", "competitions"))
+    _add_common(programs)
 
     exploit = sub.add_parser("exploit", help="plan, simulate, execute and replay exploits")
     exploit.add_argument("exploit_action",
@@ -578,8 +678,8 @@ def main(argv: list[str]) -> int:
                     args.plan = args.target
                 else:
                     args.class_id = args.target
-    handlers = {"program": _cmd_program, "analyze": _cmd_analyze, "verify": _cmd_verify,
-                "exploit": _cmd_exploit, "report": _cmd_report}
+    handlers = {"program": _cmd_program, "programs": _cmd_programs, "analyze": _cmd_analyze,
+                "verify": _cmd_verify, "exploit": _cmd_exploit, "report": _cmd_report}
     try:
         return handlers[args.command](args)
     except BrokenPipeError:

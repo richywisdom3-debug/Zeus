@@ -79,7 +79,55 @@ evidence under one directory (default `.zeus`).
 
 * The local simulator is a *bounded* Solidity-subset interpreter, not a
   general EVM; plans are only proven against the shipped regression fixtures.
+  Real-EVM production findings must be verified through `zeus verify --project`.
 * No live RPC endpoint or signing backend is configured on this machine, so
   live stages are exercised against the deterministic fake chain adapter.
 * `fetch_cantina` requires network access; offline it records the fetch error
   and keeps unavailable fields `unavailable` (never invented).
+
+## Foundry proof harness (added)
+
+`zeus/exploit/proof.py` executes a real proof instead of matching a pattern:
+
+* finds the target source file for the finding's contract, copies the project's
+  Solidity sources into an isolated temporary Foundry project (the target repo
+  is never modified),
+* generates a PoC test for the finding class (`CODE-REENTRANCY`,
+  `CODE-INIT-UNPROTECTED`, `CODE-TX-ORIGIN`/access control,
+  `CODE-SELFDESTRUCT`, `PROTO-UPGRADE-UNPROTECTED`) that deploys the contract
+  and attacks it from an unprivileged account,
+* compiles with `forge` and the matching installed `solc` (picked from the
+  project's pragma across `~/.solc-select` artifacts),
+* `CONFIRMED` only when forge compiles and the exploit test passes; compile
+  errors, reverts, failed assertions, missing forge/solc all stay
+  `INCONCLUSIVE` with the forge output and generated test saved under
+  `<state>/proofs/<finding-id>/`.
+
+Commands:
+
+```
+zeus analyze <project> --prove          # analyze + Foundry-prove every proofable finding
+zeus verify <finding-id> --project <dir>   # proof path is the default for real project findings
+```
+
+A finding proven this way is not simulated with the regression fixture in
+`zeus exploit plan` (the fixture contract is not the target); the plan carries
+the Foundry proof status/artifacts and stays `PLANNED` until target-specific
+steps are supplied.
+
+## Live Cantina feed (added)
+
+`zeus/cantina_feed.py` uses the endpoints that respond today:
+
+* `GET https://cantina.xyz/api/v0/bounties` (public bounty programs, 37 live)
+* `GET https://cantina.xyz/api/v0/competitions` (audit competitions)
+
+The old `/api/v0/public/competitions` path now returns 404. Records are mapped
+to `ProgramProfile` (`source="cantina-feed"`): `assetGroups` -> scope assets
+with repository/url and `out_of_scope` flags, per-severity `rewards`, `status`,
+`timeframe` deadlines, `kycRequired`, and `instructions` as testing rules.
+`program fetch <name>` and `programs [--all] [--query ...]` use this feed.
+Successful downloads are cached under `~/.zeus/cantina_feed/`; if the network
+is unavailable the cached copy is returned marked `cached=True` (`[cached]` in
+the table), never presented as live.
+

@@ -30,9 +30,13 @@ from pathlib import Path
 from typing import Any
 
 __all__ = ["ProgramProfile", "ProgramStore", "ScopeAsset", "revalidate_scope",
-           "CANTINA_PUBLIC_API", "unavailable_fields"]
+           "CANTINA_PUBLIC_API", "CANTINA_BOUNTIES_API", "CANTINA_COMPETITIONS_API",
+           "unavailable_fields"]
 
-CANTINA_PUBLIC_API = "https://cantina.xyz/api/v0/public/competitions"
+# Current public Cantina endpoints (the old /public/competitions path now 404s).
+CANTINA_BOUNTIES_API = "https://cantina.xyz/api/v0/bounties"
+CANTINA_COMPETITIONS_API = "https://cantina.xyz/api/v0/competitions"
+CANTINA_PUBLIC_API = CANTINA_BOUNTIES_API
 
 UNAVAILABLE = "unavailable"
 REQUIRED_FIELDS = (
@@ -379,24 +383,46 @@ class ProgramStore:
 
     def fetch_cantina(self, slug: str, *, url: str | None = None,
                       snapshot: str | Path | None = None) -> ProgramProfile:
-        """Fetch a public program record and store it; unavailable stays unavailable."""
-        endpoint = url or CANTINA_PUBLIC_API
-        payload = None
+        """Fetch a public Cantina bounty/competition record and store it.
+
+        Tries the live public feed endpoints (bounties then competitions) and
+        falls back to ``url`` when given. Unreachable network leaves an honest
+        partial profile with ``fetch_error`` set; nothing is invented.
+        """
+        from .cantina_feed import FeedError, fetch_program, profile_from_feed
+
+        profile: ProgramProfile | None = None
         error = ""
         if snapshot is not None:
             try:
-                payload = json.loads(Path(snapshot).read_text(encoding="utf-8"))
-            except (OSError, ValueError) as exc:
-                error = f"snapshot unreadable: {exc}"
-        if payload is None and not error:
+                profile, _raw = fetch_program(slug, snapshot=str(snapshot))
+            except Exception as exc:  # snapshot unreadable or slug missing
+                error = str(exc)
+        if profile is None and not error:
             try:
-                request = urllib.request.Request(endpoint, headers={"User-Agent": "ZEUS-cantina/1.0",
-                                                                    "Accept": "application/json"})
-                with urllib.request.urlopen(request, timeout=self.timeout) as response:  # noqa: S310 - fixed https API
+                profile, _raw = fetch_program(slug, timeout=self.timeout)
+            except FeedError as exc:
+                error = str(exc)
+        if profile is None and url:
+            try:
+                request = urllib.request.Request(url, headers={
+                    "User-Agent": "Mozilla/5.0 (ZEUS-cantina/1.0)", "Accept": "application/json"})
+                with urllib.request.urlopen(request, timeout=self.timeout) as response:  # noqa: S310 - caller-supplied http(s) url
                     payload = json.loads(response.read().decode("utf-8"))
-            except Exception as exc:  # network unavailable: honest, partial profile
+                for obj in _candidate_objects(payload):
+                    wanted = slug.lower()
+                    text = json.dumps(obj).lower()
+                    if (str(obj.get("slug") or "").lower() == wanted
+                            or str(obj.get("id") or "").lower() == wanted
+                            or wanted in text):
+                        profile = profile_from_feed(obj, slug)
+                        profile.source = "cantina-public-api"
+                        break
+                if profile is None:
+                    error = f"program {slug!r} not found at {url}"
+            except Exception as exc:  # network or parse failure: honest partial profile
                 error = f"{type(exc).__name__}: {exc}"
-        if payload is None:
+        if profile is None:
             profile = self.load(slug)
             if profile is None:
                 profile = ProgramProfile(slug=slug, name=slug, source="cantina-public-api")
@@ -404,22 +430,6 @@ class ProgramStore:
             profile.fetched_at = _now()
             profile.evaluate_completeness()
             return self.save(profile)
-        objects = _candidate_objects(payload)
-        wanted = slug.lower()
-        match = None
-        for obj in objects:
-            text = json.dumps(obj).lower()
-            if (obj.get("slug") == wanted or obj.get("id") == slug or obj.get("uuid") == slug
-                    or wanted in text):
-                match = obj
-                break
-        raw = match if match is not None else (objects[0] if objects and len(objects) == 1 else None)
-        if raw is None:
-            profile = self.load(slug) or ProgramProfile(slug=slug, name=slug, source="cantina-public-api")
-            profile.fetch_error = f"program {slug!r} not found in the public listing"
-            profile.evaluate_completeness()
-            return self.save(profile)
-        profile = _from_cantina(raw, slug)
         profile.fetch_error = ""
         profile.evaluate_completeness()
         return self.save(profile)
@@ -438,7 +448,9 @@ class ProgramStore:
         previous_validated = profile.last_validated
         profile.last_validated = _now()
         profile.revalidated_for_run = profile.last_validated
-        if profile.source == "cantina-public-api" or profile.raw_ref == "cantina-public-api":
+        if (profile.source in ("cantina-public-api", "cantina-feed")
+                or profile.raw_ref in ("cantina-public-api", "cantina-feed")
+                or "cantina.xyz" in str(profile.raw_ref or "")):
             refreshed = self.fetch_cantina(slug)
             profile = refreshed
             profile.last_validated = _now()
