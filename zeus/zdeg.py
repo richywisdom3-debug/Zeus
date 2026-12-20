@@ -20,11 +20,11 @@ from typing import Iterable, Sequence
 
 GOVERNING_SPEC = "ZEUS_v9.3.py"
 GOVERNING_SPEC_SHA256 = (
-    # Re-pinned for the privileged-network-ops fix: Opsec.rotate_mac and the
-    # WireGuard helper now run through a shared privilege_prefix() that uses
-    # root or verified passwordless sudo -n, and fail honestly on ip errors.
+    # Re-pinned for the offensive-capability fixes: native callback listener,
+    # stdlib fallbacks (dig/whois/nc/web-surface/sqlmap GET+POST), expanded
+    # wordlists, reliable verdicts, approval propagation, isolated task runs.
     # No prompt, policy or SYSTEM text was touched (D-02 remains byte-identical).
-    "145509EE673EF9B423B7B8CFC59F619A46B60725D70CB451D0B373CB91436640")
+    "F7EFA5E3970602AA474BE2472622959A204EF4502957F5565E8CC8292CC7AEC0")
 
 SEVERITY_ORDER = {"critical": 0, "high": 1, "medium": 2, "low": 3, "info": 4}
 BLOCKING_SEVERITIES = {"critical", "high"}

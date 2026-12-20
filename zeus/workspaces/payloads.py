@@ -4,7 +4,7 @@ from __future__ import annotations
 import subprocess
 from pathlib import Path
 
-from PySide6.QtCore import Qt
+from PySide6.QtCore import Qt, QTimer
 from PySide6.QtWidgets import (
     QComboBox, QGridLayout, QHBoxLayout, QLabel, QLineEdit, QListWidget,
     QListWidgetItem, QPushButton, QSplitter, QSpinBox, QVBoxLayout, QWidget,
@@ -40,13 +40,20 @@ class PayloadsWorkspace(Workspace):
         self.lport.setValue(4444)
         self.detect = QPushButton("DETECT LOCAL")
         self.detect.setProperty("role", "ghost")
+        self.listen_button = QPushButton("START LISTENER")
+        self.listen_button.setProperty("role", "primary")
+        self.stop_button = QPushButton("STOP LISTENER")
+        self.stop_button.setProperty("role", "ghost")
+        self.stop_button.setEnabled(False)
         grid.addWidget(MicroLabel("LHOST"), 0, 0)
         grid.addWidget(self.lhost, 0, 1, 1, 3)
         grid.addWidget(MicroLabel("LPORT"), 1, 0)
         grid.addWidget(self.lport, 1, 1)
         grid.addWidget(self.detect, 1, 3)
+        grid.addWidget(self.listen_button, 2, 0, 1, 2)
+        grid.addWidget(self.stop_button, 2, 2, 1, 2)
         setup.add_layout(grid)
-        self.listener_label = QLabel("listener command: —")
+        self.listener_label = QLabel("listener: stopped")
         self.listener_label.setTextInteractionFlags(
             Qt.TextInteractionFlag.TextSelectableByMouse)
         self.listener_label.setStyleSheet(
@@ -54,6 +61,22 @@ class PayloadsWorkspace(Workspace):
             f" '{self.theme.typography.mono}'; font-size:"
             f" {self.theme.typography.micro_size}pt;")
         setup.add(self.listener_label)
+        session_row = QHBoxLayout()
+        session_row.setSpacing(SPACE["xs"])
+        self.session_combo = QComboBox()
+        self.session_combo.setMinimumWidth(150)
+        self.session_combo.setEnabled(False)
+        self.send_input = QLineEdit()
+        self.send_input.setPlaceholderText("command for the selected callback session")
+        self.send_input.setEnabled(False)
+        self.send_button = QPushButton("SEND")
+        self.send_button.setProperty("role", "ghost")
+        self.send_button.setEnabled(False)
+        session_row.addWidget(MicroLabel("SESSION"))
+        session_row.addWidget(self.session_combo)
+        session_row.addWidget(self.send_input, 1)
+        session_row.addWidget(self.send_button)
+        setup.add_layout(session_row)
         root.addWidget(setup)
 
         splitter = QSplitter(Qt.Orientation.Horizontal, self)
@@ -99,6 +122,8 @@ class PayloadsWorkspace(Workspace):
         root.addWidget(self.path_chip)
 
         self._kinds: list[str] = []
+        self._listener_seen: dict[str, int] = {}
+        self._session_ids: tuple[str, ...] = ()
         self.detect.clicked.connect(self._detect_local)
         self.kinds.currentTextChanged.connect(self._render_selected)
         self.lhost.textChanged.connect(self._render_selected)
@@ -106,6 +131,14 @@ class PayloadsWorkspace(Workspace):
         self.copy_button.clicked.connect(self._copy)
         self.stage_button.clicked.connect(self._stage)
         self.msf_button.clicked.connect(self._msfvenom)
+        self.listen_button.clicked.connect(self._start_listener)
+        self.stop_button.clicked.connect(self._stop_listener)
+        self.send_button.clicked.connect(self._send_listener)
+        self.send_input.returnPressed.connect(self._send_listener)
+        self._listener_timer = QTimer(self)
+        self._listener_timer.setInterval(750)
+        self._listener_timer.timeout.connect(self._poll_listener)
+        self._listener_timer.start()
         self._load_catalogue()
         self._detect_local()
 
@@ -136,8 +169,7 @@ class PayloadsWorkspace(Workspace):
         if not host:
             self.notify("Set LHOST before rendering", "warn")
             return None
-        self.listener_label.setText(f"listener command: nc -lvnp {port}  "
-                                    f"(run in your own terminal)")
+        self._refresh_listener_label()
         return host, port
 
     def _render_selected(self, *_args) -> None:
@@ -182,6 +214,124 @@ class PayloadsWorkspace(Workspace):
             return
         QApplication.clipboard().setText(text)
         self.notify("Payload copied to clipboard", "ok")
+
+    # ---- native callback listener ----
+    def _refresh_listener_label(self) -> None:
+        try:
+            status = self.ctx.engine.listener_status()
+        except Exception as exc:
+            self.listener_label.setText(f"listener: unavailable ({exc})")
+            return
+        if status.get("running"):
+            self.listener_label.setText(
+                f"listener: {status.get('host') or '0.0.0.0'}:{status.get('port')} "
+                f"({status.get('mode') or 'direct'}, native Python socket)")
+        else:
+            self.listener_label.setText("listener: stopped")
+
+    def _set_listener_controls(self, running: bool) -> None:
+        self.listen_button.setEnabled(not running)
+        self.stop_button.setEnabled(running)
+
+    def _start_listener(self) -> None:
+        port = int(self.lport.value())
+        self.listen_button.setEnabled(False)
+        run_async(self, lambda: self.ctx.engine.start_listener(port=port),
+                  self._listener_started, self._listener_failed,
+                  name="zeus-listener-start")
+
+    def _listener_started(self, result: dict) -> None:
+        if result.get("ok"):
+            self._set_listener_controls(True)
+            self._refresh_listener_label()
+            self.log.append_line(
+                f"[listener] bound {result.get('host')}:{result.get('port')} "
+                f"({result.get('mode')})", "ok")
+            self.notify(f"Listener bound on {result.get('host')}:{result.get('port')}",
+                        "ok")
+        else:
+            self._set_listener_controls(False)
+            self._refresh_listener_label()
+            self.log.append_line(
+                f"[listener] failed: {result.get('message')}", "danger")
+            self.notify(result.get("message") or "listener failed", "danger")
+
+    def _listener_failed(self, error: str) -> None:
+        self._set_listener_controls(False)
+        self.log.append_line(f"[listener] error: {error}", "danger")
+        self.notify("listener error; see output", "danger")
+
+    def _stop_listener(self) -> None:
+        self.stop_button.setEnabled(False)
+        run_async(self, self.ctx.engine.stop_listener,
+                  self._listener_stopped, self._listener_failed,
+                  name="zeus-listener-stop")
+
+    def _listener_stopped(self, result: dict) -> None:
+        self._set_listener_controls(False)
+        self._refresh_listener_label()
+        self.session_combo.clear()
+        self.session_combo.setEnabled(False)
+        self.send_input.setEnabled(False)
+        self.send_button.setEnabled(False)
+        self._session_ids = ()
+        self.log.append_line("[listener] stopped", "dim")
+        self.notify("Listener stopped", "ok")
+
+    def _poll_listener(self) -> None:
+        try:
+            status = self.ctx.engine.listener_status()
+        except Exception:
+            return
+        running = bool(status.get("running"))
+        self._set_listener_controls(running)
+        self._refresh_listener_label()
+        sessions = list(status.get("sessions") or [])
+        ids = tuple(str(s.get("id") or "") for s in sessions)
+        if ids != self._session_ids:
+            current = self.session_combo.currentData()
+            self._session_ids = ids
+            self.session_combo.blockSignals(True)
+            self.session_combo.clear()
+            for session in sessions:
+                sid = str(session.get("id") or "")
+                peer = str(session.get("peer") or "")
+                self.session_combo.addItem(f"{sid} {peer}".strip(), sid)
+            if current in ids:
+                self.session_combo.setCurrentIndex(ids.index(current))
+            self.session_combo.blockSignals(False)
+        has_sessions = bool(sessions)
+        self.session_combo.setEnabled(has_sessions)
+        self.send_input.setEnabled(has_sessions)
+        self.send_button.setEnabled(has_sessions)
+        for session in sessions:
+            sid = str(session.get("id") or "")
+            if not sid:
+                continue
+            text = self.ctx.engine.listener_received(sid)
+            previous = self._listener_seen.get(sid, 0)
+            if len(text) > previous:
+                chunk = text[previous:].strip()
+                if chunk:
+                    self.log.append_line(f"[{sid}] {chunk}", "text")
+                self._listener_seen[sid] = len(text)
+
+    def _send_listener(self) -> None:
+        sid = str(self.session_combo.currentData() or "")
+        data = self.send_input.text()
+        if not sid or not data:
+            self.notify("Select a session and type a command", "warn")
+            return
+        try:
+            result = self.ctx.engine.listener_send(sid, data)
+        except Exception as exc:
+            self.notify(f"send failed: {exc}", "danger")
+            return
+        if result.get("ok"):
+            self.log.append_line(f"[{sid}] >> {data}", "ok")
+            self.send_input.clear()
+        else:
+            self.notify(result.get("message") or "send failed", "danger")
 
     # ---- staging (gated) ----
     def _stage(self) -> None:

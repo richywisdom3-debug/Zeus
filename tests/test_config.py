@@ -66,6 +66,24 @@ def test_corrupt_file_falls_back_and_preserves_evidence(tmp_path):
     assert list(directory.glob("config.invalid.*.json"))
 
 
+def test_utf8_bom_is_accepted_and_settings_are_not_reset(tmp_path):
+    """A Windows editor BOM must not wipe the operator's configuration."""
+    directory = tmp_path / "cfg"
+    directory.mkdir()
+    payload = json.dumps({
+        "ui": {"theme": "tron"},
+        "security": {"operator_shell": True},
+        "ai": {"bitllm_model": "junmo-k/GLM-5.3-Flash-FP4-Local-Piecrust-Abliterated-MLX"},
+    })
+    (directory / "config.json").write_bytes(b"\xef\xbb\xbf" + payload.encode("utf-8"))
+    config = Config(directory)
+    assert config.last_error == ""
+    assert config.get("ui.theme") == "tron"
+    assert config.get("security.operator_shell") is True
+    assert config.get("ai.bitllm_model").startswith("junmo-k/")
+    assert not list(directory.glob("config.invalid.*.json"))
+
+
 def test_unknown_keys_survive_without_breaking_known_values(tmp_path):
     directory = tmp_path / "cfg"
     directory.mkdir()

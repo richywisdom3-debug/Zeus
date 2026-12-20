@@ -28,11 +28,14 @@ from .cache import TTLCache, key_for
 
 DEFAULT_PROVIDER = "bitllm"
 DEFAULT_BITLLM_URL = os.getenv("BITLLM_BASE_URL", "http://127.0.0.1:7778/v1")
-DEFAULT_BITLLM_MODEL = "wely/uncen-3b"
+# Canonical live model on the local BitLLM node. The previous default
+# ("wely/uncen-3b") is not hosted there, so every fresh install began with a
+# failing 503 request before the fallback walk could succeed.
+DEFAULT_BITLLM_MODEL = "deepseek-v4.1-flash-1214-uncensored"
 UNCENSORED_MODELS = [
+    "deepseek-v4.1-flash-1214-uncensored",
     "wely/uncen-3b",
     "junmo-k/GLM-5.3-Flash-FP4-Local-Piecrust-Abliterated-MLX",
-    "deepseek-v4.1-flash-1214-uncensored",
     "lyber/deepseek-v4.1-flash-1214-uncensored",
     "lyber/kimi-k3.1-pro-uncensored",
     "qwen/qwen4-35b-a3b-uncensored",

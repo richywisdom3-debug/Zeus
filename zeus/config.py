@@ -80,7 +80,7 @@ DEFAULT_CONFIG: dict[str, Any] = {
     "ai": {
         "provider": "bitllm",
         "bitllm_url": os.getenv("BITLLM_BASE_URL", "http://127.0.0.1:7778/v1"),
-        "bitllm_model": "wely/uncen-3b",
+        "bitllm_model": "deepseek-v4.1-flash-1214-uncensored",
         "ollama_url": "http://127.0.0.1:11434",
         "ollama_model": "",
         "external_base_url": "",
@@ -207,7 +207,10 @@ class Config:
                 self.save()
                 return copy.deepcopy(self.data)
             try:
-                incoming = json.loads(self.path.read_text(encoding="utf-8"))
+                # Operators routinely edit this file with Windows editors that
+                # prefix a UTF-8 BOM. Accept it instead of discarding every
+                # setting and falling back to defaults on each launch.
+                incoming = json.loads(self.path.read_text(encoding="utf-8-sig"))
                 if not isinstance(incoming, dict):
                     raise ValueError("configuration root must be an object")
                 self.data = _merge(DEFAULT_CONFIG, incoming)

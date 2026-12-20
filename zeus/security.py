@@ -673,24 +673,31 @@ class ExecutionScope:
         ``PENDING`` can block on it rather than guessing.
         """
         try:
-            classification, why = self.approvals.classify(project_id, target, ips)
+            evaluation = self.approvals.evaluate(
+                project_id, target, tier, category, ips, requester, action)
         except Exception as exc:  # fail closed
             return Evaluation(BLOCK, "UNCONFIGURED",
                               f"scope check failed closed: {exc}", tier)
-        if classification == "DENYLISTED":
-            return Evaluation(BLOCK, classification,
-                              f"blocked: {why}; a denylist always wins", tier)
-        if classification == "ALLOWLISTED":
-            return Evaluation(PERMIT, classification,
-                              f"permitted in approved scope ({why})", tier)
-        # Out of scope: a human must decide for this exact target and action.
-        request = self.approvals.submit(
-            project_id=project_id, requester=requester, category=category,
-            action=action, target=target, tier=tier, ips=ips,
-            reason=(reason or "") + (f" ({why})" if why else ""),
-            evidence=evidence,
-            rollback="No target state is modified by this request.",
-            campaign_id=campaign_id)
+        if evaluation.decision == BLOCK:
+            return evaluation
+        if evaluation.decision == PERMIT:
+            # Allowlisted T0/T1 keep their fast path, and an allowlisted T2+
+            # action only gets here when explicit auto-approval policy covers
+            # that tier. The allowlist alone never bypasses the tier matrix.
+            return Evaluation(PERMIT, evaluation.classification, evaluation.reason,
+                              tier, dict(evaluation.detail))
+        # A human must decide for this exact target, action and tier.
+        try:
+            request = self.approvals.submit(
+                project_id=project_id, requester=requester, category=category,
+                action=action, target=target, tier=tier, ips=ips,
+                reason=(reason or "") + (f" ({evaluation.reason})" if evaluation.reason else ""),
+                evidence=evidence,
+                rollback="No target state is modified by this request.",
+                campaign_id=campaign_id)
+        except Exception as exc:
+            return Evaluation(BLOCK, evaluation.classification,
+                              f"approval request failed closed: {exc}", tier)
         if request.status == "APPROVED":
             return Evaluation(PERMIT, request.classification,
                               f"approved by human for {request.target}", tier,

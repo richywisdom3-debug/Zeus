@@ -106,6 +106,10 @@ class EngineService:
         self.executor = self.engine.Executor(
             self.store, self.engine.RateLimiter(80, True), threading.Event(),
             self.bus, self.opsec, retries=1, scale=0.8)
+        # Route every real command spawned by the legacy Executor through the
+        # runtime isolator instead of a bare subprocess.run: bounded time/output,
+        # scrubbed environment, temporary workdir, and a killable process tree.
+        self.executor.isolation_runner = self._isolated_task_command
         self._scan_pool = ThreadPoolExecutor(max_workers=128)
         self._closed = False
         # No execution scope until the application context installs one; while
@@ -121,6 +125,9 @@ class EngineService:
         self._isolator_lock = threading.RLock()
         self._tool_roots: list[Path] | None = None
         self._roots_lock = threading.Lock()
+        # Callback listener (native Python socket; no external nc required).
+        self._listener = None
+        self._listener_lock = threading.RLock()
         self._normalize_cache = TTLCache(maxsize=256, ttl=120.0,
                                          metrics=self.metrics, name="normalize")
         self._probe_cache = TTLCache(maxsize=256, ttl=60.0,
@@ -334,13 +341,7 @@ class EngineService:
             timeout = self.scan_timeout
         open_ports = self.scan_ports(target.host, timeout=timeout,
                                      progress=progress)
-        findings = []
-        for port in open_ports:
-            service = SERVICE_PORTS.get(port, "unknown")
-            findings.append({
-                "port": port, "proto": "tcp", "service": service,
-                "product": "", "version": "", "scripts": [],
-            })
+        findings = self._native_findings(target.host, open_ports, timeout)
         # If nmap is actually present, let the engine enrich the same target.
         if self.engine.have("nmap"):
             try:
@@ -356,6 +357,33 @@ class EngineService:
             output = (f"native scan {target.host}: {len(open_ports)} open ports "
                       f"({', '.join(map(str, open_ports)) or 'none'})")
         return ScanResult(target=target, findings=findings, output=output, ports=open_ports)
+
+    def _native_findings(self, host: str, open_ports: list[int],
+                         timeout: float) -> list[dict]:
+        """Banner-grab open ports in parallel so planning sees real software."""
+        findings: list[dict] = []
+
+        def probe(port: int) -> dict:
+            banner = ""
+            try:
+                banner = str(self.engine.tcp_banner(
+                    host, int(port), max(0.2, min(1.5, float(timeout) * 2))))
+            except Exception:
+                banner = ""
+            service = SERVICE_PORTS.get(port, "unknown")
+            return {
+                "port": port, "proto": "tcp", "service": service,
+                "product": banner.split(" ", 1)[0] if banner else "",
+                "version": banner.split(" ", 1)[1] if " " in banner else "",
+                "banner": banner, "scripts": [],
+            }
+
+        if not open_ports:
+            return findings
+        with ThreadPoolExecutor(max_workers=min(32, len(open_ports))) as pool:
+            for item in pool.map(probe, open_ports):
+                findings.append(item)
+        return findings
 
     def plan(self, target, findings: list[dict], wordlist: Path | None = None):
         users = self.engine.DEFAULT_USERS
@@ -403,12 +431,39 @@ class EngineService:
             return "T1"
         return "T1"
 
-    def execute(self, task, project_id: str | None = None):
+    def _isolated_task_command(self, argv, timeout, env=None) -> dict[str, Any]:
+        """Adapter from the legacy Executor to the runtime isolator."""
+        from .runtime_isolation import Limits
+
+        limits = Limits(
+            wall_seconds=max(2.0, float(timeout)),
+            cpu_seconds=max(15, int(timeout)),
+            output_bytes=256 * 1024,
+        )
+        run = self.isolator().run(
+            list(argv), limits=limits, environment=env or {},
+            actor="engine", purpose="planner task")
+        return {
+            "stdout": run.stdout,
+            "stderr": run.stderr,
+            "returncode": run.exit_status if run.exit_status is not None else 1,
+            "timed_out": run.timed_out,
+            "error": run.error,
+            "controls_applied": list(run.controls_applied),
+            "controls_unavailable": list(run.controls_unavailable),
+        }
+
+    def execute(self, task, project_id: str | None = None,
+                approval_id: str | None = None):
         """Run one planned task, refusing it unless its target is authorised.
 
         ``Executor.run`` shells out to the task's argv with no scope check of its
         own, so the guard lives here: no execution scope, no project, or a target
-        outside the allowlist means the task never runs.
+        outside the allowlist means the task never runs. An out-of-allowlist
+        target is still refused unless ``approval_id`` names a live APPROVED
+        grant for that exact project and target; a denylisted target is refused
+        regardless of any grant. The grant is re-checked here so a revocation
+        after the gate was passed cannot execute queued work.
         """
         if self.scope is not None or project_id is not None:
             host = str(getattr(task, "host", "") or "")
@@ -418,7 +473,27 @@ class EngineService:
             ips = list(getattr(getattr(task, "target", None), "ips", []) or [])
             # Missing project is not a bypass: ``guarded`` refuses when no scope
             # is installed, and an empty project id matches no allowlist.
-            self.guarded(project_id or "", host, ips)
+            try:
+                self.guarded(project_id or "", host, ips)
+            except Exception:
+                from .security import ScopeDenied
+
+                if not approval_id or self.scope is None:
+                    raise
+                try:
+                    classification, why = self.scope.approvals.classify(
+                        project_id or "", host, ips)
+                except Exception as exc:
+                    raise ScopeDenied(
+                        f"{host}: scope re-check failed closed: {exc}") from exc
+                if classification == "DENYLISTED":
+                    raise ScopeDenied(
+                        f"{host}: blocked: {why}; a denylist always wins")
+                ok, why = self.scope.verify_grant(approval_id, project_id or "", host)
+                if not ok:
+                    raise ScopeDenied(
+                        f"{host}: approval {approval_id} no longer authorises "
+                        f"execution: {why}")
         return self.executor.run(task)
 
     # ---- isolated process execution ------------------------------------
@@ -440,6 +515,41 @@ class EngineService:
                     audit=self._audit_runtime,
                     allowed_roots=self.tool_roots() or None)
             return self._isolator
+
+    def tool_status(self) -> dict[str, Any]:
+        """Truthful availability report for every external engine dependency.
+
+        Native Python fallbacks are named explicitly; a missing tool with no
+        fallback is listed as unsupported so the operator never assumes a
+        capability that will fail at execution time.
+        """
+        declared = sorted({str(t) for t in (getattr(self.engine, "TOOL_DEPS", ()) or ())})
+        present = [name for name in declared if shutil.which(name)]
+        missing = [name for name in declared if name not in present]
+        fallbacks = {
+            "dig": "stdlib socket resolution",
+            "whois": "stdlib WHOIS over TCP/43",
+            "whatweb": "stdlib HTTP fingerprint",
+            "nikto": "stdlib HTTP fingerprint + content scan",
+            "gobuster": "stdlib concurrent content scan",
+            "sqlmap": "single-quote GET error/diff probe",
+            "redis-cli": "stdlib PING",
+            "smbclient": "stdlib SMB probe",
+            "hydra": "stdlib FTP/HTTP Basic/SSH credential attempts",
+            "nc": "stdlib TCP connect/banner probe",
+            "enum4linux": "stdlib SMB1 negotiate probe",
+            "ldapsearch": "stdlib anonymous LDAP bind/rootDSE probe",
+        }
+        unsupported = [name for name in missing if name not in fallbacks]
+        return {
+            "declared": declared,
+            "present": present,
+            "missing": missing,
+            "native_fallbacks": {name: fallbacks[name] for name in missing
+                                 if name in fallbacks},
+            "unsupported": unsupported,
+            "complete": not missing,
+        }
 
     def tool_roots(self) -> list[Path]:
         """Directories a helper process may be launched from.
@@ -542,6 +652,8 @@ class EngineService:
         caps = platform_capabilities()
         return {"capabilities": caps,
                 "network_isolation": caps["network_isolation"],
+                "task_execution_routed_through_isolator": callable(
+                    getattr(self.executor, "isolation_runner", None)),
                 "tool_roots": [str(root) for root in self.tool_roots()]}
 
     # ---- genome → agent fitness coupling -------------------------------
@@ -639,6 +751,64 @@ class EngineService:
 
     def msfvenom(self, kind: str, lhost: str, lport: int):
         return self.engine.PayloadFactory(lhost, int(lport)).msfvenom(kind)
+
+    # ---- callback listener ---------------------------------------------
+    def start_listener(self, port: int = 0, bind_host: str = "",
+                       mode: str = "direct") -> dict[str, Any]:
+        """Start a real TCP callback listener and return its bound address.
+
+        Uses the engine's native socket listener, so it works on hosts without
+        ``nc``. Refuses to report success unless bind/listen actually succeeded.
+        """
+        with self._listener_lock:
+            current = self._listener
+            if current is not None and getattr(current, "_sock", None) is not None:
+                return {"ok": False, "message": "a listener is already running",
+                        "host": current.host, "port": current.port,
+                        "mode": current.mode}
+            host = (bind_host or "").strip()
+            listener = self.engine.Listener(
+                mode, None, self.bus, int(port) or None, bind_host=host)
+            ok, message = listener.start()
+            if ok:
+                self._listener = listener
+            return {"ok": bool(ok), "message": message, "host": listener.host,
+                    "port": int(listener.port), "mode": mode}
+
+    def stop_listener(self) -> dict[str, Any]:
+        with self._listener_lock:
+            listener, self._listener = self._listener, None
+        if listener is None:
+            return {"ok": True, "message": "no listener was running"}
+        listener.stop()
+        return {"ok": True, "message": "listener stopped",
+                "port": int(listener.port)}
+
+    def listener_status(self) -> dict[str, Any]:
+        with self._listener_lock:
+            listener = self._listener
+        if listener is None or getattr(listener, "_sock", None) is None:
+            return {"running": False, "host": "", "port": 0,
+                    "mode": "", "sessions": []}
+        return {"running": True, "host": listener.host,
+                "port": int(listener.port), "mode": listener.mode,
+                "sessions": listener.session_list()}
+
+    def listener_send(self, session_id: str, data: str) -> dict[str, Any]:
+        with self._listener_lock:
+            listener = self._listener
+        if listener is None:
+            return {"ok": False, "message": "no listener is running"}
+        sent = listener.send(str(session_id), str(data))
+        return {"ok": bool(sent),
+                "message": "sent" if sent else "no open session with that id"}
+
+    def listener_received(self, session_id: str) -> str:
+        with self._listener_lock:
+            listener = self._listener
+        if listener is None:
+            return ""
+        return listener.received(str(session_id))
 
     def models(self) -> list[str]:
         cached = self._model_cache.get("models", _MISSING)
@@ -764,6 +934,7 @@ class EngineService:
             self._closed = True
             isolator = self._isolator
         try:
+            self.stop_listener()
             self.executor.stop.set()
             if isolator is not None:
                 # Kills live children and removes their workdirs.

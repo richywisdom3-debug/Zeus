@@ -194,7 +194,7 @@ class OperationController:
                 self._finish(op_id, "completed", started, "No executable rules matched.")
                 return
             self.db.update_operation(op_id, status="executing")
-            approved: list[tuple[int, Any, str]] = []
+            approved: list[tuple[int, Any, str, str]] = []
             for index, task in enumerate(tasks, 1):
                 if self.stop_event.is_set():
                     break
@@ -212,21 +212,23 @@ class OperationController:
                 if gate is None:
                     self._emit("log", f"[skip] {task.name} was not approved")
                     continue
-                approved.append((index, task, tier))
+                approval_id = str((getattr(gate, "detail", {}) or {}).get(
+                    "approval_id", "") or "")
+                approved.append((index, task, tier, approval_id))
 
             results: list[dict] = []
             # Independent read-only actions run concurrently once each has an
             # approval; the gate itself stays strictly sequential so every
             # decision is a single, attributable operator choice.
             if (self.parallel and len(approved) > 1
-                    and all(tier == "T1" for _i, _t, tier in approved)):
+                    and all(tier == "T1" for _i, _t, tier, _aid in approved)):
                 results = self._run_parallel(op_id, approved, len(tasks))
             else:
-                for index, task, tier in approved:
+                for index, task, tier, approval_id in approved:
                     if self.stop_event.is_set():
                         break
                     results.append(self._execute_task(op_id, index, len(tasks),
-                                                      task, tier))
+                                                      task, tier, approval_id))
             summary = {
                 "target": self.context.target.host,
                 "total": len(tasks), "executed": len(results),
@@ -245,14 +247,18 @@ class OperationController:
 
     # ---- execution ------------------------------------------------------
     def _execute_task(self, op_id: str, index: int, total: int, task,
-                      tier: str) -> dict:
+                      tier: str, approval_id: str = "") -> dict:
         from .security import ScopeDenied
 
         with Timer(self.metrics, "task_execute"):
             try:
                 # Pass the project so the engine re-checks scope at the point of
                 # execution: a task queued before the allowlist changed cannot run.
-                result = self.engine.execute(task, project_id=self.context.project_id)
+                # An explicit human grant for an out-of-allowlist target travels
+                # with the task and is re-validated by the engine before spawn.
+                result = self.engine.execute(
+                    task, project_id=self.context.project_id,
+                    approval_id=approval_id or None)
             except ScopeDenied as exc:
                 self._emit("log", f"[refused] {task.name}: {exc}")
                 self.db.audit("engine", "execution.refused",
@@ -283,16 +289,16 @@ class OperationController:
                 operation_id=op_id)
         return record
 
-    def _run_parallel(self, op_id: str, approved: list[tuple[int, Any, str]],
+    def _run_parallel(self, op_id: str, approved: list[tuple[int, Any, str, str]],
                       total: int) -> list[dict]:
         """Execute approved independent tasks through the bounded scheduler."""
         collected: dict[int, dict] = {}
         lock = threading.Lock()
-        mapping = {f"{op_id}:{index}": (index, task, tier)
-                   for index, task, tier in approved}
+        mapping = {f"{op_id}:{index}": (index, task, tier, approval_id)
+                   for index, task, tier, approval_id in approved}
 
         def on_result(key: str, status: str, result: Any, error: str) -> None:
-            index, task, tier = mapping[key]
+            index, task, tier, _approval_id = mapping[key]
             if status != "ok":
                 record = {"name": task.name, "status": "fail",
                           "confidence": 0.0, "elapsed": 0.0, "output": error[:4000]}
@@ -308,18 +314,18 @@ class OperationController:
             self.metrics, on_result=on_result, name="zeus-exec")
         self._emit("log", f"[parallel] executing {len(approved)} approved actions "
                            f"across {scheduler.concurrency.maximum} workers")
-        for index, task, tier in approved:
+        for index, task, tier, approval_id in approved:
             if self.stop_event.is_set():
                 break
             scheduler.submit(f"{op_id}:{index}",
-                             lambda t=task, i=index, tr=tier: self._execute_task(
-                                 op_id, i, total, t, tr),
+                             lambda t=task, i=index, tr=tier, aid=approval_id:
+                                 self._execute_task(op_id, i, total, t, tr, aid),
                              priority=index)
         while scheduler.busy() and not self.stop_event.is_set():
             scheduler.wait(0.2)
         scheduler.stop()
         with lock:
-            return [collected[index] for index, _t, _tier in approved
+            return [collected[index] for index, _t, _tier, _aid in approved
                     if index in collected]
 
     def _cached_context(self, project_id: str, raw_target: str) -> OperationContext | None:

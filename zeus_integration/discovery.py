@@ -260,7 +260,7 @@ def describe_agents(ctx) -> dict:
     return {
         "agents": agents,
         "agent_count": len(agents),
-        "action_count": sum(len(item["actions"]) for item in agents),
+        "action_count": sum(len(item.get("actions") or []) for item in agents),
         "orchestration": orchestration,
     }
 

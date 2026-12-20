@@ -31,23 +31,40 @@ from .planner_loop import Planner
 
 log = logging.getLogger("zeus.ai_planner")
 
-ALLOWED_ACTIONS = frozenset({"observe_http"})
+ALLOWED_ACTIONS = frozenset({"observe_http", "http_request"})
+HTTP_METHODS = frozenset({"GET", "HEAD", "OPTIONS", "POST", "PUT", "PATCH", "DELETE"})
 _MAX_URL = 2048
+_MAX_HEADERS = 16
+_MAX_BODY = 16384
+_FORBIDDEN_HEADERS = frozenset({
+    "host", "content-length", "connection", "transfer-encoding",
+    "proxy-connection", "upgrade", "te", "trailer",
+})
+_HEADER_NAME = re.compile(r"^[A-Za-z0-9!#$%&'*+\-.^_`|~]{1,64}$")
 _FENCE = re.compile(r"```(?:json)?\s*(.*?)```", re.DOTALL | re.IGNORECASE)
 
-SYSTEM_PROMPT = """You plan bounded, passive HTTP observations for an authorised \
-security assessment. You do not execute anything.
+SYSTEM_PROMPT = """You plan bounded HTTP validation steps for an authorised \
+security assessment. You do not execute anything yourself.
 
 Reply with JSON only, no prose and no code fence:
-{"steps": [{"action": "observe_http", "url": "https://host/path", "why": "short reason"}]}
+{"steps": [
+ {"action": "observe_http", "url": "https://host/path", "why": "short reason"},
+ {"action": "http_request", "method": "POST", "url": "https://host/login",
+  "headers": {"Content-Type": "application/x-www-form-urlencoded"},
+  "body": "user=probe&pass=probe", "why": "short reason"}
+]}
 
 Rules:
-- Only "observe_http" is available. Only GET-like observation; no attacks, no payloads.
-- Prefer the few highest-value paths for the stated goal (e.g. authentication,
+- "observe_http" is a passive GET observation.
+- "http_request" may use GET, HEAD, OPTIONS, POST, PUT, PATCH or DELETE with optional
+  headers, body, json, params (query) and extract (session/token capture) fields.
+  Use it for active authentication, access-control, IDOR and API input validation.
+- Never propose denial-of-service, destructive bulk writes or destructive deletes.
+- Prefer the few highest-value requests for the stated goal (authentication,
   authorisation, session, configuration, API surface, error handling).
 - Use hosts the assessment already covers. A new host is only accepted when the
   engagement allowlist already contains it.
-- Never repeat a URL from the already-observed list.
+- Never repeat a URL/method from the already-observed list.
 - Return at most the requested number of steps. If nothing is worth adding,
   return {"steps": []}."""
 
@@ -77,6 +94,88 @@ def _clean_url(value: str) -> str:
         authority = f"{authority}:{port}"
     path = parsed.path or "/"
     return f"{parsed.scheme}://{authority}{path}" + (f"?{parsed.query}" if parsed.query else "")
+
+
+def _clean_headers(raw: object) -> dict[str, str]:
+    if not isinstance(raw, dict):
+        return {}
+    out: dict[str, str] = {}
+    for key, value in list(raw.items())[:_MAX_HEADERS]:
+        name = str(key or "").strip()
+        if not _HEADER_NAME.match(name) or name.lower() in _FORBIDDEN_HEADERS:
+            continue
+        if not isinstance(value, (str, int, float)) or isinstance(value, bool):
+            continue
+        text = str(value)
+        if any(c in text for c in "\r\n") or len(text) > 2048:
+            continue
+        out[name] = text
+    return out
+
+
+def _clean_pairs(raw: object) -> dict[str, str]:
+    if not isinstance(raw, dict):
+        return {}
+    out: dict[str, str] = {}
+    for key, value in list(raw.items())[:32]:
+        name = str(key or "").strip()
+        if not name or len(name) > 128 or isinstance(value, (dict, list)):
+            continue
+        out[name] = str(value)[:512]
+    return out
+
+
+def request_params(action: str, item: dict) -> dict:
+    """Validate and normalise model-proposed request options."""
+    if action == "observe_http":
+        return {}
+    method = str(item.get("method") or "GET").strip().upper()
+    if method not in HTTP_METHODS:
+        return {}
+    params: dict = {"method": method}
+    headers = _clean_headers(item.get("headers"))
+    if headers:
+        params["headers"] = headers
+    query = _clean_pairs(item.get("params") or item.get("query"))
+    if query:
+        params["params"] = query
+    content_type = str(item.get("content_type") or "").strip()
+    if content_type and not any(c in content_type for c in "\r\n\"'") and len(content_type) <= 128:
+        params["content_type"] = content_type
+    if "json" in item and isinstance(item["json"], (dict, list)):
+        encoded = json.dumps(item["json"], separators=(",", ":"))
+        if len(encoded) <= _MAX_BODY:
+            params["body"] = encoded
+            params.setdefault("content_type", "application/json")
+    elif isinstance(item.get("body"), str):
+        body = item["body"]
+        if len(body) > _MAX_BODY:
+            body = body[:_MAX_BODY]
+        params["body"] = body
+    elif isinstance(item.get("body"), (dict, list)):
+        encoded = json.dumps(item["body"], separators=(",", ":"))
+        if len(encoded) <= _MAX_BODY:
+            params["body"] = encoded
+            params.setdefault("content_type", "application/json")
+    extract = item.get("extract")
+    if isinstance(extract, dict):
+        clean_extract: dict[str, dict] = {}
+        for name, spec in list(extract.items())[:8]:
+            key = str(name or "").strip()
+            if not re.match(r"^[A-Za-z_][A-Za-z0-9_]{0,31}$", key):
+                continue
+            if isinstance(spec, str):
+                clean_extract[key] = {"header": spec}
+            elif isinstance(spec, dict):
+                clean_extract[key] = {
+                    k: (str(v)[:512] if isinstance(v, (str, int)) else v)
+                    for k, v in spec.items()
+                    if k in ("header", "cookie", "json", "regex", "group",
+                             "source", "status")
+                }
+        if clean_extract:
+            params["extract"] = clean_extract
+    return params
 
 
 def extract_steps(reply: object) -> list[dict]:
@@ -174,14 +273,9 @@ class AIPlanner(Planner):
                 f"Propose at most {remaining} additional observation URLs.")},
         ]
 
-    def plan(self, *, goal: str, target: str, seen=(), observations=(),
-             remaining: int = 4, permit_host=None) -> list[tuple[str, str, list]]:
-        """Propose extra (action, url, depends_on) steps, or ``[]``.
-
-        ``permit_host`` decides whether a host outside ``target`` may be used.
-        It defaults to refusing everything that is not the campaign host, so a
-        caller that forgets to pass it gets the conservative behaviour.
-        """
+    def _propose(self, *, goal: str, target: str, seen=(), observations=(),
+                 remaining: int = 4, permit_host=None, allow_active: bool = False):
+        """Shared model call; returns validated 4-tuples or ``[]``."""
         remaining = min(int(remaining), self.max_steps)
         if remaining <= 0 or not self.available():
             return []
@@ -204,26 +298,59 @@ class AIPlanner(Planner):
                      self.last_error)
             return []
 
-        seen_urls = {str(u) for u in seen}
-        steps: list[tuple[str, str, list]] = []
+        seen_keys = {str(u) for u in seen}
+        steps: list[tuple[str, str, list, dict]] = []
         for item in extract_steps(reply):
             action = str(item.get("action") or "observe_http").strip().lower()
             if action not in ALLOWED_ACTIONS:
                 continue
+            if action == "http_request" and not allow_active:
+                continue
             url = _clean_url(item.get("url") or item.get("target") or "")
-            if not url or url in seen_urls:
+            if not url:
+                continue
+            params = request_params(action, item)
+            if action == "http_request" and not params:
+                continue
+            if action == "observe_http":
+                key = url
+            else:
+                key = f"http_request:{params.get('method', 'GET')}:{url}"
+            if key in seen_keys:
                 continue
             host = (urlsplit(url).hostname or "").lower()
             if not host or host != campaign_host:
                 if not (callable(permit_host) and permit_host(host)):
                     continue
-            seen_urls.add(url)
-            steps.append((action, url, []))
+            seen_keys.add(key)
+            if action == "observe_http":
+                seen_keys.add(url)
+            steps.append((action, url, [], params))
             if len(steps) >= remaining:
                 break
         if steps:
             log.info("AI planner proposed %d step(s) for %s", len(steps), campaign_host)
         return steps
+
+    def plan(self, *, goal: str, target: str, seen=(), observations=(),
+             remaining: int = 4, permit_host=None) -> list[tuple[str, str, list]]:
+        """Propose extra passive (action, url, depends_on) steps, or ``[]``.
+
+        ``permit_host`` decides whether a host outside ``target`` may be used.
+        It defaults to refusing everything that is not the campaign host, so a
+        caller that forgets to pass it gets the conservative behaviour.
+        """
+        return [(action, url, deps) for action, url, deps, _params in
+                self._propose(goal=goal, target=target, seen=seen,
+                              observations=observations, remaining=remaining,
+                              permit_host=permit_host, allow_active=False)]
+
+    def plan_http(self, *, goal: str, target: str, seen=(), observations=(),
+                  remaining: int = 4, permit_host=None):
+        """Propose passive or active (action, url, depends_on, params) steps."""
+        return self._propose(goal=goal, target=target, seen=seen,
+                             observations=observations, remaining=remaining,
+                             permit_host=permit_host, allow_active=True)
 
     def status(self) -> dict:
         return {"model": self.model, "calls": self.calls,

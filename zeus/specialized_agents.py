@@ -859,9 +859,12 @@ def _scope_admit(ctx: Any, target: str, action: str, tier: str = "T1") -> None:
 def _reconnaissance_handlers(ctx: Any, manager: "AgentManager") -> dict[str, Callable]:
     def status(params: dict[str, Any]) -> dict[str, Any]:
         engine = getattr(ctx, "engine", None)
-        return {"engine": engine is not None,
-                "scan": hasattr(engine, "scan"),
-                "ports": hasattr(engine, "scan_ports")}
+        result: dict[str, Any] = {"engine": engine is not None,
+                                  "scan": hasattr(engine, "scan"),
+                                  "ports": hasattr(engine, "scan_ports")}
+        if engine is not None and hasattr(engine, "tool_status"):
+            result["tools"] = _plain(engine.tool_status())
+        return result
 
     def scan(params: dict[str, Any]) -> dict[str, Any]:
         target = _text(params, "target", required=True)
