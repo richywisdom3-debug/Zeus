@@ -45,7 +45,17 @@ class ValidationService:
         if self.approvals is None:
             return
         self.approvals.attach_consumer(self.on_approval_resolved)
-        self.approvals.attach_consumer(extra)
+        if extra is None:
+            return
+        # The approval engine passes every resolved request to its consumers
+        # as ``consumer(request)``. The desktop channel is a callable that
+        # *raises and waits on* an approval (``__call__(capability, ...)``),
+        # so registering the object itself would call the wrong method: the
+        # parked desktop call would never see its decision. Register its
+        # ``observe(request)`` hook instead, which is what actually resolves
+        # the waiting event.
+        observer = getattr(extra, "observe", None)
+        self.approvals.attach_consumer(observer if callable(observer) else extra)
 
     def on_finding_recorded(self, callback) -> None:
         """Register a listener told whenever the engine verifies a new finding."""

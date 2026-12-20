@@ -29,14 +29,13 @@ def bundle_path() -> Path:
 
 def trust_source() -> str:
     """Which roots the next context will carry (diagnostic, not security)."""
+    if bundle_path().exists():
+        return "bundled"
     try:
         import truststore  # noqa: F401
         return "os"
     except Exception:
-        pass
-    if bundle_path().exists():
-        return "bundled"
-    return "python-default"
+        return "python-default"
 
 
 def client_context(purpose: str = "ZEUS/10", *,
@@ -51,21 +50,19 @@ def client_context(purpose: str = "ZEUS/10", *,
     context.minimum_version = minimum
     context.verify_mode = ssl.CERT_REQUIRED
     context.check_hostname = True
+    # Platform store first (on Windows that is the OS store the operator keeps
+    # current through Windows Update), then the shipped Mozilla bundle on top:
+    # it fills gaps in an incomplete platform store, which is why this module
+    # exists. Loading both never weakens verification.
+    context.load_default_certs()
     source = "python-default"
-    try:
-        import truststore
-        truststore.inject_into_ssl()
-        source = "os"
-    except Exception:
-        path = bundle_path()
-        if path.exists():
-            try:
-                context.load_verify_locations(cafile=str(path))
-                source = "bundled"
-            except (OSError, ssl.SSLError):
-                source = "python-default"
-        if source == "python-default":
-            context.load_default_certs()
+    path = bundle_path()
+    if path.exists():
+        try:
+            context.load_verify_locations(cafile=str(path))
+            source = "bundled"
+        except (OSError, ssl.SSLError):
+            pass
     _SOURCE = source
     return context
 

@@ -355,7 +355,7 @@ Scope admission (`_scope_admit`) prevents scoped agents from acting on out-of-sc
 
 | Provider | Default endpoint | Default model | Auth |
 |---|---|---|---|
-| `bitllm` (default) | `http://127.0.0.1:7778/v1` | `junmo-k/GLM-5.3-Flash-FP4-Local-Piecrust-Abliterated-MLX` | `BITLLM_API_KEY` / `T3_PI_ENDPOINT_KEY` or `local` |
+| `bitllm` (default) | `http://127.0.0.1:7778/v1` | `wely/uncen-3b` | `BITLLM_API_KEY` / `T3_PI_ENDPOINT_KEY` or `local` |
 | `freepi` | `https://inference.freepi.ai/v1` | `deepseek-v4.1-flash-1214-uncensored` | `FREEPI_API_KEY` |
 | `openai` (external/compatible) | configured base URL | configured uncensored model | `OPENAI_API_KEY` |
 | `ollama` | `http://127.0.0.1:11434` | configured | `OLLAMA_API_KEY` (default `ollama`) |
@@ -368,6 +368,46 @@ Scope admission (`_scope_admit`) prevents scoped agents from acting on out-of-sc
   Weights and inference run on BitLLM peers, so generation latency is remote and variable, not a
   local sub-2 ms operation. Previously measured here: time-to-first-token 1.95 s – 16.92 s
   (median 15.31 s, 3 samples) for a one-word reply.
+
+### Token and spending controls (`zeus/ai_budget.py`, `zeus/ai_client.py`)
+
+ZEUS remains the primary engine: deterministic analysis, plugins, plans and context assembly run
+locally before any model is considered. Model calls sit behind a preflight budget gate and a usage
+ledger so external inference is used only when needed and never silently exceeds an operator limit.
+
+| Control | Config key | Default |
+|---|---|---|
+| Daily token cap (prompt + completion) | `ai.limits.daily_tokens` | `0` (unlimited) |
+| Monthly token cap | `ai.limits.monthly_tokens` | `0` (unlimited) |
+| Daily spend cap | `ai.limits.daily_cost_usd` | `0` (unlimited) |
+| Monthly spend cap | `ai.limits.monthly_cost_usd` | `0` (unlimited) |
+| Reserved completion allowance | `ai.limits.default_output_tokens` | `1024` |
+| Per-provider overrides | `ai.limits.providers.<provider>` | `{}` |
+| Rates ($ per 1M tokens) | `ai.pricing.<provider>` / `ai.pricing.<model>` | local providers `0` |
+| Answer/context reuse window | `ai.cache_ttl_s` | `300` s |
+| Prompt context budget | `ai.context_budget` | `12000` chars |
+
+- **Preflight:** before a request leaves ZEUS, the ledger adds estimated input tokens to the
+  remaining daily/monthly allowance and lowers `max_tokens` to fit when needed. If the prompt alone
+  cannot fit or a spending limit is reached, `AIBudgetError` is raised and no socket is opened.
+  Budget stops do not count as provider outages.
+- **Provider accounting:** OpenAI-compatible responses use `prompt_tokens` / `completion_tokens`
+  (and cached tokens); Ollama uses `prompt_eval_count` / `eval_count`; missing counters fall back
+  to a conservative estimate. Usage is recorded per provider and model for successful requests,
+  streamed requests and failed attempts.
+- **Ledger:** `ai_usage.json` in the ZEUS data directory (atomic write, 70-day daily retention,
+  in-memory when no data root exists). `AIClient.usage_summary()` and `budget_status()` expose it.
+- **Caching:** deterministic answers (`temperature <= 0.4`, including streamed assistant calls)
+  are reused for `ai.cache_ttl_s`; cache hits are served even after a spending cap is reached and
+  are recorded as saved tokens. Assembled assistant context is cached by a hash of its inputs, and
+  model-selection metadata is no longer sent in the prompt.
+- **Settings:** Assistant tab exposes daily/monthly token caps, spend caps, external per-million
+  rates; the limits are validated and clamped in `Config.validate`.
+- **Standalone engine:** set `ZEUS_DAILY_TOKENS`, `ZEUS_MONTHLY_TOKENS`, `ZEUS_DAILY_COST_USD`,
+  `ZEUS_MONTHLY_COST_USD` or an `ai_limits` object in `ai_config.json`; it shares the same ledger.
+- **OpenComputer:** receives token/spend limits, pricing, a vision-step cap and unchanged
+  screenshot suppression (identical verification frames are not re-sent; periodic re-observation
+  is forced), plus persistent size-capped history/ledger files.
 
 ### Standalone engine (`ZEUS_v9.3.py`)
 
@@ -600,7 +640,7 @@ reports. Evidence includes the audit trail, crypto verification reports and benc
 - **Frontend**: Qt Widgets + QPainter, built in `zeus/`; no web stack. 21 workspaces:
   `chat` (AI ASSISTANT, landing view), `ops` (Dashboard), `analyst`, `payloads`, `evolution`,
   `crypto`, `opsec`, `system`, `assess`, `defense`, `reports`, `tasks`, `intel`, `knowledge`,
-  `graph`, `explorer`, `approvals`, `control`, `validation`, `artex` (optional second service).
+  `graph`, `explorer`, `approvals`, `control`, `validation`, `mission`.
 - **API**: in-process boundary (`ApiClient` → `ApiServer`), exposed capability groups include
   `system.status`, `engine.scan`, `gating.*`, `agent.specialized`, `agent.invoke`, `vpn.*`,
   `secrets.catalogue/reveal`, `report.build`, `desktop.control`, `desktop.system`,
@@ -1004,45 +1044,6 @@ page is served from the same validated payload; a cold scan of every asset is no
 - Machine control is Windows-only, and no live Linux isolation, external-tool or real-model-server
   verification was performed in this session. Latest suite and benchmark results are in
   [`VERIFICATION.md`](VERIFICATION.md), Addendum E.
-
----
-
-### ARTEX — the optional second service
-
-ARTEX is a separate engagement service (Go server, Postgres, its own web UI on `:8787`). ZEUS
-**works fully without it**: nothing is dialled and no page changes until a base URL and token are
-configured. Once connected, the **ARTEX** workspace mirrors ARTEX engagements and findings
-(`source: artex`) and can hand it two kinds of work.
-
-| Step | Where |
-| --- | --- |
-| 1. Set the base URL (`https://artex-host:8787`) | ARTEX workspace → Connection |
-| 2. Paste the ARTEX API token — stored in the encrypted vault, never in `config.json` | ARTEX workspace → Connection |
-| 3. CONNECT, then TEST | the chip reads CONNECTED only after `/api/health` answers |
-
-| Capability | Methods | operator | observer | agent / analyst |
-| --- | --- | --- | --- | --- |
-| `artex.status` | status, ping, login | yes | yes | no |
-| `artex.read` | list, task, findings | yes | yes | no |
-| `artex.tasks` | create, control | **human approval per call** | no | no |
-
-Rules that hold on every call:
-
-- Create and control are gated like any other dangerous capability: the request lands in APPROVALS
-  and only a human decision lets it run. Nothing on the ARTEX page can approve itself, and ARTEX
-  approvals are never mirrored into ZEUS (or the reverse).
-- The target is checked against the project scope *before* any request is sent; an out-of-scope
-  target is refused locally, and the SHA-256 scope hash travels with every create and into the audit
-  chain (`artex.task.created`).
-- Writes are never retried, so one click can never start two engagements.
-- Only `http`/`https` URLs are accepted (no credentials, query or path in the URL), TLS verification
-  is on by default, and the token is never echoed by status, logs or the audit chain.
-- With no ARTEX configured, every `artex.*` call fails with a plain "not connected" message and the
-  rest of ZEUS is untouched.
-
-Not implemented: ARTEX calling *into* ZEUS (the reverse direction). The client was tested against a
-fake ARTEX on loopback, not a live deployment — see [`VERIFICATION.md`](VERIFICATION.md),
-Addendum G.5, for the exact unverified surface.
 
 ---
 

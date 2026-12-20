@@ -241,6 +241,153 @@ AI_PROVIDERS: dict[str, dict[str, Any]] = {
 DEFAULT_PROVIDER = "bitllm"
 AI_PROVIDER = DEFAULT_PROVIDER
 AI_CFG = ROOT / "ai_config.json"
+# Token/cost controls for the standalone engine. Environment variables:
+# ZEUS_DAILY_TOKENS, ZEUS_MONTHLY_TOKENS, ZEUS_DAILY_COST_USD,
+# ZEUS_MONTHLY_COST_USD, ZEUS_DEFAULT_OUTPUT_TOKENS. Zero means unlimited.
+# ai_config.json may also carry an "ai_limits" object with the same keys.
+AI_DEFAULT_OUTPUT_TOKENS = max(32, int(os.getenv("ZEUS_DEFAULT_OUTPUT_TOKENS", "1024") or 1024))
+
+
+class AIBudgetError(RuntimeError):
+    """Raised before a standalone request that would exceed configured limits."""
+
+
+def ai_limits() -> dict[str, Any]:
+    def number(name: str, default: float = 0) -> float:
+        try:
+            value = float(os.getenv(name, default) or 0)
+        except Exception:
+            return 0.0
+        return max(0.0, value) if value == value else 0.0
+
+    saved = load_ai_config().get("ai_limits") if isinstance(load_ai_config(), dict) else None
+    saved = saved if isinstance(saved, dict) else {}
+
+    def pick(key: str, env: str, cast) -> Any:
+        if saved.get(key) not in (None, ""):
+            try:
+                return cast(saved[key])
+            except Exception:
+                pass
+        return cast(number(env))
+
+    return {
+        "daily_tokens": pick("daily_tokens", "ZEUS_DAILY_TOKENS", int),
+        "monthly_tokens": pick("monthly_tokens", "ZEUS_MONTHLY_TOKENS", int),
+        "daily_cost_usd": pick("daily_cost_usd", "ZEUS_DAILY_COST_USD", float),
+        "monthly_cost_usd": pick("monthly_cost_usd", "ZEUS_MONTHLY_COST_USD", float),
+        "default_output_tokens": pick("default_output_tokens", "ZEUS_DEFAULT_OUTPUT_TOKENS", int)
+        or AI_DEFAULT_OUTPUT_TOKENS,
+        "providers": saved.get("providers") if isinstance(saved.get("providers"), dict) else {},
+    }
+
+
+def ai_pricing() -> dict[str, dict[str, float]]:
+    saved = load_ai_config()
+    pricing = saved.get("ai_pricing") if isinstance(saved, dict) else None
+    pricing = dict(pricing) if isinstance(pricing, dict) else {}
+    pricing.setdefault("bitllm", {"input_per_million": 0.0, "output_per_million": 0.0})
+    pricing.setdefault("ollama", {"input_per_million": 0.0, "output_per_million": 0.0})
+    return pricing
+
+
+def _ai_root() -> Path:
+    over = os.getenv("ZEUS_DATA_DIR", "").strip()
+    return Path(over).expanduser() if over else ROOT
+
+
+_AI_LEDGER = None
+_AI_LEDGER_LOCK = threading.Lock()
+
+
+def ai_ledger():
+    """Lazy standalone usage ledger (per-provider tokens and spend)."""
+    global _AI_LEDGER
+    with _AI_LEDGER_LOCK:
+        if _AI_LEDGER is None:
+            try:
+                from zeus.ai_budget import UsageLedger
+                _AI_LEDGER = UsageLedger(_ai_root())
+            except Exception:
+                _AI_LEDGER = _FallbackUsageLedger()
+        return _AI_LEDGER
+
+
+class _FallbackUsageLedger:
+    """In-process ledger used if the zeus package cannot be imported."""
+
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+        self._totals: dict[str, Any] = {}
+
+    def _bucket(self, provider: str) -> dict[str, Any]:
+        bucket = self._totals.setdefault(provider, {
+            "requests": 0, "input_tokens": 0, "output_tokens": 0,
+            "tokens": 0, "cached_tokens": 0, "cost_usd": 0.0, "failures": 0,
+            "cache_hits": 0, "cache_saved_tokens": 0})
+        return bucket
+
+    def record(self, provider: str, model: str = "", *, input_tokens: int = 0,
+               output_tokens: int = 0, cached_tokens: int = 0,
+               cost_usd: float | None = None, pricing=None, success: bool = True,
+               now=None) -> dict[str, Any]:
+        if cost_usd is None:
+            rate = ((pricing or {}).get(provider) or {})
+            cost_usd = ((input_tokens * float(rate.get("input_per_million", 0)))
+                        + (output_tokens * float(rate.get("output_per_million", 0)))) / 1_000_000
+        with self._lock:
+            bucket = self._bucket(provider)
+            bucket["requests"] += 1
+            bucket["input_tokens"] += int(input_tokens)
+            bucket["output_tokens"] += int(output_tokens)
+            bucket["tokens"] = bucket["input_tokens"] + bucket["output_tokens"]
+            bucket["cached_tokens"] += int(cached_tokens)
+            bucket["cost_usd"] = round(bucket["cost_usd"] + float(cost_usd), 8)
+            if not success:
+                bucket["failures"] += 1
+            return dict(bucket)
+
+    def record_cache_hit(self, provider: str, model: str = "", *,
+                         saved_input_tokens: int = 0,
+                         saved_output_tokens: int = 0, now=None) -> dict[str, Any]:
+        with self._lock:
+            bucket = self._bucket(provider)
+            bucket["cache_hits"] += 1
+            bucket["cache_saved_tokens"] += int(saved_input_tokens) + int(saved_output_tokens)
+            return dict(bucket)
+
+    def totals(self, *, period: str = "all", provider: str | None = None,
+               now=None) -> dict[str, Any]:
+        with self._lock:
+            if provider:
+                return dict(self._bucket(provider)) if provider in self._totals else {}
+            keys = ("input_tokens", "output_tokens", "tokens", "cost_usd")
+            return {key: sum(float(b.get(key, 0)) for b in self._totals.values())
+                    if key == "cost_usd" else sum(int(b.get(key, 0)) for b in self._totals.values())
+                    for key in keys}
+
+    def summary(self, *, now=None) -> dict[str, Any]:
+        with self._lock:
+            return {"providers": {k: dict(v) for k, v in self._totals.items()},
+                    "today": self.totals(period="all"), "month": self.totals(period="all")}
+
+    def plan(self, provider: str, model: str, input_tokens: int,
+             requested_output_tokens: int, *, pricing=None, limits=None, now=None):
+        from zeus.ai_budget import BudgetPlan
+        limits = limits or ai_limits()
+        totals = self.totals(period="all")
+        used = int(totals.get("tokens", 0))
+        cap = int(limits.get("daily_tokens") or limits.get("monthly_tokens") or 0)
+        if cap and used >= cap:
+            return BudgetPlan(False, f"token limit reached ({used}/{cap})",
+                              input_tokens, 0, blocked_by="daily_tokens")
+        remaining = (cap - used - int(input_tokens)) if cap else int(requested_output_tokens)
+        if cap and remaining <= 0:
+            return BudgetPlan(False, "token limit leaves no room for this prompt",
+                              input_tokens, 0, blocked_by="daily_tokens")
+        ceiling = int(requested_output_tokens) if not cap else min(int(requested_output_tokens), remaining)
+        return BudgetPlan(True, "", input_tokens, max(1, ceiling),
+                          input_tokens + max(1, ceiling))
 
 
 def is_uncensored_model(name: str) -> bool:
@@ -486,6 +633,27 @@ def is_root() -> bool:
         return os.geteuid() == 0
     except Exception:
         return False
+
+
+def privilege_prefix() -> tuple[list[str], str]:
+    """Return the argv prefix for privileged network operations.
+
+    Root runs directly; otherwise passwordless ``sudo -n`` is used when it
+    actually works. Raises RuntimeError with ``needs root`` otherwise.
+    """
+    if is_root():
+        return [], "root"
+    sudo = shutil.which("sudo")
+    if sudo:
+        try:
+            probe = subprocess.run([sudo, "-n", "true"], stdout=subprocess.DEVNULL,
+                                   stderr=subprocess.DEVNULL, timeout=5)
+            available = probe.returncode == 0
+        except Exception:
+            available = False
+        if available:
+            return [sudo, "-n"], "sudo -n"
+    raise RuntimeError("needs root")
 
 
 def operator() -> str:
@@ -805,8 +973,10 @@ class WireGuard:
     def available(self) -> tuple[bool, str]:
         if not have("wg") or not have("wg-quick"):
             return False, "wireguard-tools missing"
-        if not is_root():
-            return False, "needs root"
+        try:
+            privilege_prefix()
+        except RuntimeError as exc:
+            return False, str(exc)
         return True, "ok"
 
     def genkeys(self) -> dict:
@@ -840,19 +1010,29 @@ class WireGuard:
             return False, why
         if not self.conf.exists():
             return False, f"no config at {self.conf}"
-        r = subprocess.run(["wg-quick", "up", str(self.conf)], capture_output=True,
-                           text=True, timeout=60)
+        prefix, _ = privilege_prefix()
+        r = subprocess.run([*prefix, "wg-quick", "up", str(self.conf)],
+                           capture_output=True, text=True, timeout=60)
         return r.returncode == 0, (r.stdout or r.stderr).strip()
 
     def down(self) -> tuple[bool, str]:
-        r = subprocess.run(["wg-quick", "down", str(self.conf)], capture_output=True,
-                           text=True, timeout=60)
+        try:
+            prefix, _ = privilege_prefix()
+        except RuntimeError as exc:
+            return False, str(exc)
+        r = subprocess.run([*prefix, "wg-quick", "down", str(self.conf)],
+                           capture_output=True, text=True, timeout=60)
         return r.returncode == 0, (r.stdout or r.stderr).strip()
 
     def status(self) -> str:
         if not have("wg"):
             return "wg missing"
-        r = subprocess.run(["wg", "show"], capture_output=True, text=True, timeout=15)
+        try:
+            prefix, _ = privilege_prefix()
+        except RuntimeError:
+            prefix = []
+        r = subprocess.run([*prefix, "wg", "show"], capture_output=True,
+                           text=True, timeout=15)
         return (r.stdout or r.stderr).strip() or "no tunnels"
 
     def address(self) -> str:
@@ -1725,13 +1905,22 @@ class Opsec:
         iface = iface or self._default_iface()
         if not iface:
             return False, "no iface"
-        if not is_root():
-            return False, "needs root"
+        try:
+            prefix, _ = privilege_prefix()
+        except RuntimeError as exc:
+            return False, str(exc)
         mac = "02:%02x:%02x:%02x:%02x:%02x" % tuple(secrets.randbelow(256) for _ in range(5))
         for cmd in (["ip", "link", "set", iface, "down"],
                     ["ip", "link", "set", iface, "address", mac],
                     ["ip", "link", "set", iface, "up"]):
-            subprocess.run(cmd, capture_output=True, timeout=15)
+            try:
+                done = subprocess.run([*prefix, *cmd], capture_output=True,
+                                      text=True, timeout=15)
+            except Exception as exc:
+                return False, f"failed: {exc}"
+            if done.returncode != 0:
+                detail = (done.stderr or done.stdout or "").strip()
+                return False, f"failed: {detail or 'ip returned ' + str(done.returncode)}"
         self.bus.emit("security", f"mac rotated {iface} -> {mac}")
         return True, mac
 
@@ -3359,11 +3548,7 @@ class Recon:
         seen = {int(f["port"]) for f in findings}
         extra = [f for f in fast if int(f["port"]) not in seen]
         for f in extra:
-            self.store.exec(
-                "INSERT INTO findings(ts,target,port,service,product,version,scripts) "
-                "VALUES(?,?,?,?,?,?,?)",
-                (now_iso(), t.host, f["port"], f["service"], f["product"],
-                 f["version"], "\n".join(f["scripts"])))
+            self._record_port(t.host, f, list(f.get("scripts") or ()))
         if extra:
             findings = sorted(findings + extra, key=lambda x: int(x["port"]))
             out = (out + "\n" if out else "") + "\n".join(
@@ -3618,6 +3803,19 @@ class _HttpModelsList:
         self.data = [type("M", (), {"id": i})() for i in ids]
 
 
+def _http_usage(usage: Any, model: str | None, messages: list | None,
+                content: str) -> dict[str, int]:
+    """Normalise the lightweight HttpClient's usage (or estimate it)."""
+    usage = usage if isinstance(usage, dict) else {}
+    input_tokens = int(usage.get("prompt_tokens", usage.get("input_tokens", 0)) or 0)
+    output_tokens = int(usage.get("completion_tokens", usage.get("output_tokens", 0)) or 0)
+    if input_tokens <= 0:
+        input_tokens = max(1, sum(len(str(m.get("content", ""))) for m in (messages or [])) // 4)
+    if output_tokens <= 0:
+        output_tokens = max(1, len(content or "") // 4)
+    return {"input_tokens": input_tokens, "output_tokens": output_tokens}
+
+
 class HttpClient:
     """Minimal OpenAI-compatible client over urllib (no openai package needed)."""
 
@@ -3646,7 +3844,9 @@ class HttpClient:
             content = data["choices"][0]["message"].get("content") or ""
         except Exception:
             raise RuntimeError(f"bad AI response: {str(data)[:200]}")
-        return _HttpResp(content)
+        response = _HttpResp(content)
+        response.usage = _http_usage(data.get("usage"), model, messages, content)
+        return response
 
     def list(self) -> _HttpModelsList:
         data = self._call("/models", None)
@@ -3687,13 +3887,51 @@ class AI:
         kwargs: dict[str, Any] = {}
         if json_mode:
             kwargs["response_format"] = {"type": "json_object"}
-        r = self._client(timeout).chat.completions.create(
-            model=model,
-            messages=[{"role": "system", "content": system},
-                      {"role": "user", "content": prompt}], **kwargs)
-        content = r.choices[0].message.content
-        if content is None:
-            raise RuntimeError("empty AI response")
+        messages = [{"role": "system", "content": system},
+                    {"role": "user", "content": prompt}]
+        limits = ai_limits()
+        pricing = ai_pricing()
+        ledger = ai_ledger()
+        try:
+            from zeus.ai_budget import estimate_messages_tokens
+            estimated_input = estimate_messages_tokens(messages)
+        except Exception:
+            estimated_input = max(1, sum(len(str(m.get("content", ""))) for m in messages) // 4)
+        requested_output = int(limits.get("default_output_tokens") or AI_DEFAULT_OUTPUT_TOKENS)
+        plan = ledger.plan(AI_PROVIDER, model, estimated_input, requested_output,
+                           pricing=pricing, limits=limits)
+        if hasattr(plan, "allowed") and not plan.allowed:
+            raise AIBudgetError(f"AI budget stopped the request: {getattr(plan, 'reason', 'limit reached')}")
+        cap = min(requested_output, int(getattr(plan, "max_output_tokens", 0) or requested_output))
+        if cap > 0:
+            kwargs["max_tokens"] = cap
+        try:
+            r = self._client(timeout).chat.completions.create(
+                model=model, messages=messages, **kwargs)
+            content = r.choices[0].message.content
+            if content is None:
+                raise RuntimeError("empty AI response")
+        except AIBudgetError:
+            raise
+        except Exception:
+            ledger.record(AI_PROVIDER, model, input_tokens=estimated_input,
+                          output_tokens=0, pricing=pricing, success=False)
+            raise
+        usage = getattr(r, "usage", None)
+        input_tokens = None
+        output_tokens = None
+        if usage is not None:
+            if isinstance(usage, dict):
+                input_tokens = usage.get("prompt_tokens", usage.get("input_tokens"))
+                output_tokens = usage.get("completion_tokens", usage.get("output_tokens"))
+            else:
+                input_tokens = getattr(usage, "prompt_tokens", None)
+                output_tokens = getattr(usage, "completion_tokens", None)
+        ledger.record(
+            AI_PROVIDER, model,
+            input_tokens=int(input_tokens or estimated_input),
+            output_tokens=int(output_tokens if output_tokens is not None else max(1, len(content) // 4)),
+            pricing=pricing, success=True)
         return content
 
     def ask_json(self, prompt: str, model: str, repair: int = 2) -> dict:

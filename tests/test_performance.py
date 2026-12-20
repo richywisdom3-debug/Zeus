@@ -52,6 +52,34 @@ def test_single_flight_computes_once():
     assert results == ["value"] * 6
 
 
+def test_single_flight_propagates_failure_to_joiners():
+    cache = TTLCache(maxsize=8, ttl=5)
+    cache.inflight_wait = 5
+    started = threading.Event()
+
+    def failing():
+        started.set()
+        time.sleep(0.1)
+        raise RuntimeError("provider down")
+
+    first: list[BaseException] = []
+
+    def owner():
+        try:
+            cache.get_or_compute("k", failing)
+        except BaseException as exc:
+            first.append(exc)
+
+    thread = threading.Thread(target=owner)
+    thread.start()
+    assert started.wait(2)
+    with pytest.raises(RuntimeError, match="provider down"):
+        cache.get_or_compute("k", lambda: "should not run")
+    thread.join()
+    assert len(first) == 1
+    assert cache.stats()["inflight"] == 0
+
+
 def test_lru_eviction_is_bounded():
     cache = TTLCache(maxsize=2, ttl=5)
     for index in range(4):

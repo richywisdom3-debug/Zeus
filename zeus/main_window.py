@@ -148,6 +148,7 @@ class MainWindow(QMainWindow):
             "Ctrl+7": "assess", "Ctrl+8": "defense", "Ctrl+9": "reports",
             "F11": self.toggle_fullscreen, "Ctrl+,": self.open_settings,
             "Ctrl+Shift+A": lambda: self.show_workspace("approvals"),
+            "Ctrl+Shift+T": lambda: self.show_workspace("terminal"),
             "Ctrl+Shift+P": lambda: self.show_workspace("payloads"),
             "Ctrl+Shift+R": lambda: self.show_workspace("reports"),
             "Ctrl+Shift+O": self._open_projects,

@@ -122,3 +122,15 @@ def test_settings_dialog_saves_and_reapplies(shell, qapp):
     ctx.config.set("ui.font_size", 10)
     ctx.set_theme("matrix")
     qapp.processEvents()
+
+
+def test_terminal_workspace_opens_and_dispatches(shell, qapp):
+    _ctx, _controller, window = shell
+    window.show_workspace("terminal")
+    qapp.processEvents()
+    terminal = window._workspaces["terminal"]
+    assert window.stack.currentWidget() is terminal
+    terminal._dispatch("help")
+    terminal._dispatch("scope")
+    terminal._dispatch("clear")
+    qapp.processEvents()

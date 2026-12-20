@@ -20,11 +20,11 @@ from typing import Iterable, Sequence
 
 GOVERNING_SPEC = "ZEUS_v9.3.py"
 GOVERNING_SPEC_SHA256 = (
-    # Re-pinned for the D-27 findings-persistence fix inside Recon._parse: the
-    # legacy INSERT named columns the canonical findings table does not have, so
-    # every nmap-discovered port was silently dropped. No prompt, policy or
-    # SYSTEM text was touched (D-02 remains byte-identical).
-    "45819EA379551D85BBC377B562A9DCB86CDD3CF4E66E7C45F2B333BD16AFCAD6")
+    # Re-pinned for the privileged-network-ops fix: Opsec.rotate_mac and the
+    # WireGuard helper now run through a shared privilege_prefix() that uses
+    # root or verified passwordless sudo -n, and fail honestly on ip errors.
+    # No prompt, policy or SYSTEM text was touched (D-02 remains byte-identical).
+    "145509EE673EF9B423B7B8CFC59F619A46B60725D70CB451D0B373CB91436640")
 
 SEVERITY_ORDER = {"critical": 0, "high": 1, "medium": 2, "low": 3, "info": 4}
 BLOCKING_SEVERITIES = {"critical", "high"}

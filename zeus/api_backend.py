@@ -39,47 +39,8 @@ from .api_boundary import (
     is_agent,
 )
 
-__all__ = ["build_backend", "PERMISSIONS", "validate_artex_task",
+__all__ = ["build_backend", "PERMISSIONS",
            "validate_desktop_target", "TARGETED_CONTROL"]
-
-# Argument shapes of the two gated ARTEX methods. A call is accepted only when
-# its keys fit exactly one of them, so the gate never has to guess which action
-# a reviewer is approving.
-_ARTEX_TASK_ARGS = {
-    "create": {"target", "goal", "budget_seconds", "llm"},
-    "control": {"task_id", "action"},
-}
-_ARTEX_TASK_REQUIRED = {"create": ("target",), "control": ("task_id", "action")}
-
-
-def validate_artex_task(arguments: dict[str, Any]) -> None:
-    """Pre-flight check for ``artex.tasks``; raises ``InvalidArguments``."""
-    keys = set(arguments)
-    candidates = [name for name, allowed in _ARTEX_TASK_ARGS.items()
-                  if keys <= allowed and set(_ARTEX_TASK_REQUIRED[name]) <= keys]
-    if len(candidates) != 1:
-        raise InvalidArguments(
-            "expected exactly one of: create(target, goal?, budget_seconds?, llm?) "
-            "or control(task_id, action)")
-    method = candidates[0]
-    if method == "create":
-        target = arguments["target"]
-        if not isinstance(target, str) or not target.strip() or len(target) > 512:
-            raise InvalidArguments("target must be a non-empty string under 513 characters")
-        goal = arguments.get("goal", "")
-        if not isinstance(goal, str) or len(goal) > 2000:
-            raise InvalidArguments("goal must be a string of at most 2000 characters")
-        budget = arguments.get("budget_seconds", 600)
-        if isinstance(budget, bool) or not isinstance(budget, int):
-            raise InvalidArguments("budget_seconds must be an integer")
-        if not isinstance(arguments.get("llm", False), bool):
-            raise InvalidArguments("llm must be a boolean")
-        return
-    task_id = arguments["task_id"]
-    if not isinstance(task_id, str) or not task_id.strip() or len(task_id) > 128:
-        raise InvalidArguments("task_id must be a non-empty string under 129 characters")
-    if arguments["action"] not in ("pause", "resume", "stop"):
-        raise InvalidArguments("action must be pause, resume or stop")
 
 
 #: ``desktop.control`` methods that send input and therefore must name a window.
@@ -169,16 +130,14 @@ PERMISSIONS = (
                "the installed-program index",
                ("processes", "kill", "open_app", "status", "find_apps"),
                requires_human=True, dangerous=True, rate_limit=(60, 60.0)),
-    # Optional second service (ARTEX). Reads need a connected service; creating
-    # or controlling an engagement is gated because it starts work on a target
-    # in another engine that ZEUS does not supervise directly.
-    Permission("artex.status", "ARTEX connection and configuration state",
-               ("status", "ping", "login")),
-    Permission("artex.read", "Mirrored ARTEX tasks and findings", ("list", "task",
-                                                                   "findings")),
-    Permission("artex.tasks", "Create or control an ARTEX engagement",
-               ("create", "control"), requires_human=True, dangerous=True,
-               rate_limit=(12, 60.0)),
+    # Durable conversational mission. Preparing a mission plan and classifying
+    # assets is internal work that never touches a network; the only approval
+    # it can raise is a normal scope request when a host is not yet allowlisted.
+    Permission("mission.read", "Conversational mission state and progress",
+               ("status", "progress")),
+    Permission("mission.intents", "Start, continue or redirect the mission",
+               ("start", "continue", "propose", "reconcile", "pause"),
+               rate_limit=(30, 60.0)),
 )
 
 
@@ -255,17 +214,6 @@ def operator_identity(ctx: Any) -> str:
     return candidate.strip() or "operator"
 
 
-def _require_service(client: Any) -> None:
-    """Raise ``ApiError`` unless an ARTEX client is attached.
-
-    ARTEX is optional. With no client attached every call fails with a plain
-    message and ZEUS carries on; no client is ever created on the fly, so the
-    operator's configuration is the only source of a connection.
-    """
-    if client is None:
-        raise ApiError("ARTEX is not connected; ZEUS is running without it")
-
-
 def build_backend(ctx: Any, *,
                   approvals: Callable[[str], bool] | None = None,
                   actor: str | None = None) -> ApiClient:
@@ -287,8 +235,6 @@ def build_backend(ctx: Any, *,
     server.add_approvals(approvals)
     for permission in PERMISSIONS:
         server.register(permission)
-    for method in ("create", "control"):
-        server.set_validator("artex.tasks", method, validate_artex_task)
     for method in TARGETED_CONTROL:
         server.set_validator("desktop.control", method, validate_desktop_target)
 
@@ -629,6 +575,71 @@ def build_backend(ctx: Any, *,
     @server.expose("coverage.graph", "coverage")
     def coverage_graph(project_id: str = "") -> dict:
         return validation(locals()).coverage()
+    # ---- mission ------------------------------------------------------
+    def _mission():
+        engine = getattr(ctx, "mission", None)
+        if engine is None:
+            raise ApiError("mission engine is not installed")
+        return engine
+
+    @server.expose("mission.read", "status")
+    def mission_status() -> dict:
+        engine = _mission()
+        engine.reconcile()
+        return engine.snapshot()
+
+    @server.expose("mission.read", "progress")
+    def mission_progress() -> dict:
+        engine = _mission()
+        engine.reconcile()
+        return {"text": engine.progress_text(), "snapshot": engine.snapshot()}
+
+    @server.expose("mission.intents", "start")
+    def mission_start(goal: str = "", programme: str = "", platform: str = "") -> dict:
+        engine = _mission()
+        if not isinstance(goal, str) or not isinstance(programme, str) or not isinstance(platform, str):
+            raise InvalidArguments("goal, programme and platform must be strings")
+        engine.start(goal=goal[:2000], programme=programme[:120],
+                     platform=platform[:40])
+        return engine.snapshot()
+
+    @server.expose("mission.intents", "continue")
+    def mission_continue() -> dict:
+        engine = _mission()
+        snap = engine.snapshot()
+        if not snap.get("active"):
+            engine.start()
+            snap = engine.snapshot()
+        elif snap.get("status") == "paused":
+            # "continue" means resume: a paused mission stays the current
+            # mission, so it is reactivated rather than returned still paused.
+            engine.set_status("active")
+            snap = engine.snapshot()
+        # The mission arranges itself: recorded assets, findings and the
+        # allowlist join the mission without the operator naming anything.
+        engine.arrange()
+        engine.reconcile()
+        return {"text": engine.progress_text(), "snapshot": engine.snapshot()}
+
+    @server.expose("mission.intents", "propose")
+    def mission_propose(hosts: list[str]) -> dict:
+        if not isinstance(hosts, list) or not all(isinstance(h, str) for h in hosts):
+            raise InvalidArguments("hosts must be a list of strings")
+        if len(hosts) > 64:
+            raise InvalidArguments("too many hosts in one proposal")
+        return _mission().propose(hosts)
+
+    @server.expose("mission.intents", "reconcile")
+    def mission_reconcile() -> dict:
+        return _mission().reconcile()
+
+    @server.expose("mission.intents", "pause")
+    def mission_pause(status: str = "paused") -> dict:
+        if status not in ("active", "paused", "completed"):
+            raise InvalidArguments("status must be active, paused or completed")
+        result = _mission().set_status(status)
+        return result or {}
+
 
     # ---- allowlisted desktop apps (Tier A: never a shell) --------------
     def _launcher():
@@ -653,9 +664,9 @@ def build_backend(ctx: Any, *,
     @server.expose("desktop.command", "run")
     def desktop_command(command: str, cwd: str = "", timeout: float = 0.0) -> dict:
         from .desktop_control import DesktopControlError
-        from .desktop_control import DesktopControl
+        from .desktop_control import control_class as _control_class
         command = _require({"command": command}, "command", str)
-        control = DesktopControl(getattr(ctx, "db", None), getattr(ctx, "config", None),
+        control = _control_class()(getattr(ctx, "db", None), getattr(ctx, "config", None),
                                  getattr(ctx, "project_id", ""))
         try:
             return control.command(command, cwd=cwd if isinstance(cwd, str) else "",
@@ -665,8 +676,9 @@ def build_backend(ctx: Any, *,
 
     # ---- human-equivalent desktop control -----------------------------
     def _desktop():
-        from .desktop_control import DesktopControl, DesktopControlError
-        return DesktopControl(getattr(ctx, "db", None), getattr(ctx, "config", None),
+        from .desktop_control import DesktopControlError
+        from .desktop_control import control_class as _control_class
+        return _control_class()(getattr(ctx, "db", None), getattr(ctx, "config", None),
                               getattr(ctx, "project_id", "")), DesktopControlError
 
     def _window_target(title: str, pid: int = 0):
@@ -837,6 +849,15 @@ def build_backend(ctx: Any, *,
 
     @server.expose("desktop.control", "screenshot")
     def desktop_screenshot(path: str = "", region: str = "") -> dict:
+        if getattr(ctx, "config", None) is not None:
+            try:
+                enabled = ctx.config.get("security.desktop_screenshots", False) is True
+            except Exception:
+                enabled = False
+            if not enabled:
+                raise InvalidArguments(
+                    "screenshots are disabled (security.desktop_screenshots is false); "
+                    "enable it with: python3 -m zeus --enable-screenshots")
         control, error = _desktop()
         try:
             return control.screenshot(path or "", region=region or "")
@@ -882,128 +903,6 @@ def build_backend(ctx: Any, *,
         except Exception as exc:  # noqa: BLE001 - reported to the caller
             raise ApiError(f"the program index could not be read: "
                            f"{type(exc).__name__}: {exc}") from None
-
-    # ---- optional ARTEX service ---------------------------------------
-    def _artex_or_error():
-        """The attached client, or ``ApiError`` explaining why there is none.
-
-        ARTEX is a second service and entirely optional: with no client
-        attached, or no URL configured on one, the call fails with a plain
-        message and ZEUS carries on. Nothing here creates a client on the fly,
-        so the operator's configuration is the only source of a connection.
-        """
-        from . import artex as artex_module
-        _require_service(getattr(ctx, "artex", None))
-        client = getattr(ctx, "artex")
-        if not getattr(client, "configured", False):
-            raise ApiError("ARTEX is not configured (set a base URL and token)")
-        return client, artex_module
-
-    @server.expose("artex.status", "status")
-    def artex_status() -> dict[str, Any]:
-        client = getattr(ctx, "artex", None)
-        if client is None:
-            return {"configured": False, "base_url": "", "token_present": False,
-                    "last_error": "", "hint": "ARTEX is optional and not configured"}
-        return client.status()
-
-    @server.expose("artex.status", "ping")
-    def artex_ping() -> dict[str, Any]:
-        client, module = _artex_or_error()
-        try:
-            return client.ping()
-        except module.ArtexError as exc:
-            raise ApiError(str(exc)) from None
-
-    @server.expose("artex.status", "login")
-    def artex_login() -> dict[str, Any]:
-        client, module = _artex_or_error()
-        try:
-            return client.login()
-        except module.ArtexError as exc:
-            raise ApiError(str(exc)) from None
-
-    @server.expose("artex.read", "list")
-    def artex_list(limit: int = 50) -> list[dict]:
-        if isinstance(limit, bool) or not isinstance(limit, int):
-            raise InvalidArguments("limit must be an integer")
-        client, module = _artex_or_error()
-        try:
-            return client.tasks(limit=limit)
-        except module.ArtexError as exc:
-            raise ApiError(str(exc)) from None
-
-    @server.expose("artex.read", "task")
-    def artex_task(task_id: str) -> dict:
-        task_id = _require({"task_id": task_id}, "task_id", str)
-        client, module = _artex_or_error()
-        try:
-            return client.task(task_id)
-        except module.ArtexError as exc:
-            raise ApiError(str(exc)) from None
-
-    @server.expose("artex.read", "findings")
-    def artex_findings(task_id: str = "", limit: int = 200) -> list[dict]:
-        if not isinstance(task_id, str):
-            raise InvalidArguments("task_id must be a string")
-        if isinstance(limit, bool) or not isinstance(limit, int):
-            raise InvalidArguments("limit must be an integer")
-        client, module = _artex_or_error()
-        if task_id:
-            # Validate only once the service is known to be connected, so an
-            # unreachable ARTEX is reported as such rather than as a bad id.
-            from .artex import _task_id
-            task_id = _task_id(task_id)
-        if not task_id and not 1 <= limit <= 500:
-            raise InvalidArguments("limit must be between 1 and 500")
-        try:
-            return client.findings(task_id=task_id, limit=limit)
-        except module.ArtexError as exc:
-            raise ApiError(str(exc)) from None
-
-    @server.expose("artex.tasks", "create")
-    def artex_create(target: str, goal: str = "", budget_seconds: int = 600,
-                     llm: bool = False) -> dict:
-        from .artex import scope_payload, scope_hash
-        target = _require({"target": target}, "target", str)
-        if not isinstance(goal, str) or len(goal) > 2000:
-            raise InvalidArguments("goal must be a string of at most 2000 characters")
-        if isinstance(budget_seconds, bool) or not isinstance(budget_seconds, int):
-            raise InvalidArguments("budget_seconds must be an integer")
-        if not isinstance(llm, bool):
-            raise InvalidArguments("llm must be a boolean")
-        client, module = _artex_or_error()
-        scope = scope_payload(ctx.project())
-        digest = scope_hash(scope)
-        try:
-            # The scope hash is recorded by the boundary's own audit entry for
-            # this call, so the engagement ZEUS handed over is attributable.
-            result = client.create_task(target=target, goal=goal, scope=scope,
-                                        budget_seconds=budget_seconds, llm=llm,
-                                        idempotency_key=f"zeus:{ctx.project_id}:{digest}:{target}")
-        except module.ArtexError as exc:
-            raise ApiError(str(exc)) from None
-        result["project_id"] = str(getattr(ctx, "project_id", "") or "")
-        db = getattr(ctx, "db", None)
-        if db is not None and hasattr(db, "audit"):
-            try:
-                db.audit(operator_identity(ctx), "artex.task.created",
-                         {"task": result.get("id", ""), "target": target,
-                          "scope_hash": digest})
-            except Exception as exc:  # noqa: BLE001 - the API audit already ran
-                result["audit_warning"] = (
-                    f"the local record of this creation failed: {type(exc).__name__}")
-        return result
-
-    @server.expose("artex.tasks", "control")
-    def artex_control(task_id: str, action: str) -> dict:
-        task_id = _require({"task_id": task_id}, "task_id", str)
-        action = _require({"action": action}, "action", str)
-        client, module = _artex_or_error()
-        try:
-            return client.control(task_id, action)
-        except module.ArtexError as exc:
-            raise ApiError(str(exc)) from None
 
     return ApiClient(server, actor or operator_identity(ctx), role="operator")
 

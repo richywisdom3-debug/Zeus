@@ -11,5 +11,5 @@ Icon=zeus
 Terminal=false
 StartupNotify=false
 StartupWMClass=zeus
-Categories=Security;Network;Monitor;Utility;
+Categories=Utility;Security;
 Keywords=security;operations;intelligence;recon;threat;monitoring;audit;

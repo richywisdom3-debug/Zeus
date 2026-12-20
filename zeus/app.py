@@ -56,6 +56,9 @@ def _parse(argv: list[str]) -> tuple[argparse.Namespace, list[str]]:
     parser.add_argument("--engine", action="store_true",
                         help="forward every remaining argument to the engine CLI")
     parser.add_argument("--list-workspaces", action="store_true")
+    parser.add_argument("--workspace", default="",
+                        help="open this workspace on startup (e.g. terminal); "
+                             "see --list-workspaces")
     parser.add_argument("--serve", action="store_true", help="run the authenticated API without a window")
     parser.add_argument("--no-api", action="store_true",
                         help="do not start the network API with the window")
@@ -78,6 +81,15 @@ def _parse(argv: list[str]) -> tuple[argparse.Namespace, list[str]]:
                              "(every action still needs its own approval)")
     parser.add_argument("--disable-control", action="store_true",
                         help="disarm human-equivalent machine control for this machine and exit")
+    parser.add_argument("--enable-autonomous-control", action="store_true",
+                        help="let machine-control calls run without a per-call human approval "
+                             "for this machine and exit")
+    parser.add_argument("--disable-autonomous-control", action="store_true",
+                        help="require a human approval for every machine-control call again")
+    parser.add_argument("--enable-screenshots", action="store_true",
+                        help="allow desktop.control.screenshot to capture PNG files and exit")
+    parser.add_argument("--disable-screenshots", action="store_true",
+                        help="refuse desktop.control.screenshot calls and exit")
     args, rest = parser.parse_known_args(argv)
     return args, rest
 
@@ -218,6 +230,7 @@ def build_context(app: QApplication) -> tuple[AppContext, OperationController]:
     # campaign it authorised even when no worker thread was waiting for it.
     # The desktop approval channel is installed beside it, not instead of it.
     ctx.validation.attach(getattr(ctx, "approval_channel", None))
+    ctx._bootstrap_mission()
     if ctx.approval_channel is not None:
         ctx.approval_channel.set_on_change(ctx.approvals_changed.emit)
     # ...and the Findings Ledger must learn about verified results as they land.
@@ -277,6 +290,30 @@ def main(argv: list[str] | None = None) -> int:
               f"({CONFIG_KEY}={state}) for {data_dir()}; every action still "
               f"needs its own approval", flush=True)
         return 0
+    if args.enable_autonomous_control and args.disable_autonomous_control:
+        print("choose either --enable-autonomous-control or "
+              "--disable-autonomous-control", file=sys.stderr)
+        return 2
+    if args.enable_screenshots and args.disable_screenshots:
+        print("choose either --enable-screenshots or --disable-screenshots", file=sys.stderr)
+        return 2
+    if args.enable_screenshots or args.disable_screenshots:
+        config = Config(data_dir())
+        state = bool(args.enable_screenshots)
+        config.set("security.desktop_screenshots", state)
+        print(f"desktop screenshots {'ENABLED' if state else 'DISABLED'} "
+              f"(security.desktop_screenshots={state}) for {data_dir()}", flush=True)
+        return 0
+    if args.enable_autonomous_control or args.disable_autonomous_control:
+        from .approval_channel import AUTONOMY_CONFIG_KEY
+        config = Config(data_dir())
+        state = bool(args.enable_autonomous_control)
+        config.set(AUTONOMY_CONFIG_KEY, state)
+        print(f"autonomous machine control {'ENABLED' if state else 'DISABLED'} "
+              f"({AUTONOMY_CONFIG_KEY}={state}) for {data_dir()}; "
+              f"desktop.control/system/command run without a per-call approval and "
+              f"are audited as approval.autonomous", flush=True)
+        return 0
 
     QApplication.setAttribute(Qt.ApplicationAttribute.AA_ShareOpenGLContexts, True)
     if args.serve:
@@ -329,6 +366,8 @@ def main(argv: list[str] | None = None) -> int:
         return 1
 
     window.show()
+    if args.workspace:
+        window.show_workspace(args.workspace)
     if args.settings:
         QTimer.singleShot(0, window.open_settings)
 

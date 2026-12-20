@@ -43,6 +43,7 @@ NEVER_LAUNCH = {
     "windowsterminal.exe", "openconsole.exe", "wsl.exe", "wslg.exe", "ubuntu.exe",
     "ubuntu1604.exe", "kali.exe", "debian.exe", "sethc.exe", "utilman.exe",
     "explorer.exe.bak", "winexplain.exe",
+    "bash", "sh", "zsh", "dash", "fish", "ksh", "tcsh", "csh",
 }
 #: Prefixes that always mean a shell or script host, whatever the suffix.
 NEVER_PREFIXES = ("powershell", "pwsh", "windowsterminal", "openconsole",
@@ -384,7 +385,10 @@ def search(text: str) -> list[dict[str, Any]]:
 
 def _is_forbidden(path: str) -> bool:
     """True for a shell or script host, which must never be launched as an app."""
-    name = Path(path).name.lower()
+    # Backslash is a separator on Windows only; on POSIX a path typed with
+    # backslashes is still a single filename, so normalise before splitting.
+    text = str(path or "").replace("\\", "/")
+    name = Path(text).name.lower()
     if name in NEVER_LAUNCH:
         return True
     stem = name.rsplit(".", 1)[0] if "." in name else name
@@ -403,6 +407,10 @@ def resolve(name: str) -> str:
     key = ALIASES.get(key, key)
     entry = APPS.get(key)
     if entry is None:
+        import shutil as _shutil
+        found = _shutil.which(text)
+        if found and not _is_forbidden(found):
+            return found
         raise LauncherError(f"unknown application {name!r}; known: {', '.join(sorted(APPS))}")
     for candidate in entry["candidates"]:
         if os.path.isabs(candidate):
@@ -497,6 +505,14 @@ class Launcher:
             names = ", ".join(sorted({row["name"] for row in hits})[:6])
             raise LauncherError(
                 f"{text!r} matches {len(hits)} programs ({names}); say which one")
+        # On Linux/Kali (and any POSIX host) any executable on PATH that is
+        # not a forbidden shell is a launchable tool, so ZEUS can open every
+        # installed Kali tool by name without a curated entry per tool.
+        import shutil as _shutil
+        found = _shutil.which(text)
+        if found and not _is_forbidden(found):
+            return {"app": text, "label": Path(found).name, "source": "path",
+                    "argv": [found], "path": found}
         if _looks_like_program(text):
             raise LauncherError(f"{text!r} is not a program ZEUS will start")
         raise LauncherError(

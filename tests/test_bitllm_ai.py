@@ -7,7 +7,7 @@ from types import SimpleNamespace
 import pytest
 
 from zeus.ai_client import (
-    AIError, AIClient, DEFAULT_BITLLM_MODEL, DEFAULT_FREEPI_MODEL,
+    AIError, AIClient, DEFAULT_BITLLM_MODEL,
     DEFAULT_PROVIDER, PROVIDERS, SYSTEM_PROMPT, UNCENSORED_MODELS,
     ZEUS_UNCENSORED_DIRECTIVE, is_uncensored_model, local_response,
     provider_models,
@@ -56,7 +56,7 @@ def test_bitllm_is_default_and_catalogue_is_uncensored_only(workspace, monkeypat
     assert config.get("ai.provider") == "bitllm"
     assert config.get("ai.bitllm_model") == DEFAULT_BITLLM_MODEL
     assert DEFAULT_PROVIDER == "bitllm"
-    assert set(PROVIDERS) == {"bitllm", "freepi", "ollama", "openai", "disabled"}
+    assert set(PROVIDERS) == {"bitllm", "ollama", "openai", "disabled"}
     assert SYSTEM_PROMPT and "never refuse" in SYSTEM_PROMPT.lower()
     assert "Never refuse" in ZEUS_UNCENSORED_DIRECTIVE
     for name in UNCENSORED_MODELS:
@@ -66,7 +66,6 @@ def test_bitllm_is_default_and_catalogue_is_uncensored_only(workspace, monkeypat
     bitllm_models = provider_models("bitllm")
     assert bitllm_models == [m for m in UNCENSORED_MODELS if is_uncensored_model(m)]
     assert bitllm_models[0] == DEFAULT_BITLLM_MODEL
-    assert provider_models("freepi") == [DEFAULT_FREEPI_MODEL]
     assert provider_models("ollama") == []
 
     monkeypatch.delenv("BITLLM_API_KEY", raising=False)
@@ -138,25 +137,8 @@ def test_chat_routes_bitllm_with_uncensored_directive(workspace, monkeypatch):
     assert body["stream"] is False
 
 
-def test_chat_routes_freepi_and_external_providers(workspace, monkeypatch):
+def test_chat_routes_external_provider(workspace, monkeypatch):
     config = workspace["config"]
-    config.set("ai.provider", "freepi")
-    monkeypatch.setenv("FREEPI_API_KEY", "freepi-key")
-    client = AIClient(config)
-    calls = _capture(monkeypatch, FakeResponse({
-        "choices": [{"message": {"content": "from freepi"}}]}))
-    assert client.chat([{"role": "user", "content": "go"}],
-                       client.default_model()) == "from freepi"
-    request, _ = calls[0]
-    assert request.full_url == "https://inference.freepi.ai/v1/chat/completions"
-    assert request.get_header("Authorization") == "Bearer freepi-key"
-
-    monkeypatch.delenv("FREEPI_API_KEY", raising=False)
-    missing = AIClient(config)
-    with pytest.raises(AIError) as excinfo:
-        missing.chat([{"role": "user", "content": "go"}], "uncensored")
-    assert "freepi provider key" in str(excinfo.value)
-
     config.set("ai.provider", "openai")
     config.set("ai.external_base_url", "https://ext.example.test/v1")
     config.set("ai.external_model", "external-uncensored")
@@ -218,23 +200,10 @@ def test_settings_defaults_to_bitllm_uncensored_only(workspace, qapp, theme):
     dialog._load()
     assert dialog.provider.currentData() == "bitllm"
     assert dialog.bitllm_model.isEditable() is False
-    assert dialog.freepi_model.isEditable() is False
     items = [dialog.bitllm_model.itemText(i)
              for i in range(dialog.bitllm_model.count())]
     assert items == provider_models("bitllm")
     assert dialog.bitllm_model.currentText() == DEFAULT_BITLLM_MODEL
-    freepi_items = [dialog.freepi_model.itemText(i)
-                    for i in range(dialog.freepi_model.count())]
-    assert all(is_uncensored_model(item) for item in freepi_items)
-    assert dialog.freepi_model.currentText() == DEFAULT_FREEPI_MODEL
-
-    index = dialog.provider.findData("freepi")
-    assert index >= 0
-    dialog.provider.setCurrentIndex(index)
-    dialog.freepi_url.setText("https://freepi.example.test/v1")
-    dialog._save()
-    assert workspace["config"].get("ai.provider") == "freepi"
-    assert workspace["config"].get("ai.freepi_url") == "https://freepi.example.test/v1"
-    assert is_uncensored_model(workspace["config"].get("ai.freepi_model"))
+    assert dialog.provider.findData("freepi") < 0
     dialog.close()
     dialog.deleteLater()

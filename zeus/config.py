@@ -59,6 +59,14 @@ DEFAULT_CONFIG: dict[str, Any] = {
         # Human-equivalent machine control. Off unless the operator turns it on,
         # and even then every single action still needs its own approval.
         "desktop_control": False,
+        # Operator-configured autonomy for machine control only: when true, a
+        # desktop.control/system/command call from the loopback operator API
+        # runs without a human approval, is audited as approval.autonomous, and
+        # keeps every target, denylist and rate-limit rule.
+        "autonomous_control": False,
+        # Screenshot capture. Off unless the operator explicitly turns it on;
+        # when off, desktop.control.screenshot refuses before touching the screen.
+        "desktop_screenshots": False,
     },
     "project": {
         "name": "Default Engagement",
@@ -72,9 +80,7 @@ DEFAULT_CONFIG: dict[str, Any] = {
     "ai": {
         "provider": "bitllm",
         "bitllm_url": os.getenv("BITLLM_BASE_URL", "http://127.0.0.1:7778/v1"),
-        "bitllm_model": "junmo-k/GLM-5.3-Flash-FP4-Local-Piecrust-Abliterated-MLX",
-        "freepi_url": os.getenv("FREEPI_BASE_URL", "https://inference.freepi.ai/v1"),
-        "freepi_model": "deepseek-v4.1-flash-1214-uncensored",
+        "bitllm_model": "wely/uncen-3b",
         "ollama_url": "http://127.0.0.1:11434",
         "ollama_model": "",
         "external_base_url": "",
@@ -101,6 +107,29 @@ DEFAULT_CONFIG: dict[str, Any] = {
         # from its local deterministic floor instead of retrying every fallback
         # model and multiplying the outage wait.
         "fallback_on_outage": False,
+        # External-model cost controls. 0 means unlimited. Limits are checked
+        # before a request leaves ZEUS; an empty provider map inherits the
+        # global values. Token counts are ledger totals for the day/month.
+        "limits": {
+            "daily_tokens": 0,
+            "monthly_tokens": 0,
+            "daily_cost_usd": 0.0,
+            "monthly_cost_usd": 0.0,
+            "default_output_tokens": 1024,
+            "providers": {},
+        },
+        # Dollar rates per million tokens. Local providers default to zero;
+        # an operator sets rates for an external endpoint they pay for.
+        "pricing": {
+            "bitllm": {"input_per_million": 0.0, "output_per_million": 0.0},
+            "ollama": {"input_per_million": 0.0, "output_per_million": 0.0},
+            "openai": {"input_per_million": 0.0, "output_per_million": 0.0},
+            "default": {"input_per_million": 0.0, "output_per_million": 0.0},
+        },
+        # Seconds a deterministic model answer or assembled context is reused.
+        "cache_ttl_s": 300,
+        # Character budget for assembled operational context sent with a prompt.
+        "context_budget": 12000,
     },
     "terminal": {
         "shell": "",
@@ -117,15 +146,6 @@ DEFAULT_CONFIG: dict[str, Any] = {
     "knowledge": {
         "auto_backup": True,
         "exclude_dirs": [".obsidian", ".git", ".trash"],
-    },
-    "artex": {
-        # Optional second service: an ARTEX engagement engine. ZEUS runs
-        # exactly as before while this is off or no token is stored. The token
-        # lives in the encrypted secret store, never in this file.
-        "enabled": False,
-        "base_url": "",
-        "verify_tls": True,
-        "timeout_s": 15,
     },
 }
 
@@ -228,6 +248,19 @@ class Config:
         if not isinstance(sec.get("desktop_control", False), bool):
             issues.append("invalid desktop_control flag; reset to False")
             sec["desktop_control"] = False
+        if not isinstance(sec.get("autonomous_control", False), bool):
+            issues.append("invalid autonomous_control flag; reset to False")
+            sec["autonomous_control"] = False
+        if not isinstance(sec.get("desktop_screenshots", False), bool):
+            issues.append("invalid desktop_screenshots flag; reset to False")
+            sec["desktop_screenshots"] = False
+        if "autonomous_capabilities" in sec:
+            allowed = {"desktop.control", "desktop.system", "desktop.command"}
+            value = sec["autonomous_capabilities"]
+            if not isinstance(value, list) or any(str(v) not in allowed for v in value):
+                issues.append("invalid autonomous_capabilities; reset to machine control only")
+                sec["autonomous_capabilities"] = ["desktop.control", "desktop.system",
+                                                  "desktop.command"]
 
         ui = self.data.setdefault("ui", {})
         if not _HEX.match(str(ui.get("accent", ""))):
@@ -252,7 +285,7 @@ class Config:
         app["version"] = DEFAULT_CONFIG["app"]["version"]
 
         ai = self.data.setdefault("ai", {})
-        if ai.get("provider") not in {"bitllm", "freepi", "ollama", "openai", "disabled"}:
+        if ai.get("provider") not in {"bitllm", "ollama", "openai", "disabled"}:
             issues.append("invalid AI provider; reset to bitllm")
             ai["provider"] = "bitllm"
         if not str(ai.get("bitllm_model", "") or "").strip():
@@ -260,42 +293,121 @@ class Config:
             ai["bitllm_model"] = DEFAULT_BITLLM_MODEL
         if ai.get("personality") not in {"ZEUS", "JARVIS", "NEUTRAL"}:
             ai["personality"] = "ZEUS"
+        self._validate_ai_budget(ai, issues)
         timeout = self.data.setdefault("network", {}).get("request_timeout", 20)
         try:
             self.data["network"]["request_timeout"] = max(3, min(180, int(timeout)))
         except (TypeError, ValueError):
             self.data["network"]["request_timeout"] = 20
 
-        # ARTEX is optional. An invalid value must not stop ZEUS starting: a bad
-        # flag is coerced, a bad URL is blanked, and the integration then simply
-        # reports itself as unconfigured.
-        artex = self.data.setdefault("artex", {})
-        if not isinstance(artex, dict):
-            self.data["artex"] = artex = copy.deepcopy(DEFAULT_CONFIG["artex"])
-            issues.append("invalid artex section; reset to defaults")
-        if "enabled" in artex and not isinstance(artex["enabled"], bool):
-            issues.append("invalid artex.enabled flag; reset to False")
-            artex["enabled"] = False
-        if not isinstance(artex.get("verify_tls", True), bool):
-            issues.append("invalid artex.verify_tls flag; reset to True")
-            artex["verify_tls"] = True
-        from .artex import normalise_base_url
-        raw_url = artex.get("base_url", "")
-        if not isinstance(raw_url, str):
-            issues.append("invalid artex.base_url; reset to empty")
-            artex["base_url"] = ""
-        elif raw_url.strip():
-            cleaned = normalise_base_url(raw_url)
-            if not cleaned:
-                issues.append("invalid artex.base_url (http/https required); reset to empty")
-            artex["base_url"] = cleaned
-        try:
-            artex["timeout_s"] = max(3, min(120, int(artex.get("timeout_s", 15))))
-        except (TypeError, ValueError):
-            artex["timeout_s"] = 15
         if issues:
             self.save()
         return issues
+
+    @staticmethod
+    def _budget_number(value: Any, *, kind: str, maximum: float) -> float | int | None:
+        if value is None or value == "":
+            return 0
+        try:
+            number = float(value)
+        except (TypeError, ValueError):
+            return None
+        if number != number or number in (float("inf"), float("-inf")):
+            return None
+        number = max(0.0, min(float(maximum), number))
+        if kind == "int":
+            return int(number)
+        return round(number, 6)
+
+    def _validate_ai_budget(self, ai: dict, issues: list[str]) -> None:
+        """Clamp token/cost limits and pricing to finite, non-negative values."""
+        defaults = DEFAULT_CONFIG["ai"]
+        limits = ai.get("limits")
+        if not isinstance(limits, dict):
+            limits = copy.deepcopy(defaults["limits"])
+            ai["limits"] = limits
+            issues.append("invalid AI limits; reset to defaults")
+        cleaned_limits: dict[str, Any] = {}
+        for key in ("daily_tokens", "monthly_tokens"):
+            value = self._budget_number(limits.get(key, 0), kind="int", maximum=10**12)
+            if value is None:
+                issues.append(f"invalid ai.limits.{key}; reset to 0")
+                value = 0
+            cleaned_limits[key] = value
+        for key in ("daily_cost_usd", "monthly_cost_usd"):
+            value = self._budget_number(limits.get(key, 0), kind="float", maximum=10**9)
+            if value is None:
+                issues.append(f"invalid ai.limits.{key}; reset to 0")
+                value = 0.0
+            cleaned_limits[key] = value
+        output = self._budget_number(
+            limits.get("default_output_tokens", 1024), kind="int", maximum=10**7)
+        if output is None:
+            output = 1024
+        if not output:
+            output = 1024
+        cleaned_limits["default_output_tokens"] = int(output)
+        providers = limits.get("providers", {})
+        if not isinstance(providers, dict):
+            issues.append("invalid ai.limits.providers; reset to empty")
+            providers = {}
+        cleaned_providers: dict[str, Any] = {}
+        for name, entry in providers.items():
+            provider = str(name).strip().lower()
+            if provider not in {"bitllm", "ollama", "openai"} or not isinstance(entry, dict):
+                issues.append(f"invalid ai.limits.providers.{name}; reset")
+                continue
+            clean: dict[str, Any] = {}
+            for key, kind, maximum in (
+                ("daily_tokens", "int", 10**12), ("monthly_tokens", "int", 10**12),
+                ("daily_cost_usd", "float", 10**9), ("monthly_cost_usd", "float", 10**9),
+                ("default_output_tokens", "int", 10**7),
+            ):
+                if key not in entry:
+                    continue
+                value = self._budget_number(entry.get(key), kind=kind, maximum=maximum)
+                if value is None:
+                    issues.append(f"invalid ai.limits.providers.{name}.{key}; reset")
+                    value = 0 if kind == "int" else 0.0
+                clean[key] = value
+            cleaned_providers[provider] = clean
+        cleaned_limits["providers"] = cleaned_providers
+        ai["limits"] = cleaned_limits
+
+        pricing = ai.get("pricing")
+        if not isinstance(pricing, dict):
+            pricing = copy.deepcopy(defaults["pricing"])
+            issues.append("invalid AI pricing; reset to defaults")
+        cleaned_pricing: dict[str, Any] = {}
+        for key, entry in pricing.items():
+            name = str(key).strip()
+            if not isinstance(entry, dict):
+                issues.append(f"invalid ai.pricing.{name}; reset")
+                continue
+            rates = {}
+            for field in ("input_per_million", "output_per_million"):
+                value = self._budget_number(entry.get(field, 0), kind="float",
+                                            maximum=10**6)
+                if value is None:
+                    issues.append(f"invalid ai.pricing.{name}.{field}; reset")
+                    value = 0.0
+                rates[field] = float(value or 0.0)
+            cleaned_pricing[name] = rates
+        ai["pricing"] = cleaned_pricing
+
+        try:
+            ttl = float(ai.get("cache_ttl_s", 300))
+            if ttl <= 0:
+                ttl = float(defaults["cache_ttl_s"])
+        except (TypeError, ValueError):
+            ttl = float(defaults["cache_ttl_s"])
+        ai["cache_ttl_s"] = round(max(1.0, min(3600.0, ttl)), 3)
+
+        try:
+            budget = int(ai.get("context_budget", 12000))
+        except (TypeError, ValueError):
+            budget = 12000
+        ai["context_budget"] = max(1000, min(32000, budget))
 
     def save(self) -> None:
         with self._lock:

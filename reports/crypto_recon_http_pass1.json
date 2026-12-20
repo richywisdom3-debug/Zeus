@@ -1,0 +1,705 @@
+[
+ {
+  "host": "11956423.news.crypto.com",
+  "ts": "2026-12-19T04:29:33Z",
+  "status": 404,
+  "server": "nginx",
+  "location": ""
+ },
+ {
+  "host": "11956423.serviceinfo.crypto.com",
+  "ts": "2026-12-19T04:29:33Z",
+  "status": 404,
+  "server": "nginx",
+  "location": ""
+ },
+ {
+  "host": "ablink.news.crypto.com",
+  "ts": "2026-12-19T04:29:33Z",
+  "status": 404,
+  "server": "cloudflare",
+  "location": ""
+ },
+ {
+  "host": "ablink.serviceinfo.crypto.com",
+  "ts": "2026-12-19T04:29:33Z",
+  "status": 404,
+  "server": "cloudflare",
+  "location": ""
+ },
+ {
+  "host": "accounts.crypto.com",
+  "ts": "2026-12-19T04:29:33Z",
+  "status": 200,
+  "server": "cloudflare",
+  "via": "",
+  "cf": "a6c3aac1d97ca392-YYZ",
+  "location": "",
+  "csp": false,
+  "title": ""
+ },
+ {
+  "host": "ads.crypto.com",
+  "ts": "2026-12-19T04:29:33Z",
+  "status": 404,
+  "server": "cloudflare",
+  "location": ""
+ },
+ {
+  "host": "ai-agent-sdk-docs.crypto.com",
+  "ts": "2026-12-19T04:29:34Z",
+  "status": 200,
+  "server": "cloudflare",
+  "via": "",
+  "cf": "a6c3aac1dc0ffe63-YYZ",
+  "location": "",
+  "csp": true,
+  "title": ""
+ },
+ {
+  "host": "api-internal.titan.crypto.com",
+  "ts": "2026-12-19T04:29:34Z",
+  "status": 403,
+  "server": "cloudflare",
+  "location": ""
+ },
+ {
+  "host": "api-warmup.titan.crypto.com",
+  "ts": "2026-12-19T04:29:34Z",
+  "status": 403,
+  "server": "cloudflare",
+  "location": ""
+ },
+ {
+  "host": "api.experiences.crypto.com",
+  "ts": "2026-12-19T04:29:34Z",
+  "status": 403,
+  "server": "CloudFront",
+  "location": ""
+ },
+ {
+  "host": "api.titan.crypto.com",
+  "ts": "2026-12-19T04:29:34Z",
+  "status": 404,
+  "server": "cloudflare",
+  "location": ""
+ },
+ {
+  "host": "assets.experiences.crypto.com",
+  "ts": "2026-12-19T04:29:34Z",
+  "status": 403,
+  "server": "CloudFront",
+  "location": ""
+ },
+ {
+  "host": "assets.tickets.crypto.com",
+  "ts": "2026-12-19T04:29:34Z",
+  "status": 403,
+  "server": "CloudFront",
+  "location": ""
+ },
+ {
+  "host": "aurora-converter.crypto.com",
+  "ts": "2026-12-19T04:29:34Z",
+  "status": 404,
+  "server": "cloudflare",
+  "location": ""
+ },
+ {
+  "host": "aurora-glossary.crypto.com",
+  "ts": "2026-12-19T04:29:34Z",
+  "status": 404,
+  "server": "cloudflare",
+  "location": ""
+ },
+ {
+  "host": "aurora-page-data.crypto.com",
+  "ts": "2026-12-19T04:29:34Z",
+  "status": 404,
+  "server": "cloudflare",
+  "location": ""
+ },
+ {
+  "host": "aurora-product-news.crypto.com",
+  "ts": "2026-12-19T04:29:34Z",
+  "status": 404,
+  "server": "cloudflare",
+  "location": ""
+ },
+ {
+  "host": "aurora-r2.crypto.com",
+  "ts": "2026-12-19T04:29:34Z",
+  "status": 404,
+  "server": "cloudflare",
+  "location": ""
+ },
+ {
+  "host": "aurora-university.crypto.com",
+  "ts": "2026-12-19T04:29:34Z",
+  "status": 404,
+  "server": "cloudflare",
+  "location": ""
+ },
+ {
+  "host": "auth.custody.crypto.com",
+  "ts": "2026-12-19T04:29:34Z",
+  "status": 200,
+  "server": "cloudflare",
+  "via": "",
+  "cf": "a6c3aac7eedf7114-YYZ",
+  "location": "",
+  "csp": false,
+  "title": "Crypto.com | Custody Login"
+ },
+ {
+  "host": "auth.tax.crypto.com",
+  "ts": "2026-12-19T04:29:34Z",
+  "status": 404,
+  "server": "cloudflare",
+  "location": ""
+ },
+ {
+  "host": "auth.travel.crypto.com",
+  "ts": "2026-12-19T04:29:34Z",
+  "status": 403,
+  "server": "CloudFront",
+  "location": ""
+ },
+ {
+  "host": "bimi.crypto.com",
+  "ts": "2026-12-19T04:29:34Z",
+  "status": 404,
+  "server": "cloudflare",
+  "location": ""
+ },
+ {
+  "host": "bitcoin-halving.crypto.com",
+  "ts": "2026-12-19T04:29:35Z",
+  "status": 404,
+  "server": "cloudflare",
+  "location": ""
+ },
+ {
+  "host": "bitcoin-revamp.crypto.com",
+  "ts": "2026-12-19T04:29:35Z",
+  "status": 200,
+  "server": "cloudflare",
+  "via": "",
+  "cf": "a6c3aac7add1d13c-YYZ",
+  "location": "",
+  "csp": false,
+  "title": ""
+ },
+ {
+  "host": "black-cat.crypto.com",
+  "ts": "2026-12-19T04:29:35Z",
+  "status": 400,
+  "server": "Apache",
+  "location": ""
+ },
+ {
+  "host": "blog.crypto.com",
+  "ts": "2026-12-19T04:29:35Z",
+  "status": 200,
+  "server": "cloudflare",
+  "via": "",
+  "cf": "a6c3aacec83dab57-YYZ",
+  "location": "",
+  "csp": false,
+  "title": "Product News | Crypto.com"
+ },
+ {
+  "host": "cql.crypto.com",
+  "ts": "2026-12-19T04:29:35Z",
+  "status": 200,
+  "server": "cloudflare",
+  "via": "1.1 kong/3.9.3",
+  "cf": "a6c3aaca28ffab4e-YYZ",
+  "location": "",
+  "csp": false,
+  "title": "CQL"
+ },
+ {
+  "host": "crypto.com",
+  "ts": "2026-12-19T04:29:35Z",
+  "status": 200,
+  "server": "cloudflare",
+  "via": "",
+  "cf": "a6c3aaca1c1aab2e-YYZ",
+  "location": "",
+  "csp": false,
+  "title": ""
+ },
+ {
+  "host": "custody.crypto.com",
+  "ts": "2026-12-19T04:29:35Z",
+  "status": 200,
+  "server": "cloudflare",
+  "via": "",
+  "cf": "a6c3aac989141804-YYZ",
+  "location": "",
+  "csp": false,
+  "title": "Crypto.com | Custody Login"
+ },
+ {
+  "host": "docs.custody.crypto.com",
+  "ts": "2026-12-19T04:29:35Z",
+  "status": 200,
+  "server": "nginx",
+  "via": "",
+  "cf": "",
+  "location": "",
+  "csp": true,
+  "title": "Crypto.com Custody - Sign In"
+ },
+ {
+  "host": "document-hub.crypto.com",
+  "ts": "2026-12-19T04:29:35Z",
+  "status": 200,
+  "server": "cloudflare",
+  "via": "",
+  "cf": "a6c3aad3bbd7ac87-YYZ",
+  "location": "",
+  "csp": false,
+  "title": "Privacy Notices | Crypto.com"
+ },
+ {
+  "host": "email.aws.ap-southeast-1.stag.links.crypto.com",
+  "ts": "2026-12-19T04:29:35Z",
+  "status": 400,
+  "server": "cloudflare",
+  "location": ""
+ },
+ {
+  "host": "exchange-docs.crypto.com",
+  "ts": "2026-12-19T04:29:36Z",
+  "status": 200,
+  "server": "cloudflare",
+  "via": "1.1 80aba6a8c1b387595b30ba988fbb8fdc.cloudfront.net (CloudFront)",
+  "cf": "a6c3aad4bffc11fc-YYZ",
+  "location": "",
+  "csp": false,
+  "title": "Crypto.com Exchange API v1 Documentation"
+ },
+ {
+  "host": "exchange-rum-relay.crypto.com",
+  "ts": "2026-12-19T04:29:36Z",
+  "status": 404,
+  "server": "cloudflare",
+  "location": ""
+ },
+ {
+  "host": "experiences.crypto.com",
+  "ts": "2026-12-19T04:29:36Z",
+  "status": 403,
+  "server": "CloudFront",
+  "location": ""
+ },
+ {
+  "host": "growth.titan.crypto.com",
+  "ts": "2026-12-19T04:29:36Z",
+  "status": 403,
+  "server": "cloudflare",
+  "location": ""
+ },
+ {
+  "host": "grpc.cql.crypto.com",
+  "ts": "2026-12-19T04:29:37Z",
+  "status": 200,
+  "server": "cloudflare",
+  "via": "1.1 kong/3.9.3",
+  "cf": "a6c3aad56b8a55e0-YYZ",
+  "location": "",
+  "csp": false,
+  "title": "CQL"
+ },
+ {
+  "host": "img.mail.travel.crypto.com",
+  "ts": "2026-12-19T04:29:37Z",
+  "status": 403,
+  "server": "cloudflare",
+  "location": ""
+ },
+ {
+  "host": "internal-api-warmup.titan.crypto.com",
+  "ts": "2026-12-19T04:29:37Z",
+  "status": 403,
+  "server": "cloudflare",
+  "location": ""
+ },
+ {
+  "host": "internal-static.titan.crypto.com",
+  "ts": "2026-12-19T04:29:37Z",
+  "status": 403,
+  "server": "cloudflare",
+  "location": ""
+ },
+ {
+  "host": "internal-webview.titan.crypto.com",
+  "ts": "2026-12-19T04:29:37Z",
+  "status": 403,
+  "server": "cloudflare",
+  "location": ""
+ },
+ {
+  "host": "internal.titan.crypto.com",
+  "ts": "2026-12-19T04:29:37Z",
+  "status": 403,
+  "server": "cloudflare",
+  "location": ""
+ },
+ {
+  "host": "js.crypto.com",
+  "ts": "2026-12-19T04:29:37Z",
+  "status": 200,
+  "server": "cloudflare",
+  "via": "",
+  "cf": "a6c3aad40deccca0-YYZ",
+  "location": "",
+  "csp": false,
+  "title": "Crypto.com Pay"
+ },
+ {
+  "host": "kr-accounts.crypto.com",
+  "ts": "2026-12-19T04:29:37Z",
+  "status": 200,
+  "server": "cloudflare",
+  "via": "",
+  "cf": "a6c3aad8280ac65d-YYZ",
+  "location": "",
+  "csp": false,
+  "title": ""
+ },
+ {
+  "host": "merchant.crypto.com",
+  "ts": "2026-12-19T04:29:37Z",
+  "status": 200,
+  "server": "cloudflare",
+  "via": "",
+  "cf": "a6c3aad47f9a92b6-YYZ",
+  "location": "",
+  "csp": false,
+  "title": "Crypto.com Pay Merchant Dashboard"
+ },
+ {
+  "host": "nebula-beta.crypto.com",
+  "ts": "2026-12-19T04:29:37Z",
+  "status": 403,
+  "server": "cloudflare",
+  "location": ""
+ },
+ {
+  "host": "nebula.crypto.com",
+  "ts": "2026-12-19T04:29:37Z",
+  "status": 403,
+  "server": "cloudflare",
+  "location": ""
+ },
+ {
+  "host": "nft.crypto.com",
+  "ts": "2026-12-19T04:29:37Z",
+  "status": 200,
+  "server": "cloudflare",
+  "via": "1.1 941baa2a9a5265e359d360ec8826594c.cloudfront.net (CloudFront)",
+  "cf": "a6c3aad69c57c114-YYZ",
+  "location": "",
+  "csp": false,
+  "title": "Crypto.com NFT: Buy NFTs from a leading Marketplace featuring top projects"
+ },
+ {
+  "host": "pay-api.crypto.com",
+  "ts": "2026-12-19T04:29:37Z",
+  "status": 200,
+  "server": "cloudflare",
+  "via": "",
+  "cf": "a6c3aad84d0eac2d-YYZ",
+  "location": "",
+  "csp": false,
+  "title": "Crypto.com Pay Merchant Dashboard"
+ },
+ {
+  "host": "pay-docs.crypto.com",
+  "ts": "2026-12-19T04:29:37Z",
+  "status": 200,
+  "server": "cloudflare",
+  "via": "",
+  "cf": "a6c3aad6992a375a-YYZ",
+  "location": "",
+  "csp": false,
+  "title": "Crypto.com Pay for Business | Documentation & API Reference"
+ },
+ {
+  "host": "pay-node.crypto.com",
+  "ts": "2026-12-19T04:29:37Z",
+  "status": 404,
+  "server": "cloudflare",
+  "location": ""
+ },
+ {
+  "host": "pay.crypto.com",
+  "ts": "2026-12-19T04:29:37Z",
+  "status": 200,
+  "server": "cloudflare",
+  "via": "",
+  "cf": "a6c3aada8ebdf46c-YYZ",
+  "location": "",
+  "csp": false,
+  "title": "Crypto.com Pay Merchant Dashboard"
+ },
+ {
+  "host": "preview-converter.crypto.com",
+  "ts": "2026-12-19T04:29:37Z",
+  "status": 403,
+  "server": "cloudflare",
+  "location": ""
+ },
+ {
+  "host": "preview-glossary.crypto.com",
+  "ts": "2026-12-19T04:29:38Z",
+  "status": 403,
+  "server": "cloudflare",
+  "location": ""
+ },
+ {
+  "host": "preview-page-data.crypto.com",
+  "ts": "2026-12-19T04:29:38Z",
+  "status": 403,
+  "server": "cloudflare",
+  "location": ""
+ },
+ {
+  "host": "preview-product-news.crypto.com",
+  "ts": "2026-12-19T04:29:38Z",
+  "status": 403,
+  "server": "cloudflare",
+  "location": ""
+ },
+ {
+  "host": "preview-university.crypto.com",
+  "ts": "2026-12-19T04:29:38Z",
+  "status": 403,
+  "server": "cloudflare",
+  "location": ""
+ },
+ {
+  "host": "preview.crypto.com",
+  "ts": "2026-12-19T04:29:38Z",
+  "status": 403,
+  "server": "cloudflare",
+  "location": ""
+ },
+ {
+  "host": "privacy.crypto.com",
+  "ts": "2026-12-19T04:29:38Z",
+  "status": 502,
+  "server": "cloudflare",
+  "location": ""
+ },
+ {
+  "host": "promo.crypto.com",
+  "ts": "2026-12-19T04:29:38Z",
+  "status": 403,
+  "server": "cloudflare",
+  "location": ""
+ },
+ {
+  "host": "r.mail.travel.crypto.com",
+  "ts": "2026-12-19T04:29:38Z",
+  "status": 404,
+  "server": "envoy",
+  "location": ""
+ },
+ {
+  "host": "scila.akpro.crypto.com",
+  "ts": "2026-12-19T04:29:38Z",
+  "status": 403,
+  "server": "cloudflare",
+  "location": ""
+ },
+ {
+  "host": "send.crypto.com",
+  "ts": "2026-12-19T04:29:38Z",
+  "status": 200,
+  "server": "nginx",
+  "via": "",
+  "cf": "",
+  "location": "",
+  "csp": true,
+  "title": "mcointernal - Sign In"
+ },
+ {
+  "host": "serviceinfo.crypto.com",
+  "ts": "2026-12-19T04:29:38Z",
+  "status": 502,
+  "server": "cloudflare",
+  "location": ""
+ },
+ {
+  "host": "shop-demo.crypto.com",
+  "ts": "2026-12-19T04:29:38Z",
+  "status": 403,
+  "server": "cloudflare",
+  "location": ""
+ },
+ {
+  "host": "shop.crypto.com",
+  "ts": "2026-12-19T04:29:38Z",
+  "status": 200,
+  "server": "cloudflare",
+  "via": "",
+  "cf": "a6c3aadb4dd7aae0-YYZ",
+  "location": "",
+  "csp": true,
+  "title": ""
+ },
+ {
+  "host": "slapi.travel.crypto.com",
+  "ts": "2026-12-19T04:29:38Z",
+  "status": 403,
+  "server": "",
+  "location": ""
+ },
+ {
+  "host": "static-send.crypto.com",
+  "ts": "2026-12-19T04:29:38Z",
+  "status": 404,
+  "server": "cloudflare",
+  "location": ""
+ },
+ {
+  "host": "static.titan.crypto.com",
+  "ts": "2026-12-19T04:29:38Z",
+  "status": 404,
+  "server": "cloudflare",
+  "location": ""
+ },
+ {
+  "host": "status.crypto.com",
+  "ts": "2026-12-19T04:29:38Z",
+  "status": 200,
+  "server": "AtlassianEdge",
+  "via": "1.1 50d743941b822ae5fa30db69233863a6.cloudfront.net (CloudFront)",
+  "cf": "",
+  "location": "",
+  "csp": false,
+  "title": "Crypto.com Status"
+ },
+ {
+  "host": "tax.crypto.com",
+  "ts": "2026-12-19T04:29:38Z",
+  "status": 200,
+  "server": "cloudflare",
+  "via": "1.1 14c014b656ee73df9fdddcb13e92dec8.cloudfront.net (CloudFront)",
+  "cf": "a6c3aadd6a6a1117-YYZ",
+  "location": "",
+  "csp": false,
+  "title": "Crypto.com Tax | The Best Free Crypto Tax & Bitcoin Tax Calculator"
+ },
+ {
+  "host": "tickets.crypto.com",
+  "ts": "2026-12-19T04:29:38Z",
+  "status": 403,
+  "server": "CloudFront",
+  "location": ""
+ },
+ {
+  "host": "titan.crypto.com",
+  "ts": "2026-12-19T04:29:38Z",
+  "status": 403,
+  "server": "cloudflare",
+  "location": ""
+ },
+ {
+  "host": "travel.crypto.com",
+  "ts": "2026-12-19T04:29:38Z",
+  "status": 200,
+  "server": "",
+  "via": "",
+  "cf": "",
+  "location": "",
+  "csp": true,
+  "title": "Crypto.com"
+ },
+ {
+  "host": "vault-api.crypto.com",
+  "ts": "2026-12-19T04:29:38Z",
+  "status": 403,
+  "server": "cloudflare",
+  "location": ""
+ },
+ {
+  "host": "vault-legacy.crypto.com",
+  "ts": "2026-12-19T04:29:38Z",
+  "status": 403,
+  "server": "cloudflare",
+  "location": ""
+ },
+ {
+  "host": "vault.crypto.com",
+  "ts": "2026-12-19T04:29:39Z",
+  "status": 403,
+  "server": "cloudflare",
+  "location": ""
+ },
+ {
+  "host": "webview.titan.crypto.com",
+  "ts": "2026-12-19T04:29:39Z",
+  "status": 200,
+  "server": "cloudflare",
+  "via": "",
+  "cf": "a6c3aadfcecaab2a-YYZ",
+  "location": "",
+  "csp": false,
+  "title": "X-Web | Mobile Dashboard"
+ },
+ {
+  "host": "welcome.travel.crypto.com",
+  "ts": "2026-12-19T04:29:39Z",
+  "status": 403,
+  "server": "CloudFront",
+  "location": ""
+ },
+ {
+  "host": "wl-group0-fix-gateway.crypto.com",
+  "ts": "2026-12-19T04:29:39Z",
+  "status": 403,
+  "server": "cloudflare",
+  "location": ""
+ },
+ {
+  "host": "www.travel.crypto.com",
+  "ts": "2026-12-19T04:29:39Z",
+  "status": 200,
+  "server": "",
+  "via": "",
+  "cf": "",
+  "location": "",
+  "csp": true,
+  "title": "Crypto.com"
+ },
+ {
+  "host": "x-growth.crypto.com",
+  "ts": "2026-12-19T04:29:39Z",
+  "status": 403,
+  "server": "cloudflare",
+  "location": ""
+ },
+ {
+  "host": "x-latency.crypto.com",
+  "ts": "2026-12-19T04:29:39Z",
+  "status": 200,
+  "server": "cloudflare",
+  "via": "",
+  "cf": "a6c3aae06cb06d93-YYZ",
+  "location": "",
+  "csp": false,
+  "title": ""
+ },
+ {
+  "host": "xf.crypto.com",
+  "ts": "2026-12-19T04:29:39Z",
+  "status": 403,
+  "server": "cloudflare",
+  "location": ""
+ }
+]

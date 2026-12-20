@@ -98,7 +98,10 @@ class EngineService:
         self._audit_db = Database(self.db_path)
         self.bus = self.engine.Bus()
         self.bus.sub(self._capture)
-        self.opsec = self.engine.Opsec("direct", "", self.bus, self.vault)
+        self.opsec = self.engine.Opsec(
+            os.getenv("ZEUS_OPSEC_MODE", "direct"),
+            os.getenv("ZEUS_OPSEC_REGION", ""),
+            self.bus, self.vault)
         self.genome = self.engine.Genome().clamp()
         self.executor = self.engine.Executor(
             self.store, self.engine.RateLimiter(80, True), threading.Event(),

@@ -256,6 +256,25 @@ class VpnManager:
         return result
 
     # ---- status --------------------------------------------------------
+    @staticmethod
+    def _privilege_label() -> str:
+        if not POSIX:
+            return os.name
+        if os.geteuid() == 0:
+            return "root"
+        sudo = shutil.which("sudo")
+        if sudo:
+            try:
+                probe = subprocess.run([sudo, "-n", "true"],
+                                       stdout=subprocess.DEVNULL,
+                                       stderr=subprocess.DEVNULL, timeout=5)
+                available = probe.returncode == 0
+            except Exception:
+                available = False
+            if available:
+                return "sudo -n"
+        return "unprivileged"
+
     def status(self) -> dict[str, Any]:
         with self._lock:
             state = self._read_state()
@@ -281,13 +300,18 @@ class VpnManager:
                 "interfaces": interfaces,
                 "tunnels": tunnel_ifaces,
                 "tools": tools,
-                "privilege": ("root" if POSIX and os.geteuid() == 0 else
-                              "unprivileged" if POSIX else os.name),
+                "privilege": self._privilege_label(),
                 "log_tail": _tail(Path(state["log"])) if
                 state.get("log") and Path(state["log"]).exists() else [],
             }
             if state.get("kind") == "wireguard" and running:
-                wg = self._run([tools["wg"] or "wg", "show",
+                prefix: list[str] = []
+                if POSIX and os.geteuid() != 0:
+                    try:
+                        prefix, _ = self._privilege_prefix()
+                    except VpnError:
+                        prefix = []
+                wg = self._run([*prefix, tools["wg"] or "wg", "show",
                                 state.get("interface", "")], timeout=5)
                 result["wireguard"] = {
                     "ok": wg["ok"],

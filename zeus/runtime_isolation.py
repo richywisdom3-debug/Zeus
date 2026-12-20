@@ -575,7 +575,9 @@ class RuntimeIsolator:
             setr(resource.RLIMIT_CPU, limits.cpu_seconds)
             setr(resource.RLIMIT_AS, limits.memory_mb * 1024 * 1024)
             setr(resource.RLIMIT_FSIZE, limits.file_mb * 1024 * 1024)
-            setr(resource.RLIMIT_NPROC, limits.processes)
+            # RLIMIT_NPROC is a per-user (not per-process) ceiling; lowering it
+            # below the user's current process count makes every fork fail, which
+            # breaks bubblewrap's namespace creation. Leave it to the OS.
             setr(resource.RLIMIT_CORE, 0)
             # The session/setsid is created by Popen(start_new_session=True); the
             # child must not call setsid again or the group kill loses the tree.

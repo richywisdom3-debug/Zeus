@@ -14,8 +14,8 @@ from PySide6.QtWidgets import (
 
 from ..theme import Theme
 from ..ai_client import (
-    DEFAULT_BITLLM_MODEL, DEFAULT_BITLLM_URL, DEFAULT_FREEPI_MODEL,
-    DEFAULT_FREEPI_URL, is_uncensored_model, provider_models,
+    DEFAULT_BITLLM_MODEL, DEFAULT_BITLLM_URL, is_uncensored_model,
+    provider_models,
 )
 from .dialogs import _Framed
 
@@ -145,7 +145,6 @@ class SettingsDialog(_Framed):
         form.setSpacing(10)
         self.provider = QComboBox()
         self.provider.addItem("BitLLM Uncensored (default)", "bitllm")
-        self.provider.addItem("FreePi", "freepi")
         self.provider.addItem("Ollama", "ollama")
         self.provider.addItem("External OpenAI-compatible", "openai")
         self.provider.addItem("Disabled", "disabled")
@@ -154,11 +153,6 @@ class SettingsDialog(_Framed):
         self.bitllm_model = QComboBox()
         self.bitllm_model.setEditable(False)
         self.bitllm_model.addItems(provider_models("bitllm"))
-        self.freepi_url = QLineEdit()
-        self.freepi_url.setPlaceholderText(DEFAULT_FREEPI_URL)
-        self.freepi_model = QComboBox()
-        self.freepi_model.setEditable(False)
-        self.freepi_model.addItems(provider_models("freepi"))
         self.ollama_url = QLineEdit()
         self.ollama_model = QLineEdit()
         self.external_url = QLineEdit()
@@ -167,11 +161,33 @@ class SettingsDialog(_Framed):
         self.personality = QComboBox()
         self.personality.addItems(["ZEUS", "JARVIS", "NEUTRAL"])
         self.stream = QCheckBox("Stream tokens into the assistant panel")
+        # Cost controls: 0 means unlimited. They are enforced before any
+        # provider request leaves ZEUS and tracked per provider in ai_usage.json.
+        self.daily_tokens = QSpinBox()
+        self.daily_tokens.setRange(0, 1_000_000_000)
+        self.daily_tokens.setSingleStep(1000)
+        self.monthly_tokens = QSpinBox()
+        self.monthly_tokens.setRange(0, 2_000_000_000)
+        self.monthly_tokens.setSingleStep(10_000)
+        self.daily_cost = QDoubleSpinBox()
+        self.daily_cost.setRange(0.0, 100_000.0)
+        self.daily_cost.setDecimals(4)
+        self.daily_cost.setPrefix("$")
+        self.monthly_cost = QDoubleSpinBox()
+        self.monthly_cost.setRange(0.0, 1_000_000.0)
+        self.monthly_cost.setDecimals(4)
+        self.monthly_cost.setPrefix("$")
+        self.external_input_price = QDoubleSpinBox()
+        self.external_input_price.setRange(0.0, 10_000.0)
+        self.external_input_price.setDecimals(4)
+        self.external_input_price.setPrefix("$")
+        self.external_output_price = QDoubleSpinBox()
+        self.external_output_price.setRange(0.0, 10_000.0)
+        self.external_output_price.setDecimals(4)
+        self.external_output_price.setPrefix("$")
         form.addRow("Provider", self.provider)
         form.addRow("BitLLM URL", self.bitllm_url)
         form.addRow("BitLLM model (uncensored only)", self.bitllm_model)
-        form.addRow("FreePi URL", self.freepi_url)
-        form.addRow("FreePi model (uncensored only)", self.freepi_model)
         form.addRow("Ollama URL", self.ollama_url)
         form.addRow("Ollama model", self.ollama_model)
         form.addRow("External base URL", self.external_url)
@@ -179,12 +195,20 @@ class SettingsDialog(_Framed):
         form.addRow("Default role override", self.role_general)
         form.addRow("Personality", self.personality)
         form.addRow("", self.stream)
+        form.addRow("Daily token limit (0 = unlimited)", self.daily_tokens)
+        form.addRow("Monthly token limit (0 = unlimited)", self.monthly_tokens)
+        form.addRow("Daily spend limit", self.daily_cost)
+        form.addRow("Monthly spend limit", self.monthly_cost)
+        form.addRow("External $ / 1M input tokens", self.external_input_price)
+        form.addRow("External $ / 1M output tokens", self.external_output_price)
         self.api_state = _hint("", self.theme_obj)
         form.addRow("External key", self.api_state)
         form.addRow(_hint("BitLLM is the local uncensored default and needs no key. "
-                          "FreePi reads FREEPI_API_KEY; external calls are gated at T2. "
-                          "The external API key lives in the encrypted secret store, "
-                          "never in this file.",
+                          "External calls are gated at T2. The external API key "
+                          "lives in the encrypted secret store, never in this file. "
+                          "Requests are refused before leaving ZEUS once a configured "
+                          "token or spending limit is reached; usage is tracked per "
+                          "provider in the data directory's ai_usage.json.",
                           self.theme_obj))
         return page
 
@@ -242,13 +266,6 @@ class SettingsDialog(_Framed):
         if bitllm_model and self.bitllm_model.findText(bitllm_model) < 0:
             self.bitllm_model.addItem(bitllm_model)
         self.bitllm_model.setCurrentText(bitllm_model)
-        self.freepi_url.setText(get("ai.freepi_url", "") or "")
-        freepi_model = get("ai.freepi_model", "") or self.freepi_model.itemText(0)
-        if not is_uncensored_model(freepi_model):
-            freepi_model = DEFAULT_FREEPI_MODEL
-        if freepi_model and self.freepi_model.findText(freepi_model) < 0:
-            self.freepi_model.addItem(freepi_model)
-        self.freepi_model.setCurrentText(freepi_model)
         self.ollama_url.setText(get("ai.ollama_url", ""))
         self.ollama_model.setText(get("ai.ollama_model", ""))
         self.external_url.setText(get("ai.external_base_url", ""))
@@ -256,6 +273,14 @@ class SettingsDialog(_Framed):
         self.role_general.setText(get("ai.roles.general", ""))
         self.personality.setCurrentText(get("ai.personality", "ZEUS"))
         self.stream.setChecked(bool(get("ai.stream", True)))
+        self.daily_tokens.setValue(int(get("ai.limits.daily_tokens", 0) or 0))
+        self.monthly_tokens.setValue(int(get("ai.limits.monthly_tokens", 0) or 0))
+        self.daily_cost.setValue(float(get("ai.limits.daily_cost_usd", 0.0) or 0.0))
+        self.monthly_cost.setValue(float(get("ai.limits.monthly_cost_usd", 0.0) or 0.0))
+        self.external_input_price.setValue(
+            float(get("ai.pricing.openai.input_per_million", 0.0) or 0.0))
+        self.external_output_price.setValue(
+            float(get("ai.pricing.openai.output_per_million", 0.0) or 0.0))
         try:
             available = self.ctx.secrets.available()
             self.api_state.setText("stored in the encrypted vault" if available
@@ -289,8 +314,6 @@ class SettingsDialog(_Framed):
             "ai.provider": self.provider.currentData() or self.provider.currentText(),
             "ai.bitllm_url": self.bitllm_url.text().strip(),
             "ai.bitllm_model": self.bitllm_model.currentText().strip(),
-            "ai.freepi_url": self.freepi_url.text().strip(),
-            "ai.freepi_model": self.freepi_model.currentText().strip(),
             "ai.ollama_url": self.ollama_url.text().strip(),
             "ai.ollama_model": self.ollama_model.text().strip(),
             "ai.external_base_url": self.external_url.text().strip(),
@@ -298,6 +321,12 @@ class SettingsDialog(_Framed):
             "ai.roles.general": self.role_general.text().strip(),
             "ai.personality": self.personality.currentText(),
             "ai.stream": self.stream.isChecked(),
+            "ai.limits.daily_tokens": int(self.daily_tokens.value()),
+            "ai.limits.monthly_tokens": int(self.monthly_tokens.value()),
+            "ai.limits.daily_cost_usd": float(self.daily_cost.value()),
+            "ai.limits.monthly_cost_usd": float(self.monthly_cost.value()),
+            "ai.pricing.openai.input_per_million": float(self.external_input_price.value()),
+            "ai.pricing.openai.output_per_million": float(self.external_output_price.value()),
             "paths.wordlist": self.wordlist.text().strip(),
             "paths.obsidian_vault": self.vault.text().strip(),
             "paths.wordlists_dir": self.wordlists_dir.text().strip(),

@@ -94,10 +94,9 @@ DEFAULT_ROLES = {
         "desktop.control", "desktop.system",
         # Names and masks only; no capability exposes a secret value.
         "secrets.catalogue",
-        # Optional ARTEX service. The operator may read the connection state and
-        # mirrored tasks; creating or controlling an ARTEX engagement is
-        # requires_human, so the boundary parks it at the gate first.
-        "artex.status", "artex.read", "artex.tasks",
+        # Durable conversational mission: reading state is free, preparing or
+        # redirecting it is internal work and never grants network access.
+        "mission.read", "mission.intents",
     }),
     # Anything that calls on behalf of an AI model or automation.
     "agent": Role("agent", {
@@ -111,7 +110,8 @@ DEFAULT_ROLES = {
     # Read-only observer: dashboards, exports, external viewers.
     "observer": Role("observer", {"system.status", "agent.status",
                                   "traffic.evidence", "campaign.read",
-                                  "coverage.graph", "artex.status", "artex.read"}),
+                                  "coverage.graph",
+                                  "mission.read"}),
 }
 
 

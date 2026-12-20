@@ -126,7 +126,11 @@ class _User32:
 
     def __init__(self) -> None:
         if not IS_WINDOWS:
-            raise ControlUnavailable("desktop control is implemented for Windows only")
+            # On Linux the real control lives in desktop_x11; this Win32 shim
+            # stays here so tests that monkeypatch it keep working. It is never
+            # used for actual input on Linux.
+            self.user32 = None
+            return
         self.user32 = ctypes.WinDLL("user32", use_last_error=True)
         self.kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
         u = self.user32
@@ -441,7 +445,7 @@ class DesktopControl:
             "actions": ["mouse_move", "mouse_click", "mouse_drag", "mouse_scroll",
                         "text", "key", "hotkey", "window_list", "window_focus",
                         "window_minimize", "window_maximize", "window_close",
-                        "window_move", "screenshot", "app_open", "command",
+                        "window_move", "app_open", "command",
                         "process_list", "process_kill"],
             "denylist": list(DENY),
             "accuracy": {
@@ -814,6 +818,10 @@ class DesktopControl:
         """Every visible top-level window with its title and owning process."""
         self._require()
         u = user32().user32
+        if u is None:
+            # No Win32 in this session (Linux uses desktop_x11.X11Control);
+            # a test may still monkeypatch user32 with a fake.
+            return []
         found: list[dict] = []
         enum_proc = ctypes.WINFUNCTYPE(wintypes.BOOL, wintypes.HWND, wintypes.LPARAM)
 
@@ -1041,3 +1049,24 @@ class DesktopControl:
 
 __all__ = ["DesktopControl", "DesktopControlError", "ControlUnavailable",
            "CONFIG_KEY", "DENY", "VK", "Target", "MODIFIER_VK", "CONTROL_VK"]
+
+
+_ORIGINAL_DESKTOP_CONTROL = DesktopControl
+
+
+def control_class():
+    """The DesktopControl implementation suited to this platform.
+
+    A test or an embedder that replaces ``DesktopControl`` in this module gets
+    that class (so monkeypatching keeps working); otherwise Linux uses the X11
+    implementation and Windows the Win32 one.
+    """
+    if DesktopControl is not _ORIGINAL_DESKTOP_CONTROL:
+        return DesktopControl
+    if __import__("sys").platform.startswith("win"):
+        return DesktopControl
+    try:
+        from .desktop_x11 import X11Control
+    except Exception:
+        return DesktopControl
+    return X11Control

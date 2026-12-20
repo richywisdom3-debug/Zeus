@@ -51,6 +51,11 @@ RUN_WORDS = ("run", "execute", "launch", "start", "attack", "go", "fire", "do it
 
 STOP_WORDS = ("stop", "halt", "abort", "cancel", "kill")
 
+# Mission-driving messages: "start hackerone", "continue", "find vulnerabilities"
+# etc. Classification lives in zeus.mission so the assistant and the API agree.
+from .. import mission as _mission_module  # noqa: E402
+from ..mission import DEFAULT_MISSION_GOAL  # noqa: E402
+
 # Words that mean the operator is talking to a specialised agent.
 _AGENT_WORDS = frozenset({
     "agent", "agents", "recon", "reconnaissance", "scout", "vuln", "cve",
@@ -92,6 +97,16 @@ def _host_of(target: str) -> str:
             host = host.split(":", 1)[0]
     return host.strip().strip(".").lower()
 
+
+from ..mission import extract_hosts as _mission_hosts  # noqa: E402
+
+
+def hosts_named(text: str) -> bool:
+    """True when the operator actually named a host in this message."""
+    try:
+        return bool(_mission_hosts(text or ""))
+    except Exception:
+        return False
 
 _LOCAL_WORDS = frozenset({"open", "start", "launch", "run"})
 _TYPE_WORDS = frozenset({"type", "type:", "write", "paste", "enter", "send", "put"})
@@ -169,6 +184,177 @@ def _typing_plan(text: str) -> dict | None:
     if not plan["window"]:
         return None
     return plan
+
+
+#: Separators between steps of a desktop combo. " and " only splits when the
+#: next word is an action verb, so "type rock and roll" stays one text step.
+_COMBO_SPLIT = re.compile(
+    r"\s*(?:;|\n|\r\n)\s*|\s+then\s+|,\s*(?=(?:open|launch|start|"
+    r"type|write|paste|press|hit|click|hotkey|wait|sleep|screenshot|focus|"
+    r"go\s+to|navigate|visit|list\s+windows|switch\s+to|close|minimize|"
+    r"maximize|minimise|maximise)\b)|"
+    r"\s+and\s+(?=(?:open|launch|start|type|write|paste|press|hit|click|"
+    r"hotkey|wait|sleep|screenshot|focus|go\s+to|navigate|visit|list\s+windows|"
+    r"switch\s+to|close|minimize|maximize|minimise|maximise)\b)",
+    re.IGNORECASE)
+_DESKTOP_VERBS = ("open", "launch", "start", "type", "write", "paste", "press",
+                  "hit", "click", "hotkey", "wait", "sleep", "screenshot",
+                  "focus", "go to", "navigate", "visit", "list windows",
+                  "switch to", "close", "minimize", "maximize")
+
+
+def _combo_navigate_steps(url: str) -> list[dict] | None:
+    url = (url or "").strip().strip('"\'')
+    if not url or " " in url:
+        return None
+    # Focus the browser address bar, type the URL, then Enter.
+    return [{"action": "hotkey", "keys": ["ctrl", "l"], "title": ""},
+            {"action": "text", "text": url, "title": ""},
+            {"action": "key", "name": "enter", "title": ""}]
+
+
+def _parse_combo_action(segment: str) -> list[dict] | None:
+    """Parse one step of a desktop combo into API-boundary actions.
+
+    Returns ``None`` when the segment is not a recognised desktop instruction,
+    so the caller falls back to the normal assistant flow untouched.
+    """
+    raw = (segment or "").strip()
+    if not raw:
+        return None
+    low = raw.lower()
+    # go to / navigate / visit URL: type it, then Enter.
+    match = re.match(r"^(?:go\s+to|navigate\s+(?:to\s+)?|visit)\s+(.+)$", raw,
+                     flags=re.IGNORECASE)
+    if match:
+        return _combo_navigate_steps(match.group(1))
+    # open / launch / start: an app from the allowlist, or a URL to navigate.
+    match = re.match(r"^(?:open|launch|start)\s+(.+)$", raw, flags=re.IGNORECASE)
+    if match:
+        rest = match.group(1).strip().strip('"\'')
+        if rest.startswith(("http://", "https://")) or (
+                " " not in rest and "." in rest and rest.count(".") >= 1
+                and rest.split(".")[-1].isalpha()):
+            steps = _combo_navigate_steps(rest)
+            if steps:
+                return steps
+        app = _local_app("open " + rest)
+        if app:
+            return [{"action": "open", "app": app}]
+        # "open editor and type X" is already covered by _typing_plan, but a
+        # combo segment after another step can still say "open <app>".
+        return None
+    # type / write / paste / enter: text, optionally into a named window.
+    match = re.match(r"^(?:type|write|paste|enter)\s*:?\s*(.+)$", raw,
+                     flags=re.IGNORECASE | re.DOTALL)
+    if match:
+        body = match.group(1).strip()
+        title = ""
+        target = re.search(r"\s+(?:into|in|to)\s+(?:the\s+)?(.+)$", body,
+                           flags=re.IGNORECASE)
+        if target:
+            text = body[: target.start()].strip()
+            title = target.group(1).strip().strip('"\'')
+            if title.lower().startswith("the "):
+                title = title[4:]
+            if title.lower().endswith(" window"):
+                title = title[: -len(" window")]
+        else:
+            text = body
+        if not text:
+            return None
+        return [{"action": "text", "text": text, "title": title.strip()}]
+    # press / hit KEY
+    match = re.match(r"^(?:press|hit)\s+(?:the\s+)?([A-Za-z0-9]+)\s+key$", raw,
+                     flags=re.IGNORECASE)
+    if not match:
+        match = re.match(r"^(?:press|hit)\s+(?:the\s+)?([A-Za-z0-9]+)$", raw,
+                         flags=re.IGNORECASE)
+    if match:
+        return [{"action": "key", "name": match.group(1).lower(), "title": ""}]
+    # hotkey ctrl+l / ctrl + l
+    match = re.match(r"^hotkey\s+(.+)$", raw, flags=re.IGNORECASE)
+    if match:
+        keys = [part.strip().lower() for part in match.group(1).split("+")
+                if part.strip()]
+        if len(keys) >= 2:
+            return [{"action": "hotkey", "keys": keys, "title": ""}]
+        return None
+    # click [at] X Y
+    match = re.match(r"^click\s+(?:at\s+)?(-?\d+)\s+(-?\d+)$", raw,
+                     flags=re.IGNORECASE)
+    if match:
+        return [{"action": "mouse_click", "x": int(match.group(1)),
+                 "y": int(match.group(2)), "title": ""}]
+    # wait N / sleep N
+    match = re.match(r"^(?:wait|sleep)\s+(\d+(?:\.\d+)?)\s*(?:s|sec|seconds?)?$",
+                     raw, flags=re.IGNORECASE)
+    if match:
+        return [{"action": "wait", "seconds": min(30.0, float(match.group(1)))}]
+    # screenshot
+    if re.match(r"^screenshot(?:\s+to\s+(.+))?$", raw, flags=re.IGNORECASE):
+        match = re.match(r"^screenshot(?:\s+to\s+(.+))?$", raw,
+                         flags=re.IGNORECASE)
+        return [{"action": "screenshot", "path": (match.group(1) or "").strip()}]
+    # focus WINDOW / switch to WINDOW
+    match = re.match(r"^(?:focus|switch\s+to)\s+(?:the\s+)?(.+)$", raw,
+                     flags=re.IGNORECASE)
+    if match:
+        title = match.group(1).strip().strip('"\'')
+        if title.lower().endswith(" window"):
+            title = title[: -len(" window")]
+        return [{"action": "window_focus", "title": title}]
+    # close / minimize / maximize WINDOW
+    match = re.match(r"^(close|minimize|maximize|minimise|maximise)\s+(?:the\s+)?(.+)$",
+                     raw, flags=re.IGNORECASE)
+    if match:
+        verb = {"minimise": "minimize", "maximise": "maximize"}.get(
+            match.group(1).lower(), match.group(1).lower())
+        title = match.group(2).strip().strip('"\'')
+        if title.lower().endswith(" window"):
+            title = title[: -len(" window")]
+        return [{"action": f"window_{verb}", "title": title}]
+    # list windows
+    if re.match(r"^(?:list|show)\s+windows$", raw, flags=re.IGNORECASE):
+        return [{"action": "windows"}]
+    return None
+
+
+def _desktop_sequence(text: str) -> list[dict] | None:
+    """Parse a multi-step desktop instruction, or ``None``.
+
+    A combo is two or more recognised actions joined by "then", "and", ";" or
+    a newline: "open browser and go to example.com then screenshot". Each
+    action runs through its own API capability, so every action that touches
+    the machine still appears as its own human approval.
+    """
+    raw = (text or "").strip()
+    if not raw:
+        return None
+    first = raw.split(None, 1)[0].lower() if raw.split() else ""
+    if first not in {"open", "launch", "start", "type", "write", "paste",
+                     "press", "hit", "click", "hotkey", "wait", "sleep",
+                     "screenshot", "focus", "go", "navigate", "visit", "list",
+                     "show", "switch", "close", "minimize", "maximize",
+                     "minimise", "maximise"}:
+        return None
+    parts = [part.strip() for part in _COMBO_SPLIT.split(raw) if part.strip()]
+    if len(parts) < 2:
+        return None
+    steps: list[dict] = []
+    for part in parts:
+        parsed = _parse_combo_action(part)
+        if not parsed:
+            return None
+        for step in parsed:
+            # "go to X ... then press enter": the navigation already sends
+            # Enter, so a directly repeated Enter is collapsed into one.
+            if (step.get("action") == "key" and step.get("name") == "enter"
+                    and steps and steps[-1].get("action") == "key"
+                    and steps[-1].get("name") == "enter"):
+                continue
+            steps.append(step)
+    return steps
 
 
 class AssistantWorkspace(QWidget):
@@ -304,6 +490,12 @@ class AssistantWorkspace(QWidget):
         if describe:
             self.view.append_line("", "dim", timestamp=False)
             self.view.append_line(describe, "dim", timestamp=False)
+        # Resume the durable mission across conversations: the operator should
+        # see where research stopped without having to ask for it again.
+        progress = self._mission_progress()
+        if progress:
+            self.view.append_line("", "dim", timestamp=False)
+            self.view.append_line(progress, "text", timestamp=False)
 
     def _describe_context(self) -> str:
         try:
@@ -408,6 +600,8 @@ class AssistantWorkspace(QWidget):
 
     def _assistant_context(self) -> str:
         from ..ai_client import build_context
+        from ..cache import key_for
+
         plan = ""
         execution_tail = ""
         dashboard = self.window()._workspaces.get("ops") if self.window() else None
@@ -417,15 +611,173 @@ class AssistantWorkspace(QWidget):
                 execution_tail = dashboard.exec_view.toPlainText()[-4000:]
             except Exception:
                 plan, execution_tail = "", ""
-        return build_context(
-            project=self.ctx.project(), target=self._active_target(),
-            findings=self.ctx.findings(limit=20), plan=plan,
+        extra = ("Scope classification and approvals are enforced by ZEUS, not by you. "
+                 "You can act: when the operator names a host, ZEUS proposes a campaign; "
+                 "approving it records the host in the project allowlist and runs the "
+                 "scoped plan, so an empty 'Allowlist' or 'Active target' line does not "
+                 "mean the operator is stuck.")
+        mission_text = ""
+        mission = self._mission_engine()
+        if mission is not None:
+            try:
+                mission_text = mission.progress_text()
+            except Exception:
+                mission_text = ""
+        project = self.ctx.project()
+        target = self._active_target()
+        findings = self.ctx.findings(limit=20)
+        try:
+            budget = int(self.ctx.config.get("ai.context_budget", 12000) or 12000)
+        except Exception:
+            budget = 12000
+        context_key = key_for(
+            "assistant-context-v2", project, target, list(findings), plan,
+            execution_tail, extra, mission_text, int(budget))
+        assemble = lambda: build_context(
+            project=project, target=target, findings=findings, plan=plan,
             execution_tail=execution_tail, model=self._selected_model(),
-            extra=("Scope classification and approvals are enforced by ZEUS, not by you. "
-                   "You can act: when the operator names a host, ZEUS proposes a campaign; "
-                   "approving it records the host in the project allowlist and runs the "
-                   "scoped plan, so an empty 'Allowlist' or 'Active target' line does not "
-                   "mean the operator is stuck."))
+            extra=extra, budget=int(budget), mission_text=mission_text)
+        ai = getattr(self.ctx, "ai", None)
+        cached_context = getattr(ai, "cached_context", None)
+        if callable(cached_context):
+            try:
+                return cached_context(context_key, assemble)
+            except Exception:
+                pass
+        return assemble()
+
+    # ------------------------------------------------------------------ mission
+    def _mission_engine(self):
+        """The durable mission engine, or ``None`` when this host has none."""
+        engine = getattr(self.ctx, "mission", None)
+        return engine
+
+    def _mission_progress(self) -> str:
+        engine = self._mission_engine()
+        if engine is None:
+            return ""
+        try:
+            engine.reconcile()
+            return engine.progress_text()
+        except Exception:
+            return ""
+
+    def _handle_mission_message(self, text: str) -> bool:
+        """Drive the mission from a conversational message.
+
+        Returns ``True`` when the message was handled here. The handler never
+        makes a network request and never grants scope: hosts named by the
+        operator are classified against the project allowlist, allowlisted
+        hosts are recorded as in scope, and anything else is raised as one
+        scope decision for the human in APPROVALS.
+        """
+        engine = self._mission_engine()
+        if engine is None:
+            return False
+        trigger, goal = _mission_module.mission_trigger(text)
+        if not trigger:
+            return False
+        self.view.append_line("", "dim", timestamp=False)
+        if trigger == "continue":
+            try:
+                snap = engine.snapshot()
+                if not snap.get("active"):
+                    engine.start()
+                elif snap.get("status") == "paused":
+                    # "continue" resumes a paused mission, matching the
+                    # MISSION workspace CONTINUE button.
+                    engine.set_status("active")
+                # Arrange itself before answering: recorded assets, findings
+                # and the allowlist join the mission without being named.
+                engine.arrange()
+                engine.reconcile()
+                progress = engine.progress_text()
+                snap = engine.snapshot()
+            except Exception as exc:
+                self.view.append_line(
+                    f"Mission unavailable: {type(exc).__name__}: {exc}", "warn",
+                    timestamp=False)
+                return True
+            self.view.append_line("MISSION · continued", "accent", timestamp=False)
+            arranged = [row for row in (snap.get("assets") or [])
+                        if row.get("status") == "in_scope"]
+            if arranged and not hosts_named(text):
+                self.view.append_line(
+                    f"Arranged {len(arranged)} recorded host(s) into scope on my "
+                    f"own — no request was sent.", "dim", timestamp=False)
+            self.view.append_line(progress, "text", timestamp=False)
+            self._finish_mission_turn(engine)
+            return True
+
+        # trigger == "start": open or redirect the mission from the message.
+        hosts = _mission_hosts(text)
+        lowered = (text or "").lower()
+        try:
+            existing = engine.snapshot()
+            if not existing.get("active"):
+                programme = "HackerOne" if "hackerone" in lowered else ""
+                engine.start(goal=goal or "", programme=programme,
+                             platform="hackerone" if programme else "")
+            elif hosts and "hackerone" not in lowered:
+                # Name-only target: keep the mission (and its goal/programme).
+                pass
+            elif "hackerone" in lowered and (existing.get("programme") != "HackerOne"
+                                             or existing.get("goal") == "HackerOne"):
+                engine.start(goal=DEFAULT_MISSION_GOAL, programme="HackerOne",
+                             platform="hackerone")
+            elif goal and goal != "HackerOne" and goal not in (existing.get("goal") or ""):
+                engine.start(goal=goal)
+            if hosts:
+                result = engine.propose(hosts)
+            else:
+                # Nothing was named: arrange every recorded host myself.
+                result = engine.arrange()
+            engine.reconcile()
+            progress = engine.progress_text()
+        except Exception as exc:
+            self.view.append_line(
+                f"Mission could not start: {type(exc).__name__}: {exc}", "warn",
+                timestamp=False)
+            return True
+        self.view.append_line("MISSION · active", "accent", timestamp=False)
+        if hosts:
+            self.view.append_line(
+                f"Classified {len(hosts)} host(s) against the project allowlist — "
+                f"no request was sent.", "dim", timestamp=False)
+            for row in result.get("results", []):
+                self.view.append_line(
+                    f"  {row['host']} · {row['status']} · {row.get('reason', '')}",
+                    {"in_scope": "accent", "pending_approval": "warn",
+                     "blocked": "danger"}.get(row.get("status"), "text"),
+                    timestamp=False)
+        self.view.append_line(progress, "text", timestamp=False)
+        self._finish_mission_turn(engine)
+        return True
+
+    def _finish_mission_turn(self, engine) -> None:
+        """Surface the exact next step; approvals stay the operator's call."""
+        try:
+            snap = engine.snapshot()
+        except Exception:
+            return
+        pending = [a for a in snap.get("assets", [])
+                   if a.get("status") == "pending_approval"]
+        if pending:
+            ids = {a.get("approval_id") for a in pending if a.get("approval_id")}
+            self.view.append_line(
+                f"APPROVALS · {len(pending)} host(s) need your scope decision "
+                f"(request {', '.join(sorted(ids)) or 'pending'}). Until then no "
+                f"request is sent to them.", "warn", timestamp=False)
+            self.ctx.play("submit")
+            return
+        in_scope = [a["host"] for a in snap.get("assets", [])
+                    if a.get("status") == "in_scope"]
+        if in_scope:
+            self.view.append_line(
+                f"NEXT · say 'run <host>' to start a scoped campaign on "
+                f"{in_scope[0]}, or 'search <host>' to plan it first.",
+                "dim", timestamp=False)
+        self.ctx.play("submit")
 
     # ------------------------------------------------------------------ proposals
     def _active_target(self) -> str:
@@ -487,6 +839,147 @@ class AssistantWorkspace(QWidget):
             return None
         return {"mode": mode, "target": target,
                 "verb": "run" if mode == "run" else "plan"}
+
+    # ------------------------------------------------------------- combos
+    def _requires_window(self, step: dict) -> bool:
+        if step.get("action") == "window_focus":
+            return False
+        return step.get("action") in ("text", "key", "hotkey", "mouse_click",
+                                      "window_close", "window_minimize",
+                                      "window_maximize")
+
+    def _run_desktop_sequence(self, steps: list[dict], index: int = 0,
+                              window: dict | None = None) -> None:
+        """Execute a parsed desktop combo, one gated capability per step."""
+        if index >= len(steps):
+            self._set_busy(False)
+            self.ctx.play("complete")
+            return
+        client = getattr(self.ctx, "api", None)
+        if client is None:
+            self.view.append_line("The ability boundary is unavailable; the combo "
+                                  "was not run.", "warn", timestamp=False)
+            self._set_busy(False)
+            return
+        step = steps[index]
+        total = len(steps)
+        action = step["action"]
+        if action == "wait":
+            seconds = float(step.get("seconds", 1.0))
+            self.view.append_line(
+                f"STEP {index + 1}/{total} · wait {seconds:g}s", "dim",
+                timestamp=False)
+            from PySide6.QtCore import QTimer
+            QTimer.singleShot(int(seconds * 1000),
+                              lambda: self._run_desktop_sequence(steps, index + 1,
+                                                                 window))
+            return
+
+        calls: list[tuple[str, str, dict]] = []
+        title = str(step.get("title") or (window or {}).get("title") or "")
+        pid = int((window or {}).get("pid") or 0)
+        if self._requires_window(step) and not title:
+            self.view.append_line(
+                f"STEP {index + 1}/{total} · {action} needs a target window. "
+                "Open an app first, or say 'type ... into WINDOW'.", "warn",
+                timestamp=False)
+            self._set_busy(False)
+            return
+        if action == "open":
+            calls.append(("desktop.system", "open_app", {"app": step["app"]}))
+            label = f"open {step['app']}"
+        elif action == "text":
+            calls.append(("desktop.control", "text",
+                          {"value": step["text"], "title": title, "pid": pid}))
+            sample = str(step["text"])
+            label = (f"type {sample[:40]!r}" + ("…" if len(sample) > 40 else "")
+                     + f" into {title}")
+        elif action == "key":
+            calls.append(("desktop.control", "key",
+                          {"name": step["name"], "title": title, "pid": pid}))
+            label = f"press {step['name']} in {title}"
+        elif action == "hotkey":
+            calls.append(("desktop.control", "hotkey",
+                          {"keys": step["keys"], "title": title, "pid": pid}))
+            label = f"hotkey {'+'.join(step['keys'])} in {title}"
+        elif action == "mouse_click":
+            calls.append(("desktop.control", "mouse_click",
+                          {"x": step["x"], "y": step["y"], "title": title,
+                           "pid": pid}))
+            label = f"click {step['x']},{step['y']} in {title}"
+        elif action in ("window_focus", "window_close", "window_minimize",
+                        "window_maximize"):
+            method = {"window_focus": "window_focus",
+                      "window_close": "window_close",
+                      "window_minimize": "window_minimize",
+                      "window_maximize": "window_maximize"}[action]
+            calls.append(("desktop.control", method,
+                          {"title": step["title"]}))
+            label = f"{action.replace('window_', '')} {step['title']}"
+        elif action == "windows":
+            calls.append(("desktop.control", "windows", {}))
+            label = "list windows"
+        elif action == "screenshot":
+            calls.append(("desktop.control", "screenshot",
+                          {"path": step.get("path", "")}))
+            label = "screenshot"
+        else:
+            self.view.append_line(f"Unknown desktop step: {action}", "warn",
+                                  timestamp=False)
+            self._set_busy(False)
+            return
+
+        self._set_busy(True)
+        self.view.append_line(
+            f"STEP {index + 1}/{total} · {label} · approval needed", "dim",
+            timestamp=False)
+        self.ctx.play("submit")
+
+        def work() -> dict:
+            value = client.call(calls[0][0], calls[0][1], **calls[0][2])
+            return {"step": step, "value": value}
+
+        def done(payload: dict) -> None:
+            step_done = payload.get("step") or step
+            value = payload.get("value")
+            result_window = window
+            if step_done.get("action") == "open" and isinstance(value, dict):
+                self.view.append_line(
+                    f"OPENED · {value.get('label', step_done.get('app'))} "
+                    f"(pid {value.get('pid', '?')})", "accent", timestamp=False)
+                if value.get("window_warning"):
+                    self.view.append_line(str(value["window_warning"]), "warn",
+                                          timestamp=False)
+                if isinstance(value.get("window"), dict) and value["window"].get("title"):
+                    result_window = value["window"]
+                    self.view.append_line(
+                        f"WINDOW · {result_window.get('title')}", "dim",
+                        timestamp=False)
+            elif step_done.get("action") == "windows" and isinstance(value, list):
+                titles = [str(row.get("title", "")) for row in value
+                          if row.get("title")]
+                self.view.append_line(
+                    "WINDOWS · " + (" · ".join(titles[:10]) if titles else "(none)"),
+                    "text", timestamp=False)
+            elif step_done.get("action") == "screenshot":
+                path = value.get("path") if isinstance(value, dict) else ""
+                self.view.append_line(f"SCREENSHOT · {path or value}", "accent",
+                                      timestamp=False)
+            elif step_done.get("action") in ("text", "key", "hotkey", "mouse_click"):
+                self.view.append_line(
+                    f"DONE · {step_done.get('action')} in "
+                    f"{step_done.get('title') or (result_window or {}).get('title') or title}",
+                    "accent", timestamp=False)
+            self._run_desktop_sequence(steps, index + 1, result_window)
+
+        def failed(message: str) -> None:
+            self.view.append_line(f"Combo stopped at step {index + 1}/{total}: "
+                                  f"{message}", "danger", timestamp=False)
+            self.ctx.notify(f"desktop combo refused: {message}", "warn")
+            self._set_busy(False)
+
+        from ..widgets.tasks import run_async
+        run_async(self, work, done, failed, name="zeus-chat-combo")
 
     def _open_app(self, app: str, *, then_type: str = "") -> None:
         """Open a program through the boundary, then (optionally) type into it."""
@@ -733,6 +1226,14 @@ class AssistantWorkspace(QWidget):
         self.view.append_line("", "dim", timestamp=False)
         self.view.append_line(f"YOU   {text}", "accent", timestamp=False)
 
+        # A desktop combo ("open browser and go to example.com then screenshot")
+        # is parsed into ordered actions; each one still goes through its own
+        # gated capability and appears in APPROVALS.
+        combo = _desktop_sequence(text)
+        if combo:
+            self._run_desktop_sequence(combo)
+            return
+
         # "open notepad and type X" / "type X into Notepad": the destination is
         # named, so the input is aimed, never typed into whatever is focused.
         typing_plan = _typing_plan(text)
@@ -756,6 +1257,9 @@ class AssistantWorkspace(QWidget):
         if app:
             self._set_busy(True)
             self._open_app(app)
+            return
+
+        if self._handle_mission_message(text):
             return
 
         proposal = self._proposal_for(text)

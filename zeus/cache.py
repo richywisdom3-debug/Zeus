@@ -42,10 +42,14 @@ class TTLCache:
         self.name = name
         self._lock = threading.Lock()
         self._data: OrderedDict[Hashable, tuple[float, Any]] = OrderedDict()
-        self._inflight: dict[Hashable, threading.Event] = {}
+        self._inflight: dict[Hashable, tuple[threading.Event, list[Any]]] = {}
         self._hits = 0
         self._misses = 0
         self._evictions = 0
+        # How long a concurrent caller waits for a single-flight owner. Model
+        # calls can legitimately outlast a short context TTL, so the AI cache
+        # widens this without changing the cache entry lifetime itself.
+        self.inflight_wait = None
 
     # ---- direct access ----
     def get(self, key: Hashable, default: Any = None) -> Any:
@@ -85,35 +89,44 @@ class TTLCache:
         if hit is not _MISSING:
             return hit
         with self._lock:
-            event = self._inflight.get(key)
-            owner = event is None
+            entry = self._inflight.get(key)
+            owner = entry is None
             if owner:
                 event = threading.Event()
-                self._inflight[key] = event
+                outcome: list[Any] = []
+                self._inflight[key] = (event, outcome)
+            else:
+                event, outcome = entry
         if not owner:
             # another thread is already computing this exact key: join it
             if self.metrics:
                 self.metrics.inc("cache_joined")
-            event.wait(self.ttl + 5.0)
+            event.wait(float(self.inflight_wait or (self.ttl + 5.0)))
+            # The owner may have succeeded (value in cache) or failed (the
+            # exception is in ``outcome``). Reading the shared outcome inside a
+            # lock avoids a race with ``event.set`` and list resizing.
+            with self._lock:
+                recorded = list(outcome)
+            if recorded:
+                if isinstance(recorded[0], BaseException):
+                    raise recorded[0]
+                return recorded[0]
             value = self.get(key, _MISSING)
             return None if value is _MISSING else value
 
         try:
-            value = compute()
-        except Exception:
-            with self._lock:
-                self._inflight.pop(key, None)
-            event.set()
-            raise
-        finally:
-            pass
-        try:
+            try:
+                value = compute()
+            except BaseException as exc:
+                outcome.append(exc)
+                raise
+            outcome.append(value)
             self.set(key, value, ttl)
+            return value
         finally:
             with self._lock:
                 self._inflight.pop(key, None)
             event.set()
-        return value
 
     # ---- maintenance ----
     def clear(self) -> None:

@@ -73,3 +73,29 @@ def test_parsed_ports_are_persisted_in_the_findings_table(service):
     assert "Microsoft Windows" in titles
     described = " ".join(row["description"] or "" for row in rows)
     assert "endpoint mapper" in described, described
+
+
+def test_fast_scan_extra_ports_are_persisted_in_the_findings_table(service, monkeypatch):
+    """The fast-scan 'extra' path uses the canonical schema too (no legacy INSERT)."""
+    from types import SimpleNamespace
+
+    svc, workspace = service
+    recon = svc.engine.Recon(svc.executor, svc.store, svc.bus, 2)
+    fast = [{
+        "port": 8080, "proto": "tcp", "service": "http-alt",
+        "product": "TestServer", "version": "1.0", "scripts": [],
+    }]
+    monkeypatch.setattr(svc.engine, "py_scan_ports", lambda host, limit: fast)
+    monkeypatch.setattr(recon.ex, "run", lambda task: SimpleNamespace(output=""))
+    target = svc.engine.Target(raw="10.10.4.4", host="10.10.4.4", port=80,
+                               scheme="http", path="", url="http://10.10.4.4")
+    findings, _out = recon.scan(target, svc.genome)
+    assert [int(item["port"]) for item in findings] == [8080]
+
+    rows = workspace["db"].query(
+        "SELECT asset, title, description FROM findings WHERE asset = ?",
+        ("10.10.4.4",))
+    assert len(rows) == 1
+    assert "8080" in rows[0]["title"]
+    assert "TestServer" in rows[0]["title"]
+    assert rows[0]["description"] and "TestServer" in rows[0]["description"]

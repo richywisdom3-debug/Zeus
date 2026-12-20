@@ -24,15 +24,32 @@ from typing import Any, Callable
 # A gated call waits this long for a human before being abandoned.
 DEFAULT_WAIT_SECONDS = 120.0
 
+# Operator-configurable autonomy for machine control. The switch is a literal
+# ``True`` in the config; anything else (missing, "true", 1) leaves the human
+# gate exactly as it was. The allowed capabilities default to the three
+# machine-control families and can only be narrowed.
+AUTONOMY_CONFIG_KEY = "security.autonomous_control"
+AUTONOMY_CAPABILITIES_KEY = "security.autonomous_capabilities"
+AUTONOMY_CAPABILITIES = ("desktop.control", "desktop.system", "desktop.command")
+AUTONOMY_DEFAULT_CAPABILITIES = list(AUTONOMY_CAPABILITIES)
+
 
 class ApprovalChannel:
     """Raise, wait for, and consume one human approval per gated call."""
 
     def __init__(self, approval_engine, *, default_wait: float = DEFAULT_WAIT_SECONDS,
-                 project_id: Callable[[], str] | None = None):
+                 project_id: Callable[[], str] | None = None,
+                 config=None, audit: Callable[[str, dict], None] | None = None):
         self.engine = approval_engine
         self.default_wait = float(default_wait)
         self._project_id = project_id or (lambda: "")
+        # The live config object (read on every call, never captured once) and
+        # an optional audit sink. Without a config there is no autonomy switch,
+        # so every gated call keeps waiting for a human.
+        self._config = config
+        self._audit = audit
+        self._autonomous_grants = 0
+        self._autonomous_refusals = 0
         self._lock = threading.Lock()
         self._waiting: dict[str, dict[str, Any]] = {}
         self._pending: list[str] = []
@@ -73,7 +90,9 @@ class ApprovalChannel:
                 })
             return {"waiting": rows, "raised": self.raised, "granted": self.granted,
                     "denied": self.denied, "last_error": self._last_error,
-                    "connected": self.engine is not None}
+                    "connected": self.engine is not None,
+                    "autonomous_grants": self._autonomous_grants,
+                    "autonomous_refusals": self._autonomous_refusals}
 
     # ---- server-side --------------------------------------------------
     def __call__(self, capability: str, arguments: dict | None = None,
@@ -88,6 +107,20 @@ class ApprovalChannel:
             return False
         arguments = dict(arguments or {})
         detail = dict(request or {})
+        verdict, reason = self._autonomy(capability, arguments, detail)
+        if verdict is True:
+            with self._lock:
+                self._autonomous_grants += 1
+            self._record_autonomous("granted", capability, arguments, detail, reason)
+            return True
+        if verdict is False:
+            # Configured autonomy that does not cover this call: refuse at once
+            # instead of parking a request no human is watching, and leave a
+            # record of what was refused and why.
+            with self._lock:
+                self._autonomous_refusals += 1
+            self._record_autonomous("refused", capability, arguments, detail, reason)
+            return False
         try:
             raised = self._raise(capability, arguments, detail)
         except Exception as exc:
@@ -138,6 +171,69 @@ class ApprovalChannel:
             return False
         self._changed()
         return bool(granted)
+
+    # ---- operator-configured autonomy ---------------------------------
+    def _setting(self, key: str):
+        if self._config is None:
+            return None
+        try:
+            return self._config.get(key)
+        except Exception:
+            return None
+
+    def autonomy_enabled(self) -> bool:
+        return self._setting(AUTONOMY_CONFIG_KEY) is True
+
+    def autonomous_capabilities(self) -> tuple[str, ...]:
+        if not self.autonomy_enabled():
+            return ()
+        configured = self._setting(AUTONOMY_CAPABILITIES_KEY)
+        if isinstance(configured, (list, tuple)):
+            narrowed = tuple(str(name) for name in configured
+                             if str(name) in AUTONOMY_CAPABILITIES)
+            return narrowed
+        return AUTONOMY_CAPABILITIES
+
+    def _autonomy(self, capability: str, arguments: dict, detail: dict):
+        """Policy verdict for one gated call under ``security.autonomous_control``.
+
+        ``None`` means "no autonomous verdict": the call goes to a human exactly
+        as before. ``True`` grants it without a human. ``False`` refuses it
+        immediately because autonomy is on but this call is not covered - that
+        refusal is deliberate, so a caller cannot mistake it for a timeout.
+        """
+        if not self.autonomy_enabled():
+            return None, ""
+        if capability not in self.autonomous_capabilities():
+            return False, (f"{capability} is not in {AUTONOMY_CAPABILITIES_KEY}")
+        # Desktop control keeps every target and refusal rule; autonomy only
+        # replaces the human click, never the action's own validation.
+        if capability == "desktop.command":
+            # Import the class from its own module: ``desktop_control.__dict__``
+            # may hold a test double, and a deny check must never depend on one.
+            try:
+                from importlib import import_module
+                module = import_module("zeus.desktop_control")
+                module._ORIGINAL_DESKTOP_CONTROL.check_command(
+                    str(arguments.get("command", "")))
+            except Exception as exc:
+                return False, f"command refused by denylist: {exc}"
+        return True, "security.autonomous_control is enabled for machine control"
+
+    def _record_autonomous(self, outcome: str, capability: str, arguments: dict,
+                           detail: dict, reason: str) -> None:
+        if self._audit is None:
+            return
+        try:
+            self._audit("approval.autonomous", {"outcome": outcome,
+                                                "capability": capability,
+                                                "method": detail.get("method", ""),
+                                                "actor": detail.get("actor", ""),
+                                                "role": detail.get("role", ""),
+                                                "arguments": dict(arguments),
+                                                "reason": reason})
+        except Exception:
+            pass
 
     def _raise(self, capability: str, arguments: dict, detail: dict | None = None):
         # The reason names the exact arguments, so the operator approves the

@@ -16,6 +16,7 @@ SIDEBAR_WIDTH = 196
 # merges live assistant state); everything else is a registered workspace.
 PRIMARY = [
     ("chat", "AI ASSISTANT", "helix"),
+    ("mission", "MISSION", "target"),
     ("ops", "OPS", "terminal"),
     ("analyst", "ANALYST", "intel"),
     ("payloads", "PAYLOADS", "payload"),
@@ -38,9 +39,6 @@ SECONDARY = [
     ("control", "CONTROL", "system"),
     ("terminal", "TERMINAL", "terminal"),
     ("validation", "VALIDATION", "graph"),
-    # Optional second service. The page opens without ARTEX and states that ZEUS
-    # runs normally until a connection is configured.
-    ("artex", "ARTEX", "globe"),
 ]
 
 GROUPS = [
